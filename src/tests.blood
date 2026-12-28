@@ -80,6 +80,8 @@ test "usage errors fail closed" {
     assert (try options(["review", "--base", "--help"])).is_err()
     assert (try options(["check", "--pack", "everything"])).is_err()
     assert (try options(["review", "--diff", "x", "--base", "HEAD"])).is_err()
+    let stdin_opt = options(["review", "--diff", "-"])?
+    assert stdin_opt.diff == "-"
 }
 
 test "status inspection is different from discarding a nonzero result" {

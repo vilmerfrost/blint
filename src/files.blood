@@ -57,6 +57,8 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
     let patch = if opt.diff.is_empty() {
         git(opt.repo, ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
             "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", opt.base.clone(), "--"])?
+    } else if opt.diff == "-" {
+        opt.patch_text.clone()
     } else { operand(opt.repo, opt.diff, 33554432)? }
     let files = parse_unified_diff(patch)?
     let out = Report {}
