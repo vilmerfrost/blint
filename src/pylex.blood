@@ -1,0 +1,454 @@
+/// Tokens of Python 3.12 source: names, numbers, strings, f-strings, operators and the indentation structure.
+namespace blint
+
+pub const T_NAME: u8 = 1
+pub const T_NUM: u8 = 2
+pub const T_STR: u8 = 3
+pub const T_FSTR: u8 = 4
+pub const T_OP: u8 = 5
+pub const T_NL: u8 = 6
+pub const T_INDENT: u8 = 7
+pub const T_DEDENT: u8 = 8
+pub const T_END: u8 = 9
+
+/// Mark unsupported grammar separately from syntax errors.
+@derive(Copy)
+pub struct Bad { at: u64, newer: bool = false }
+
+/// `key` is `pack` of a name's or operator's text.
+@derive(Copy)
+pub struct Tok { kind: u8, a: u32, b: u32, line: u32, eline: u32, key: u64 }
+
+@derive(Copy)
+pub struct Comment { line: u32, a: u32, b: u32 }
+
+pub struct Lexed { toks: Vec<Tok>, comments: Vec<Comment>, ok: bool }
+
+/// The length of a string prefix plus nothing else at `i` (`rb"` is 2), or `NOPOS` when no string starts there.
+priv fn string_prefix(d: [u8], i: u64) -> u64 {
+    let j = i
+    while j < d.len() && j < i + 2 {
+        let c = lower(d[j])
+        if c != 'r' && c != 'b' && c != 'u' && c != 'f' { break }
+        j += 1
+    }
+    if j >= d.len() || (d[j] != '"' && d[j] != '\'') { return NOPOS }
+    // Of two letters one is an `r` and the other a `b` or an `f`.
+    if j == i + 2 {
+        let (x, y) = (lower(d[i]), lower(d[i + 1]))
+        if (x == 'r') == (y == 'r') || x == 'u' || y == 'u' { return NOPOS }
+    }
+    j - i
+}
+
+/// Whether the escapes (and for bytes the characters) of the plain string `d[a..b]` are ones CPython can decode.
+priv fn decodable(d: [u8], a: u64, b: u64) -> bool {
+    let n = string_prefix(d, a)
+    let bytes = prefix_has(d, a, n, 'b')
+    if bytes {
+        for c in d[a..b] { if c >= 0x80 { return false } }
+    }
+    prefix_has(d, a, n, 'r') || escapes_ok(d, a, b, bytes)
+}
+
+/// Whether every escape in the text `d[a..b]` is complete.
+priv fn escapes_ok(d: [u8], a: u64, b: u64, bytes: bool) -> bool {
+    let i = std.bytes.find_byte(d, a, b, '\\')
+    while i + 1 < b {
+        let c = d[i + 1]
+        let digits: u64 = if c == 'x' { 2 } else if bytes { 0 } else if c == 'u' { 4 } else if c == 'U' { 8 } else { 0 }
+        let value: u64 = 0
+        for k in i + 2..i + 2 + digits {
+            if k >= b || !in_base(d[k], 'x') { return false }
+            let h = lower(d[k])
+            value = value * 16 + (if h <= '9' { h - '0' } else { h - 'a' + 10 }).to_u64()
+        }
+        if value > 0x10ffff { return false }
+        if c == 'N' && !bytes {
+            let e = std.bytes.find_byte(d, i, b, '}')
+            if i + 2 >= b || d[i + 2] != '{' || e >= b || e == i + 3 { return false }
+        }
+        i = std.bytes.find_byte(d, i + 2, b, '\\')
+    }
+    true
+}
+
+priv fn prefix_has(d: [u8], i: u64, n: u64, c: u8) -> bool {
+    for k in 0..n {
+        if lower(d[i + k]) == c { return true }
+    }
+    false
+}
+
+/// The end of the string whose prefix of `n` letters starts at `i`.
+priv fn string_end(d: [u8], i: u64, n: u64, nesting: u64) -> u64 fails { Bad } {
+    let q = d[i + n]
+    let triple = i + n + 2 < d.len() && d[i + n + 1] == q && d[i + n + 2] == q
+    let from = if triple { i + n + 3 } else { i + n + 1 }
+    if prefix_has(d, i, n, 'f') { return fstring_end(d, from, q, triple, prefix_has(d, i, n, 'r'), nesting)? }
+    let j = from
+    while j < d.len() {
+        let c = d[j]
+        if c == '\\' {
+            j += 2
+        } else if c == q {
+            if !triple { return j + 1 }
+            if j + 2 < d.len() && d[j + 1] == q && d[j + 2] == q { return j + 3 }
+            j += 1
+        } else if c == '\n' && !triple {
+            fail Bad { at: j }
+        } else {
+            j += 1
+        }
+    }
+    fail Bad { at: i }
+}
+
+priv fn fstring_end(d: [u8], from: u64, q: u8, triple: bool, raw: bool, nesting: u64) -> u64 fails { Bad } {
+    let j = from
+    while j < d.len() {
+        let c = d[j]
+        if c == '\\' {
+            if !raw && j + 2 < d.len() && d[j + 1] == 'N' && d[j + 2] == '{' {
+                while j < d.len() && d[j] != '}' { j += 1 }
+                j += 1
+            } else if j + 1 < d.len() && (d[j + 1] == '{' || d[j + 1] == '}') {
+                j += 1
+            } else {
+                j += 2
+            }
+        } else if c == q {
+            if !triple { return j + 1 }
+            if j + 2 < d.len() && d[j + 1] == q && d[j + 2] == q { return j + 3 }
+            j += 1
+        } else if c == '{' {
+            if j + 1 < d.len() && d[j + 1] == '{' { j += 2 } else { j = field_end(d, j + 1, q, triple, nesting + 1)? }
+        } else if c == '\n' && !triple {
+            fail Bad { at: j }
+        } else {
+            j += 1
+        }
+    }
+    fail Bad { at: from }
+}
+
+/// The end of the expression part of a replacement field: its `=`, `!`, `:` or `}` outside brackets.
+priv fn field_expr_end(d: [u8], from: u64, nesting: u64) -> u64 fails { Bad } {
+    let j = from
+    let depth: u64 = 0
+    while j < d.len() {
+        let c = d[j]
+        let n = string_prefix(d, j)
+        if n != NOPOS && (n == 0 || !word_before(d, j)) {
+            j = string_end(d, j, n, nesting + 1)?
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if depth == 0 { return j }
+            depth -= 1
+        } else if depth == 0 {
+            let next: u8 = if j + 1 < d.len() { d[j + 1] } else { 0 }
+            if c == '!' || c == '=' || c == '<' || c == '>' {
+                if next == '=' {
+                    j += 2
+                    continue
+                }
+                if c == '!' { return j }
+                if c == '=' { return j }
+            } else if c == ':' {
+                return j
+            }
+        }
+        if c == '#' {
+            while j < d.len() && d[j] != '\n' { j += 1 }
+        } else {
+            j += 1
+        }
+    }
+    fail Bad { at: from }
+}
+
+/// The position after the `}` that closes a replacement field whose expression starts at `from`. In a format spec the
+/// quote `q` ends the string, so the field is broken; 0 when that was checked before.
+priv fn field_end(d: [u8], from: u64, q: u8, triple: bool, nesting: u64) -> u64 fails { Bad } {
+    if nesting > 48 { fail Bad { at: from } }
+    let j = field_expr_end(d, from, nesting)?
+    while j < d.len() && d[j] != ':' && d[j] != '}' { j += 1 }
+    if j < d.len() && d[j] == ':' {
+        j += 1
+        while j < d.len() && d[j] != '}' {
+            if q != 0 && d[j] == q && (!triple || (j + 2 < d.len() && d[j + 1] == q && d[j + 2] == q)) { fail Bad { at: j } }
+            if q != 0 && !triple && d[j] == '\n' { fail Bad { at: j } }
+            if d[j] == '{' { j = field_end(d, j + 1, q, triple, nesting + 1)? } else if d[j] == '\\' { j += 2 } else { j += 1 }
+        }
+    }
+    if j >= d.len() { fail Bad { at: from } }
+    j + 1
+}
+
+priv fn number_end(d: [u8], i: u64) -> u64 {
+    let second = if i + 1 < d.len() { lower(d[i + 1]) } else { 0u8 }
+    if d[i] == '0' && (second == 'x' || second == 'o' || second == 'b') {
+        let j = i + 2
+        loop {
+            if j < d.len() && d[j] == '_' { j += 1 }
+            let k = j
+            while j < d.len() && in_base(d[j], second) { j += 1 }
+            if j == k { return NOPOS }
+            if j >= d.len() || d[j] != '_' { break }
+        }
+        return if j < d.len() && is_digit(d[j]) { NOPOS } else { number_stop(d, j) }
+    }
+    let j = decimal_end(d, i)
+    if j == NOPOS { return NOPOS }
+    let whole = j
+    let real = false
+    if j < d.len() && d[j] == '.' {
+        real = true
+        j += 1
+        if j < d.len() && is_digit(d[j]) {
+            j = decimal_end(d, j)
+            if j == NOPOS { return NOPOS }
+        }
+    }
+    if j < d.len() && lower(d[j]) == 'e' {
+        let k = j + 1
+        let signed = k < d.len() && (d[k] == '+' || d[k] == '-')
+        if signed { k += 1 }
+        if k < d.len() && is_digit(d[k]) {
+            real = true
+            j = decimal_end(d, k)
+            if j == NOPOS { return NOPOS }
+        } else if signed {
+            return NOPOS
+        }
+    }
+    if j < d.len() && lower(d[j]) == 'j' { return number_stop(d, j + 1) }
+    if !real && d[i] == '0' {
+        for c in d[i..whole] { if c != '0' && c != '_' { return NOPOS } }
+    }
+    number_stop(d, j)
+}
+
+priv fn in_base(c: u8, base: u8) -> bool {
+    if base == 'b' { return c == '0' || c == '1' }
+    if base == 'o' { return c >= '0' && c <= '7' }
+    is_digit(c) || (lower(c) >= 'a' && lower(c) <= 'f')
+}
+
+/// The end of digits with single `_` between them, from `i` (which may stand on a `.` with no digit).
+priv fn decimal_end(d: [u8], i: u64) -> u64 {
+    let j = i
+    loop {
+        while j < d.len() && is_digit(d[j]) { j += 1 }
+        if j >= d.len() || d[j] != '_' { return j }
+        if j + 1 >= d.len() || !is_digit(d[j + 1]) { return NOPOS }
+        j += 1
+    }
+}
+
+/// The end of the name at `i`: `\w` characters, and after the first also marks that join a name without being `\w`.
+priv fn name_end(d: [u8], i: u64) -> u64 {
+    let j = word_end(d, i)
+    while j > i && j < d.len() && d[j] >= 0x80 {
+        let (cp, n) = decode(d, j)
+        if cp != 0xb7 && cp != 0x387 && (cp < 0x300 || cp > 0x36f) && cp != 0x203f && cp != 0x2040 { break }
+        j = word_end(d, j + n)
+    }
+    j
+}
+
+/// `j` when a number may end there: before a keyword (`1if x`) or anything that is no part of a name.
+priv fn number_stop(d: [u8], j: u64) -> u64 {
+    if word_len(d, j) == 0 && (j >= d.len() || d[j] < 0x80) { return j }
+    for w in ["and", "else", "for", "if", "in", "is", "or", "not"] { if starts_at(d, j, w) { return j } }
+    NOPOS
+}
+
+priv fn op_len(d: [u8], i: u64) -> u64 {
+    let c = d[i]
+    let c1: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+    let c2: u8 = if i + 2 < d.len() { d[i + 2] } else { 0 }
+    match c {
+        '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '~' => 1,
+        '*' | '/' | '<' | '>' => if c1 == c {
+            if c2 == '=' { 3 } else { 2 }
+        } else if c1 == '=' {
+            2
+        } else {
+            1
+        },
+        '-' => if c1 == '=' || c1 == '>' { 2 } else { 1 },
+        '+' | '%' | '&' | '|' | '^' | '@' | '=' | ':' => if c1 == '=' { 2 } else { 1 },
+        '!' => if c1 == '=' { 2 } else { 0 },
+        '.' => if c1 == '.' && c2 == '.' { 3 } else { 1 },
+        _ => 0,
+    }
+}
+
+/// Lexes `d[from..to]`. With `nested` the text is inside brackets: line ends and indentation mean nothing.
+/// `ok` is false when the text stopped being Python; what came before stays.
+priv fn lex(d: [u8], from: u64, to: u64, line0: u64, nested: bool) -> Lexed {
+    let out = Lexed { toks: Vec.with_capacity(if nested { 32 } else { d.len() / 5 + 16 }), comments: [], ok: true }
+    try {
+        lex_into(d[0..to], from, line0, nested, false, mut out)?
+    } catch { Bad { .. } => { out.ok = false } }
+    out
+}
+
+/// The comments `tokenize` finds: it reads on past a stray `)`, a `$` and `007`, which stop the parser's tokens.
+priv fn comments_of(d: [u8]) -> Vec<Comment> {
+    let out = Lexed { toks: [], comments: [], ok: true }
+    try { lex_into(d, 0, 1, false, true, mut out)? } catch { Bad { .. } => { out.ok = false } }
+    move out.comments
+}
+
+priv fn lex_into(d: [u8], from: u64, line0: u64, nested: bool, loose: bool, mut out: Lexed) fails { Bad } {
+    let i = from
+    let line = line0
+    let depth: u64 = if nested { 1 } else { 0 }
+    let indents: Vec<u64> = [0]
+    let alts: Vec<u64> = [0]
+    let fresh = !nested
+    while i < d.len() {
+        if fresh {
+            // Start of a logical line: measure the indentation, skip blank and comment lines.
+            // `alt` counts a tab as one column: where the two measures disagree, CPython raises TabError.
+            let col: u64 = 0
+            let alt: u64 = 0
+            let split: u64 = 0
+            while i < d.len() {
+                if d[i] == ' ' {
+                    col += 1
+                    alt += 1
+                } else if d[i] == '\t' {
+                    col = (col / 8 + 1) * 8
+                    alt += 1
+                } else if d[i] == 12 {
+                    col = 0
+                    alt = 0
+                } else if d[i] == '\\' {
+                    // A continued line keeps the indentation in front of its first backslash.
+                    if split == 0 { split = col }
+                    if i + 2 >= d.len() || d[i + 1] != '\n' { fail Bad { at: i } }
+                    i += 1
+                    line += 1
+                } else {
+                    break
+                }
+                i += 1
+            }
+            if i >= d.len() { break }
+            if d[i] == '\n' {
+                i += 1
+                line += 1
+                continue
+            }
+            if d[i] == '#' {
+                let e = std.bytes.find_byte(d, i, d.len(), '\n')
+                out.comments.push(Comment { line: line.to_u32(), a: i.to_u32(), b: e.to_u32() })
+                i = e
+                continue
+            }
+            fresh = false
+            if split > 0 {
+                col = split
+                alt = split
+            }
+            let top = indents[indents.len() - 1]
+            let mixed = alts[alts.len() - 1]
+            if (col == top && alt != mixed) || (col > top && alt <= mixed) { fail Bad { at: i } }
+            let l = line.to_u32()
+            if col > top {
+                if indents.len() >= 96 { fail Bad { at: i } }
+                indents.push(col)
+                alts.push(alt)
+                out.toks.push(Tok { kind: T_INDENT, a: i.to_u32(), b: i.to_u32(), line: l, eline: l, key: 0 })
+            }
+            while col < indents[indents.len() - 1] {
+                let _ = indents.pop() ?? 0
+                let _ = alts.pop() ?? 0
+                out.toks.push(Tok { kind: T_DEDENT, a: i.to_u32(), b: i.to_u32(), line: l, eline: l, key: 0 })
+            }
+            if col != indents[indents.len() - 1] || alt != alts[alts.len() - 1] { fail Bad { at: i } }
+        }
+        let c = d[i]
+        let l = line.to_u32()
+        if c == ' ' || c == '\t' || c == 12 {
+            i += 1
+        } else if c == '\n' {
+            if depth == 0 {
+                out.toks.push(Tok { kind: T_NL, a: i.to_u32(), b: i.to_u32(), line: l, eline: l, key: 0 })
+                fresh = true
+            }
+            i += 1
+            line += 1
+        } else if c == '#' {
+            let e = std.bytes.find_byte(d, i, d.len(), '\n')
+            out.comments.push(Comment { line: l, a: i.to_u32(), b: e.to_u32() })
+            i = e
+        } else if c == '\\' {
+            if i + 1 >= d.len() || d[i + 1] != '\n' || (i + 2 >= d.len() && !nested) { fail Bad { at: i } }
+            i += 2
+            line += 1
+        } else if is_alpha(c) || c == '_' || c >= 0x80 || c == '"' || c == '\'' {
+            let n = string_prefix(d, i)
+            if n != NOPOS {
+                let e = string_end(d, i, n, 0)?
+                for k in i..e {
+                    if d[k] == '\n' { line += 1 }
+                }
+                let kind = if prefix_has(d, i, n, 'f') { T_FSTR } else { T_STR }
+                out.toks.push(Tok { kind, a: i.to_u32(), b: e.to_u32(), line: l, eline: line.to_u32(), key: 0 })
+                i = e
+            } else {
+                let e = name_end(d, i)
+                if loose { while e < d.len() && (d[e] >= 0x80 || word_len(d, e) > 0) { e += 1 } }
+                if e == i { fail Bad { at: i } }
+                out.toks.push(Tok { kind: T_NAME, a: i.to_u32(), b: e.to_u32(), line: l, eline: l, key: pack(d[i..e]) })
+                i = e
+            }
+        } else if is_digit(c) || (c == '.' && i + 1 < d.len() && is_digit(d[i + 1])) {
+            let e = number_end(d, i)
+            if e == NOPOS && loose && d[i] == '0' { e = decimal_end(d, i) }
+            if e == NOPOS { fail Bad { at: i } }
+            out.toks.push(Tok { kind: T_NUM, a: i.to_u32(), b: e.to_u32(), line: l, eline: l, key: 0 })
+            i = e
+        } else {
+            let n = op_len(d, i)
+            if n == 0 && loose && (c == '$' || c == '?' || c == '!' || c == '`') {
+                i += 1
+                continue
+            }
+            if n == 0 { fail Bad { at: i } }
+            if c == '(' || c == '[' || c == '{' { if depth >= 128 { fail Bad { at: i } }; depth += 1 }
+            if c == ')' || c == ']' || c == '}' {
+                if depth == 0 && !loose { fail Bad { at: i } }
+                if depth > 0 { depth -= 1 }
+            }
+            out.toks.push(Tok { kind: T_OP, a: i.to_u32(), b: (i + n).to_u32(), line: l, eline: l, key: pack(d[i..i + n]) })
+            i += n
+        }
+    }
+    let l = line.to_u32()
+    let e = d.len().to_u32()
+    if !nested {
+        if depth > 0 { fail Bad { at: i } }
+        if !fresh { out.toks.push(Tok { kind: T_NL, a: e, b: e, line: l, eline: l, key: 0 }) }
+        for _ in 1..indents.len() { out.toks.push(Tok { kind: T_DEDENT, a: e, b: e, line: l, eline: l, key: 0 }) }
+    }
+    out.toks.push(Tok { kind: T_END, a: e, b: e, line: l, eline: l, key: 0 })
+}
+
+test "lexes structure, strings and comments" {
+    let src = "def f(a):\n    x = f'{a!r:>{w}}' \"q\"  # note: y\n\n# top\n    return rb'\\''\n"
+    let l = lex(src, 0, src.len(), 1, false)
+    assert l.ok
+    assert l.comments.len() == 2
+    let strs: u64 = 0
+    for t in l.toks { if t.kind == T_STR || t.kind == T_FSTR { strs += 1 } }
+    assert strs == 3
+    assert l.toks[l.toks.len() - 1].kind == T_END
+}

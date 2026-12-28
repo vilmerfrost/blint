@@ -1,0 +1,10 @@
+Package {
+    name: "blint"
+    version: "2.0.0"
+    entry: "blint.main"
+    deps: [
+        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }, caps: [.Fs] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

@@ -1,0 +1,274 @@
+namespace blint
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn bytes_starts_with_at(raw: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > raw.len() {
+        return false
+    }
+    starts_at(raw, at, lit)
+}
+
+pub struct NoAnswer {
+    pub why: str,
+}
+pub struct DiffHunk {
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    pub added_lines: u32,
+    pub removed_lines: u32,
+    pub raw_lines: Vec<str>,
+}
+
+pub struct DiffFile {
+    pub old_path: str,
+    pub new_path: str,
+    pub is_new: bool,
+    pub is_deleted: bool,
+    pub is_binary: bool,
+    pub added_lines: u32,
+    pub removed_lines: u32,
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// The value of an escape such as `\\n` in a name that Git wrote as a C string.
+priv fn c_escape(c: u8) -> Option<u8> {
+    match c {
+        'a' => .Some(7), 'b' => .Some(8), 't' => .Some(9), 'n' => .Some(10), 'v' => .Some(11), 'f' => .Some(12),
+        'r' => .Some(13), '"' => .Some('"'), '\\' => .Some('\\'), _ => .None,
+    }
+}
+
+/// Read one name that Git wrote as a C string. Returns the name and where the text after it starts.
+priv fn unquote_c(text: str) -> (str, u64) fails { NoAnswer } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 1
+    let n = text.len()
+    while at < n && text.byte(at) != '"' {
+        let b = text.byte(at)
+        if b != '\\' {
+            out.push_byte(b)
+            at += 1
+            continue
+        }
+        if at + 1 >= n { break }
+        let c = text.byte(at + 1)
+        if c >= '0' && c <= '3' && at + 3 < n && is_octal(text.byte(at + 2)) && is_octal(text.byte(at + 3)) {
+            out.push_byte(((c - '0') << 6) | ((text.byte(at + 2) - '0') << 3) | (text.byte(at + 3) - '0'))
+            at += 4
+        } else if c_escape(c) is .Some(value) {
+            out.push_byte(value)
+            at += 2
+        } else {
+            fail NoAnswer { why: "a quoted name in the diff is broken" }
+        }
+    }
+    if at >= n || text.byte(at) != '"' { fail NoAnswer { why: "a quoted name in the diff is broken" } }
+    (std.text.from_utf8_lossy(out.view_of()), at + 1)
+}
+
+priv fn is_octal(b: u8) -> bool { b >= '0' && b <= '7' }
+
+priv fn without_cr(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\r' { end -= 1 }
+    text[0..end].clone()
+}
+
+/// One name as Git writes it: a C string, or plain text up to a tab.
+priv fn plain_name(text: str) -> str fails { NoAnswer } {
+    if text.starts_with("\"") { return unquote_c(text)?.0 }
+    without_cr(text[0..std.bytes.find_byte(text, 0, text.len(), '\t')])
+}
+
+/// The path of a `---` or `+++` line without the a/ or b/ of Git. Empty for /dev/null.
+priv fn git_name(text: str) -> str fails { NoAnswer } {
+    let name = plain_name(text)?
+    if name == "/dev/null" { return "" }
+    if name.starts_with("a/") || name.starts_with("b/") { return name[2..name.len()].clone() }
+    name
+}
+
+/// Both paths of a `diff --git` line. Without quotes they can be told apart only when they are the same path; a
+/// rename also has lines of its own for both.
+priv fn header_names(line: str) -> (str, str) fails { NoAnswer } {
+    let text = without_cr(line)
+    if text.starts_with("\"") {
+        let after = unquote_c(text)?.1
+        let new_name = if after + 1 < text.len() && text.byte(after) == 32 { git_name(text[after + 1..text.len()])? } else { "" }
+        return (git_name(text)?, new_name)
+    }
+    let half = text.len() / 2
+    if text.len() % 2 == 1 && half >= 2 && text.byte(half) == ' ' && half + 3 <= text.len()
+        && std.bytes.of_str(text)[2..half] == std.bytes.of_str(text)[half + 3..text.len()] {
+        return (git_name(text[0..half])?, git_name(text[half + 1..text.len()])?)
+    }
+    ("", "")
+}
+
+/// The lines without their \n. A \r stays: it is part of the file.
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        out.push(text[from..end].clone())
+        from = end + 1
+    }
+    out
+}
+
+/// One count of a hunk header: 1 to 9 digits at `pos`. Returns the count and the place after it.
+priv fn header_count(line: str, pos: u64) -> (u32, u64) fails { NoAnswer } {
+    let at = pos
+    let value: u32 = 0
+    while at < line.len() && at < pos + 9 && is_ascii_digit(line.byte(at)) {
+        value = value * 10 + (line.byte(at) - '0').to_u32()
+        at += 1
+    }
+    if at == pos { fail NoAnswer { why: "a hunk header of the diff is broken" } }
+    (value, at)
+}
+
+/// The start and the count of one side of a hunk header, at `pos`.
+priv fn header_side(line: str, pos: u64) -> (u32, u32, u64) fails { NoAnswer } {
+    let start = header_count(line, pos)?
+    if start.1 < line.len() && line.byte(start.1) == ',' {
+        let count = header_count(line, start.1 + 1)?
+        return (start.0, count.0, count.1)
+    }
+    (start.0, 1, start.1)
+}
+
+priv fn hunk_header(line: str) -> DiffHunk fails { NoAnswer } {
+    if !line.starts_with("@@ -") { fail NoAnswer { why: "a hunk header of the diff is broken" } }
+    let old_side = header_side(line, 4)?
+    if !bytes_starts_with_at(line, old_side.2, " +") { fail NoAnswer { why: "a hunk header of the diff is broken" } }
+    let new_side = header_side(line, old_side.2 + 2)?
+    if !bytes_starts_with_at(line, new_side.2, " @@") { fail NoAnswer { why: "a hunk header of the diff is broken" } }
+    DiffHunk {
+        old_start: old_side.0, old_count: old_side.1, new_start: new_side.0, new_count: new_side.1,
+        added_lines: 0, removed_lines: 0, raw_lines: [],
+    }
+}
+
+priv fn empty_diff_file() -> DiffFile {
+    DiffFile {
+        old_path: "", new_path: "", is_new: false, is_deleted: false, is_binary: false,
+        added_lines: 0, removed_lines: 0, hunks: [],
+    }
+}
+
+/// Read the output of `git diff`. Fails when a hunk is cut short or the text is no diff.
+priv fn parse_unified_diff(diff_text: str) -> Vec<DiffFile> fails { NoAnswer } {
+    let files: Vec<DiffFile> = []
+    let old_left: u32 = 0
+    let new_left: u32 = 0
+    for line in split_lines(diff_text) {
+        let n = files.len()
+        if old_left > 0 || new_left > 0 {
+            // The counts of the hunk say what belongs to it. A removed `-- x` prints as `--- x` and is no header.
+            let mark = if line.len() == 0 { ' ' } else { line.byte(0) }
+            if mark == '\\' { continue }
+            if (mark != '+' && mark != '-' && mark != ' ') || (mark != '+' && old_left == 0) || (mark != '-' && new_left == 0) {
+                fail NoAnswer { why: "a hunk of the diff does not match its header" }
+            }
+            let last = files[n - 1].hunks.len() - 1
+            if mark != '+' { old_left -= 1 } else {
+                files[n - 1].hunks[last].added_lines += 1
+                files[n - 1].added_lines += 1
+            }
+            if mark != '-' { new_left -= 1 } else {
+                files[n - 1].hunks[last].removed_lines += 1
+                files[n - 1].removed_lines += 1
+            }
+            files[n - 1].hunks[last].raw_lines.push(if line.len() == 0 { " " } else { line.clone() })
+            continue
+        }
+        if line.starts_with("diff --git ") {
+            let names = header_names(line[11..line.len()])?
+            let file = empty_diff_file()
+            file.old_path = names.0.clone()
+            file.new_path = names.1.clone()
+            files.push(file)
+        } else if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") {
+            fail NoAnswer { why: "a combined diff has no single state before it" }
+        } else if line.starts_with("--- ") {
+            let name = git_name(line[4..line.len()])?
+            if n == 0 || files[n - 1].hunks.len() > 0 { files.push(empty_diff_file()) }
+            let cur = files.len() - 1
+            if name.len() == 0 { files[cur].is_new = true }
+            files[cur].old_path = name
+        } else if n == 0 {
+            continue
+        } else if line.starts_with("+++ ") {
+            let name = git_name(line[4..line.len()])?
+            if name.len() == 0 { files[n - 1].is_deleted = true }
+            files[n - 1].new_path = name
+        } else if line.starts_with("@@") {
+            let hunk = hunk_header(line)?
+            old_left = hunk.old_count
+            new_left = hunk.new_count
+            files[n - 1].hunks.push(hunk)
+        } else if line.starts_with("new file mode ") {
+            files[n - 1].is_new = true
+        } else if line.starts_with("deleted file mode ") {
+            files[n - 1].is_deleted = true
+        } else if line.starts_with("rename from ") {
+            files[n - 1].old_path = plain_name(line[12..line.len()])?
+        } else if line.starts_with("copy from ") {
+            files[n - 1].old_path = plain_name(line[10..line.len()])?
+        } else if line.starts_with("rename to ") {
+            files[n - 1].new_path = plain_name(line[10..line.len()])?
+        } else if line.starts_with("copy to ") {
+            files[n - 1].new_path = plain_name(line[8..line.len()])?
+        } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            files[n - 1].is_binary = true
+        }
+    }
+    if old_left > 0 || new_left > 0 { fail NoAnswer { why: "the diff ends inside a hunk" } }
+    if files.len() == 0 && diff_text.trim().len() > 0 { fail NoAnswer { why: "the text is no Git diff" } }
+    files
+}
+
+/// Undo the hunks on the text after the change. `.None` when the text does not fit the diff.
+priv fn reconstruct_before_from_after(after_text: str, df: DiffFile) -> Option<str> {
+    let after: Vec<str> = if df.is_deleted { [] } else { split_lines(after_text) }
+    let out = std.bytes.Bytes.with_capacity(after_text.len() + 256)
+    let at: u64 = 0
+    for h in df.hunks {
+        // A hunk without new lines names the line before it.
+        let start = h.new_start.to_u64()
+        if h.new_count > 0 {
+            if start == 0 { return .None }
+            start -= 1
+        }
+        if start < at || start > after.len() { return .None }
+        while at < start {
+            out.push_str(after[at])
+            out.push_byte('\n')
+            at += 1
+        }
+        for row in h.raw_lines {
+            let mark = row.byte(0)
+            if mark != '-' {
+                if at >= after.len() || after[at] != row[1..row.len()] { return .None }
+                at += 1
+            }
+            if mark != '+' {
+                out.push_str(row[1..row.len()])
+                out.push_byte('\n')
+            }
+        }
+    }
+    while at < after.len() {
+        out.push_str(after[at])
+        out.push_byte('\n')
+        at += 1
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}

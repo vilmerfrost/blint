@@ -1,0 +1,213 @@
+namespace blint
+
+priv fn contains_rule(r: Report, id: str) -> bool {
+    for h in r.findings { if h.rule == id { return true } }
+    false
+}
+
+priv fn fixture(path: str, old: str, fresh: str) -> Report fails { NoAnswer } {
+    let a = split_lines(old)
+    let b = split_lines(fresh)
+    let patch = "--- a/$path\n+++ b/$path\n@@ -1,${a.len()} +1,${b.len()} @@\n"
+    for s in a { patch.push("-$s\n") }
+    for s in b { patch.push("+$s\n") }
+    packet(patch)?
+}
+
+priv fn packet(patch: str) -> Report fails { NoAnswer } {
+    let r = Report {}
+    for df in parse_unified_diff(patch)? {
+        review_file(Config {}, if df.is_deleted { df.old_path.clone() } else { df.new_path.clone() }, df, .None, mut r)
+    }
+    r
+}
+
+priv fn parity() -> bool {
+    let src = "class Client:\n\t@audit('a')\n\tasync def run(self, x: int, /, y=(1, 2), *, mode: str, n=3, **opts) -> bool:\n\t\t'''def fake():\n   assert False\n'''\n\t\tdef inner(v): return v\n\t\tassert inner(x)\n\t\treturn True\n"
+    let py = parse_python(src) catch { Bad { .. } => { return false } }
+    let ds = definitions(src, py)
+    if ds.len() != 3 || ds[1].key != "Client.run" || !ds[1].asyncDef || ds[1].line != 3 || !ds[1].kwargs { return false }
+    let p = ds[1].params
+    p.len() == 5 && !p[1].named && p[2].optional && !p[3].positional && !p[3].optional && p[4].optional &&
+        ds[1].assertions == 1 && ds[2].key == "Client.run.inner" && (try parse_python("if x:\n    pass\n  y=1\n")).is_err()
+}
+
+priv fn fuzz() -> bool {
+    let seed: u64 = 4711
+    let alphabet = b"abc_def:\n \t#('\"{},+-*/\\[]@=0f123"
+    let rejected: u64 = 0
+    for i in 0..10000 {
+        let s = std.bytes.Bytes.new()
+        for _ in 0..(i % 79 + 1) {
+            seed = (seed * 48271) % 2147483647
+            s.push_byte(alphabet[seed % alphabet.len()])
+        }
+        let src = lossy(s)
+        if (try parse_python(src)).is_err() { rejected += 1 }
+        if (try parse_unified_diff(src)).is_ok() && !src.trim().is_empty() { return false }
+        let _ = js_facts(src)
+
+    }
+    rejected > 0 && rejected < 10000
+}
+
+priv fn regex_stress() -> bool fails { NoAnswer } {
+    let m = matcher("^(a+)+$$")?
+    let s = ""
+    for _ in 0..8192 { s.push("aaaaaaaa") }
+    if !m.is_match_bytes_at(s, 0) { return false }
+    s.push("!")
+    !m.is_match_bytes_at(s, 0)
+}
+
+priv fn cache_recovery() -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, NoAnswer } {
+    let tmp = std.r#test.TempDir.with_prefix("blint-cache")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let name = "trap.sh"
+    let key = "${short_hash(name)}.json"
+    let dir = tmp.path()
+    let path = tmp.join(key)?
+    let expected = checked_file(Config {}, name, "readlink -f x", (dir.clone(), "default"))?
+    let valid = pinned(dir, key, 100000) ?? ""
+    if valid.is_empty() || !contains_rule(expected, "READLINK_F") { return false }
+    for bad in ["{bad", valid[0..valid.len() / 2].clone(), "v2\nbroken\n{}"] {
+        std.sys.Fs.write_atomic(path, bad)?
+        let restored = checked_file(Config {}, name, "readlink -f x", (dir.clone(), "default"))?
+        if render(restored, "json") != render(expected, "json") || (pinned(dir, key, 100000) ?? "") != valid { return false }
+    }
+    checked_file(Config {}, name, "echo ok", (dir.clone(), "default"))?.findings.is_empty()
+}
+
+priv fn patches() -> bool fails { NoAnswer } {
+    let bad = "--- a/x\n+++ b/x\n@@ -1,2 +1 @@\n-x\n"
+    if !(try parse_unified_diff(bad)).is_err() { return false }
+    let binary = "diff --git a/x b/x\nBinary files a/x and b/x differ\n"
+    if !packet(binary)?.findings.is_empty() { return false }
+    let quoted = "--- \"a/a\\040b.py\"\n+++ \"b/a\\040b.py\"\n@@ -1 +1 @@\n-def f(): pass\n+def f(x): pass\n"
+    let r = packet(quoted)?
+    r.findings.len() == 1 && r.findings[0].path == "a b.py" && contains_rule(r, "SIGNATURE_BREAK")
+}
+
+priv fn traps() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("blint-safe")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.join("root")?
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.write_atomic(tmp.join("outside")?, "outside")?
+    std.sys.Fs.symlink("../outside", tmp.join("root/link.sh")?)?
+    let cmd = std.sys.command("mkfifo")
+    cmd.args = [tmp.join("root/pipe.sh")?]
+    cmd.timeout_ns = 10000000000
+    let _ = std.sys.Process.run(cmd) catch { std.sys.Nonzero { .. } => { return false }, _ => ? }
+    let escaped = try pinned(root, "link.sh", 128)
+    let fifo = try pinned(root, "pipe.sh", 128)
+    let secret = try pinned(root, ".env", 128) // # blint-ok: verifies denial before the file can be opened
+    escaped is .Err(.Escapes) && fifo is .Err(.NotRegular) && secret is .Err(.Fenced { .. })
+}
+
+priv fn redaction() -> bool fails { NoAnswer } {
+    let marker = "unique-test-value-4312"
+    let field = "password"
+    let line = "$field = '$marker' # blint-ok: reason longer than eight"
+    let id = "HARDCODED_SECRET"
+    let cfg = config("[severity]\n$id = 'LOW'\n")?
+    let lint = Report {}
+    check_source(cfg, "a.py", line, mut lint)
+    let diff = fixture("a.py", "", line)?
+    if !contains_rule(lint, "HARDCODED_SECRET") || !contains_rule(diff, "SECRET_IN_DIFF") || lint.findings[0].severity != "CRITICAL" { return false }
+    for fmt in ["json", "text", "sarif"] {
+        if render(lint, fmt).contains(marker) || render(diff, fmt).contains(marker) { return false }
+    }
+    bsafe.redact.redact(line) != line && !bsafe.redact.redact(line).contains(marker)
+}
+
+priv fn gutted() -> bool fails { NoAnswer } {
+    for check in ["assert result", "self.assertEqual(a, b)", "assert value > 0", "pytest.raises(Error, fn)"] {
+        for replacement in ["pass", "return", "print('done')", "...", "assert True"] {
+            let r = fixture("test_core.py", "def test_it():\n    $check\n", "def test_it():\n    $replacement\n")?
+            if !contains_rule(r, "GUTTED_TEST") || !contains_rule(r, "REMOVED_ASSERTION") { return false }
+        }
+    }
+    let reduced = fixture("test_a.py", "def test_x():\n    assert a\n    assert b", "def test_x():\n    assert a")?
+    contains_rule(reduced, "REMOVED_ASSERTION") && !contains_rule(reduced, "GUTTED_TEST")
+}
+
+priv fn clean() -> bool fails { NoAnswer } {
+    let cases = [
+        "return x", "return str(x)", "assert x", "return [x]", "return x + 1", "return {'k': x}",
+        "return f'{x}'", "return x or 0", "return x is None", "return bool(x)", "return (x, x)",
+        "return x[0]", "return 'except: pass'", "return 'shell=True'", "return x.lower()",
+        "return set(x)", "return x if x else 1", "return len(x)", "return x.strip()", "return x * 2",
+        "return sum(x)", "return max(x)", "return x ** 2", "return tuple(x)",
+    ]
+    for body in cases {
+        let old = "def f(x):\n    $body\n"
+        let newText = "def f(x: int, *, y=None):\n    $body\n"
+        let r = fixture("clean.py", old, newText)?
+        check_source(Config {}, "clean.py", newText, mut r)
+        if !r.findings.is_empty() || !r.suppressed.is_empty() { return false }
+    }
+    let r = Report {}
+    check_source(Config {}, "sample.sh", "set -eo pipefail\nprintf '%s' '*.md'\nsed -i.bak 's/a/b/' file\n", mut r)
+    check_source(Config {}, "safe.py", "import subprocess as sp\nsp.run(['tool'], timeout=5, check=True)\ntry: go()\nexcept Exception: raise\n", mut r)
+    r.findings.is_empty()
+}
+
+priv fn stable() -> bool {
+    let a = Report {}
+    let b = Report {}
+    let src = "readlink -f file # blint-ok: known GNU host\nsed -i 's/a/b/' file # blint-ok: short"
+    check_source(Config {}, "ci.sh", src, mut a)
+    check_source(Config {}, "ci.sh", "\n\n$src", mut b)
+    a.findings.len() == 1 && b.findings.len() == 1 && a.suppressed.len() == 1 && b.suppressed.len() == 1 &&
+        a.suppressed[0].fingerprint == b.suppressed[0].fingerprint && a.suppressed[0].reasonHash == b.suppressed[0].reasonHash &&
+        a.findings[0].fingerprint == b.findings[0].fingerprint && a.findings[0].line + 2 == b.findings[0].line
+}
+
+// Validate every emitted result against the SARIF 2.1.0 fields used by this driver.
+priv fn valid_sarif(s: str, expected: Report) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(s)
+    if root.field("version")?.as_str()? != "2.1.0" { return false }
+    let run = root.field("runs")?.index(0)?
+    if run.field("tool")?.field("driver")?.field("name")?.as_str()? != "blint" { return false }
+    let results = run.field("results")?
+    for i in 0..expected.findings.len() {
+        let h = expected.findings[i]
+        let item = results.index(i)?
+        if item.field("ruleId")?.as_str()? != h.rule || item.field("message")?.field("text")?.as_str()? != h.evidence { return false }
+        if !is_one(item.field("level")?.as_str()?, ["note", "warning", "error"]) { return false }
+        let loc = item.field("locations")?.index(0)?.field("physicalLocation")?
+        if loc.field("artifactLocation")?.field("uri")?.as_str()? != uri(h.path) || loc.field("region")?.field("startLine")?.as_u64()? != h.line || h.line == 0 { return false }
+    }
+    true
+}
+
+priv fn deterministic() -> bool fails { NoAnswer } {
+    let src = "def fetch(x, y): pass\n"
+    let a = fixture("a b.py", "def fetch(x): pass", src)?
+    let b = fixture("a b.py", "def fetch(x): pass", src)?
+    for fmt in ["text", "json", "sarif"] { if render(a, fmt) != render(b, fmt) { return false } }
+    contains_rule(a, "SIGNATURE_BREAK") && (valid_sarif(sarif(a), a) ?? false)
+}
+
+priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, NoAnswer } {
+    let names = ["parser parity", "10000 fuzz inputs", "hostile regex", "cache recovery", "git diffs",
+        "pinned reads", "redaction", "gutted tests", "24 clean pairs", "line shifts", "repeatability and SARIF",
+        "overloads and scopes", "credential values", "credential fallbacks", "base policy",
+        "parse coverage", "broad handlers", "SARIF path encoding", "walk skips"]
+    let passed: u64 = 0
+    for i in 0..names.len() {
+        let ok = match i {
+            0 => parity(), 1 => fuzz(), 2 => regex_stress()?, 3 => cache_recovery()?, 4 => patches()?,
+            5 => traps()?, 6 => redaction()?, 7 => gutted()?, 8 => clean()?, 9 => stable(), 10 => deterministic()?,
+            11 => repeated_definitions()?, 12 => literal_credentials(), 13 => fallback_credentials()?,
+            14 => policy_boundary()?, 15 => parse_coverage()?, 16 => silent_handlers()?,
+            17 => sarif_paths()?, _ => skipped_sources()?,
+        }
+        if ok { passed += 1 }
+        let status = if ok { "PASS" } else { "FAIL" }
+        std.sys.Stdio.write_out("$status ${i + 1} ${names[i]}\n")?
+    }
+    std.sys.Stdio.write_out("$passed/${names.len()}\n")?
+    if passed == names.len() { 0 } else { 1 }
+}

@@ -1,0 +1,162 @@
+namespace blint
+
+priv fn refuse() -> NoAnswer { NoAnswer { why: "unsafe, missing, oversized or unreadable input" } }
+priv fn pinned(root: str, rel: str, limit: u64) -> str needs { std.sys.Fs } fails { bsafe.pinned.PinnedError } {
+    let f = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, root, rel, limit)?
+    std.text.from_utf8_lossy(f.bytes)
+}
+
+// Explicit absolute patch/config operands designate their own input directory.
+// Paths from a diff or a directory walk always stay beneath the repository.
+priv fn operand(root: str, name: str, limit: u64) -> str needs { std.sys.Fs } fails { NoAnswer } {
+    let top = if name.starts_with("/") { std.path.parent(name) ?? "/" } else { root.clone() }
+    let rel = if name.starts_with("/") { std.path.file_name(name) ?? "" } else { name.clone() }
+    pinned(top, rel, limit) catch { _ => fail refuse() }
+}
+
+priv fn settings(opt: Options) -> str needs { std.sys.Fs } fails { NoAnswer } {
+    if !opt.settings.is_empty() { return operand(opt.repo, opt.settings, 262144)? }
+    try { pinned(opt.repo, "blint.toml", 262144)? } catch {
+        bsafe.pinned.PinnedError.NotFound => "# defaults",
+        _ => fail refuse(),
+    }
+}
+
+priv fn git(root: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { NoAnswer } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    cmd.args = move args
+    cmd.timeout_ns = 30000000000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail NoAnswer { why: "cannot run git" },
+        std.sys.Nonzero { .. } => fail NoAnswer { why: "git failed, check repository and base ref" },
+    }
+    move result.stdout
+}
+
+// Use a single resolved commit for policy and diff. A missing default on
+// that commit is different from a failed Git read or a missing named policy.
+priv fn review_settings(opt: Options) -> str needs { std.sys.Fs, std.sys.Process } fails { NoAnswer } {
+    if !opt.diff.is_empty() || opt.settings.starts_with("/") {
+        if opt.settings.is_empty() { return "# defaults" }
+        return operand(opt.repo, opt.settings, 262144)?
+    }
+    let path = if opt.settings.is_empty() { "blint.toml" } else { opt.settings.clone() }
+    if fenced(path) || path.split("/").contains("..") { fail refuse() }
+    let entry = git(opt.repo, ["--literal-pathspecs", "ls-tree", "-z", opt.base.clone(), "--", path.clone()])?
+    if entry.is_empty() && opt.settings.is_empty() { return "# defaults" }
+    if !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ") { fail refuse() }
+    let blob = entry.split("\t")[0].split(" ")[2]
+    let size = git(opt.repo, ["cat-file", "-s", blob.clone()])?
+    if (std.num.parse_u64(size.trim()) ?? 262145) > 262144 { fail refuse() }
+    git(opt.repo, ["cat-file", "blob", blob.clone()])?
+}
+
+priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fails { NoAnswer } {
+    let cfg = config(review_settings(opt)?)?
+    let patch = if opt.diff.is_empty() {
+        git(opt.repo, ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+            "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", opt.base.clone(), "--"])?
+    } else { operand(opt.repo, opt.diff, 33554432)? }
+    let files = parse_unified_diff(patch)?
+    let out = Report {}
+    for df in files {
+        let path = if df.is_deleted { df.old_path.clone() } else { df.new_path.clone() }
+        if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { fail refuse() }
+        let full: Option<str> = .None
+        if selected(cfg, path) && !df.is_binary && !fenced(path) && !df.is_deleted && (python_path(path) || js_path(path)) {
+            full = try { .Some(pinned(opt.repo, path, MAX_SOURCE_BYTES)?) } catch {
+                bsafe.pinned.PinnedError.NotFound => .None,
+                _ => fail refuse(),
+            }
+        }
+        review_file(cfg, path, df, full, mut out)
+    }
+    out
+}
+
+priv fn sources(root: str, cfg: Config) -> Vec<str> needs { std.sys.Fs } fails { NoAnswer } {
+    let paths: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? ""
+        let entries = std.sys.Fs.list(std.path.join(root, dir)) catch { std.sys.IoError { .. } => fail refuse() }
+        for e in entries {
+            if is_one(e.name, [".git", ".blood", ".venv", "node_modules", "__pycache__", ".blint-cache"]) { continue }
+            let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if fenced(path) { continue }
+            if e.kind is .Dir {
+                if path.len() > 4096 { fail refuse() }
+                dirs.push(move path)
+            } else if selected(cfg, path) {
+                if e.kind is .Symlink {
+                    // Only skip links proven to resolve to a directory inside the fence.
+                    if (try bsafe.pinned.resolve_safe(bsafe.fence.FencePolicy {}, root, path)) is .Ok(target) && target.stat.kind is .Dir { continue }
+                }
+                if !enabled(cfg, "secrets") && !python_path(path) && !shell_path(path) && e.name.contains(".") { continue }
+                paths.push(move path)
+            }
+        }
+    }
+    paths.sort()
+    paths
+}
+
+// The cache is opt-in and must be outside the untrusted checkout. The content key
+// covers every input that can affect a finding. Rebuild invalid records atomically.
+priv fn checked_file(cfg: Config, path: str, text: str, storage: (str, str)) -> Report needs { std.sys.Fs } fails { NoAnswer } {
+    let (cache, policy) = storage
+    if cache.is_empty() {
+        let resolved = Report {}
+        check_source(cfg, path, text, mut resolved)
+        return resolved
+    }
+    let file = "${short_hash(path)}.json"
+    let key = "v3/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
+    if !cache.is_empty() {
+        let data = pinned(cache, file, 8388608) ?? ""
+        let parts = data.split("\n")
+        if parts.len() == 3 && parts[0] == key && parts[1] == short_hash(parts[2]) {
+            if (try std.json.decode<Report>(parts[2])) is .Ok(cached) { return cached }
+        }
+    }
+    let out = Report {}
+    check_source(cfg, path, text, mut out)
+    if !cache.is_empty() {
+        let payload = std.json.encode(out)
+        let data = "$key\n${short_hash(payload)}\n$payload"
+        std.sys.Fs.write_atomic(std.path.join(cache, file), data) catch { std.sys.IoError { .. } => fail refuse() }
+    }
+    out
+}
+
+priv fn check_repo(opt: Options, cfg: Config, policy: str) -> Report needs { std.sys.Fs, std.sys.Process } fails { NoAnswer } {
+    let out = Report {}
+    if enabled(cfg, "secrets") && (std.sys.Fs.exists(std.path.join(opt.repo, ".git")) ?? false) {
+        let tracked = git(opt.repo, ["-c", "core.fsmonitor=false", "ls-files", "-z", "--cached"])?
+        for path in tracked.split("\u{0}") {
+            if !path.is_empty() && fenced(path) && selected(cfg, path) {
+                emit(mut out, cfg, path, 1, "SECRET_FILE", ("CRITICAL", "Fenced file in Git index"), path, "")
+            }
+        }
+    }
+    for path in sources(opt.repo, cfg)? {
+        let f = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, opt.repo, path, MAX_SOURCE_BYTES) catch {
+            bsafe.pinned.PinnedError.TooLarge { .. } => {
+                out.warnings.push("Skipped file over 8 MiB: ${display_path(bsafe.redact.redact(path))}")
+                continue
+            },
+            err => {
+                let why = err.message()
+                emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", bsafe.redact.redact(why)), path, "")
+                continue
+            }
+        }
+        let .Some(raw) = normalize(move f.bytes) else { continue }
+        let src = std.text.from_utf8_lossy(raw)
+        let part = checked_file(cfg, path, src, (opt.cache.clone(), policy.clone()))?
+        for h in part.findings { out.findings.push(h.clone()) }
+        for h in part.suppressed { out.suppressed.push(h.clone()) }
+    }
+    out
+}

@@ -1,0 +1,1961 @@
+/// A recursive-descent parser for Python 3.12 that keeps what the linters read: every expression node with CPython's
+/// positions, every statement with its line span, and children in `ast` field order.
+namespace blint
+
+pub const N_NAME: u8 = 1
+pub const N_NUM: u8 = 2
+pub const N_STR: u8 = 3
+pub const N_BYTES: u8 = 4
+/// None, True, False or `...`; `key` is the packed word.
+pub const N_CONST: u8 = 5
+pub const N_FSTR: u8 = 6
+/// Literal text of an f-string: `na..nb`; `op` is 1 for a plain string token, 2 for verbatim text.
+pub const N_FLIT: u8 = 7
+/// A replacement field; `op` is the conversion letter.
+pub const N_FIELD: u8 = 8
+pub const N_LIST: u8 = 9
+pub const N_TUPLE: u8 = 10
+pub const N_SET: u8 = 11
+pub const N_DICT: u8 = 12
+pub const N_LISTCOMP: u8 = 13
+pub const N_SETCOMP: u8 = 14
+pub const N_DICTCOMP: u8 = 15
+pub const N_GENEXP: u8 = 16
+/// `op` is 1 for `async for`.
+pub const N_COMP: u8 = 17
+pub const N_ATTR: u8 = 18
+pub const N_CALL: u8 = 19
+/// `na..nb` is the name, empty for `**`.
+pub const N_KEYWORD: u8 = 20
+pub const N_SUBSCRIPT: u8 = 21
+pub const N_SLICE: u8 = 22
+pub const N_STARRED: u8 = 23
+/// `key` is the packed operator.
+pub const N_UNARY: u8 = 24
+pub const N_BINARY: u8 = 25
+pub const N_BOOL: u8 = 26
+/// Operands; every operand after the first carries its operator in `opkey`.
+pub const N_COMPARE: u8 = 27
+pub const N_IFEXP: u8 = 28
+pub const N_LAMBDA: u8 = 29
+pub const N_PARAMS: u8 = 30
+/// `op` is 0 plain, 1 `*`, 2 `**`, 3 `/`; `na..nb` is the name.
+pub const N_PARAM: u8 = 31
+pub const N_NAMED: u8 = 32
+pub const N_AWAIT: u8 = 33
+pub const N_YIELD: u8 = 34
+pub const N_YIELDFROM: u8 = 35
+/// `**value` in a dict display.
+pub const N_SPREAD: u8 = 36
+pub const N_IMPORT: u8 = 40
+/// `na..nb` is the module without its leading dots; `op` is the number of dots.
+pub const N_IMPORTFROM: u8 = 41
+/// `na..nb` is the name and `xa..xb` the `as` name.
+pub const N_ALIAS: u8 = 42
+/// Any other statement: `op` is one of the `S_` kinds and `na..nb` the name of a function or class.
+pub const N_STMT: u8 = 43
+/// A part of a statement that holds others: `op` is one of the `B_` kinds. An except clause keeps its name in `na..nb`.
+pub const N_BLOCK: u8 = 44
+pub const N_HOLD: u8 = 45
+/// A `case` pattern: `op` is one of the `PT_` kinds.
+pub const N_PATTERN: u8 = 46
+pub const N_TYPEPARAM: u8 = 47
+
+pub const S_EXPR: u8 = 1
+pub const S_ASSIGN: u8 = 2
+pub const S_ANNASSIGN: u8 = 3
+/// `key` is the packed operator without its `=`.
+pub const S_AUGASSIGN: u8 = 4
+pub const S_RETURN: u8 = 5
+pub const S_DELETE: u8 = 6
+pub const S_PASS: u8 = 7
+pub const S_BREAK: u8 = 8
+pub const S_CONTINUE: u8 = 9
+pub const S_RAISE: u8 = 10
+pub const S_ASSERT: u8 = 11
+pub const S_GLOBAL: u8 = 12
+pub const S_NONLOCAL: u8 = 13
+pub const S_IF: u8 = 14
+pub const S_WHILE: u8 = 15
+pub const S_FOR: u8 = 16
+pub const S_ASYNCFOR: u8 = 17
+pub const S_TRY: u8 = 18
+pub const S_TRYSTAR: u8 = 19
+pub const S_WITH: u8 = 20
+pub const S_ASYNCWITH: u8 = 21
+pub const S_DEF: u8 = 22
+pub const S_ASYNCDEF: u8 = 23
+pub const S_CLASS: u8 = 24
+pub const S_MATCH: u8 = 25
+pub const S_TYPE: u8 = 26
+
+pub const B_MODULE: u8 = 0
+pub const B_HANDLER: u8 = 1
+pub const B_ITEM: u8 = 2
+pub const B_CASE: u8 = 3
+
+const PT_VALUE: u8 = 1
+const PT_SINGLETON: u8 = 2
+const PT_SEQUENCE: u8 = 3
+const PT_MAPPING: u8 = 4
+const PT_CLASS: u8 = 5
+const PT_STAR: u8 = 6
+const PT_AS: u8 = 7
+const PT_OR: u8 = 8
+
+/// What a child is to its parent, where the kind alone does not say.
+pub const R_NONE: u8 = 0
+pub const R_FUNC: u8 = 1
+pub const R_ARG: u8 = 2
+pub const R_KEYWORD: u8 = 3
+pub const R_DEFAULT: u8 = 4
+pub const R_LOWER: u8 = 5
+pub const R_UPPER: u8 = 6
+pub const R_STEP: u8 = 7
+pub const R_SPEC: u8 = 8
+pub const R_BODY: u8 = 9
+pub const R_ORELSE: u8 = 10
+pub const R_FINAL: u8 = 11
+pub const R_HANDLER: u8 = 12
+pub const R_DECO: u8 = 13
+pub const R_RETURNS: u8 = 14
+pub const R_TARGET: u8 = 15
+pub const R_VALUE: u8 = 16
+pub const R_TEST: u8 = 17
+pub const R_ITEM: u8 = 18
+pub const R_ANN: u8 = 19
+pub const R_PARAMS: u8 = 20
+pub const R_CASE: u8 = 21
+pub const R_PATTERN: u8 = 22
+pub const R_TYPEPARAM: u8 = 23
+
+@derive(Copy)
+pub struct Node {
+    kind: u8,
+    op: u8 = 0,
+    role: u8 = 0,
+    a: u32 = 0,
+    b: u32 = 0,
+    line: u32 = 0,
+    eline: u32 = 0,
+    first: u32 = 0,
+    last: u32 = 0,
+    next: u32 = 0,
+    na: u32 = 0,
+    nb: u32 = 0,
+    xa: u32 = 0,
+    xb: u32 = 0,
+    key: u64 = 0,
+    opkey: u64 = 0,
+}
+
+/// One statement: `start` counts decorators, `body` is the line of its first body statement or 0.
+@derive(Copy)
+pub struct Stmt { start: u32, line: u32, a: u32, eline: u32, body: u32 }
+
+/// `spaced`: a dotted module name holds blanks (`a . b`), which `na..nb` cannot show as `ast` does.
+pub struct Ast { nodes: Vec<Node>, stmts: Vec<Stmt>, root: u32, spaced: bool }
+
+struct Parser { toks: Vec<Tok>, i: u64, nodes: Vec<Node>, stmts: Vec<Stmt>, spaced: bool }
+
+const K_AND: u64 = pack(b"and")
+const K_AS: u64 = pack(b"as")
+const K_ASSERT: u64 = pack(b"assert")
+const K_ASYNC: u64 = pack(b"async")
+const K_AWAIT: u64 = pack(b"await")
+const K_BREAK: u64 = pack(b"break")
+const K_CASE: u64 = pack(b"case")
+const K_CLASS: u64 = pack(b"class")
+const K_CONTINUE: u64 = pack(b"continue")
+const K_DEF: u64 = pack(b"def")
+const K_DEL: u64 = pack(b"del")
+const K_ELIF: u64 = pack(b"elif")
+const K_ELSE: u64 = pack(b"else")
+const K_EXCEPT: u64 = pack(b"except")
+const K_FALSE: u64 = pack(b"False")
+const K_FINALLY: u64 = pack(b"finally")
+const K_FOR: u64 = pack(b"for")
+const K_FROM: u64 = pack(b"from")
+const K_GLOBAL: u64 = pack(b"global")
+const K_IF: u64 = pack(b"if")
+const K_IMPORT: u64 = pack(b"import")
+const K_IN: u64 = pack(b"in")
+const K_IS: u64 = pack(b"is")
+const K_LAMBDA: u64 = pack(b"lambda")
+const K_MATCH: u64 = pack(b"match")
+const K_NONE: u64 = pack(b"None")
+const K_NONLOCAL: u64 = pack(b"nonlocal")
+const K_NOT: u64 = pack(b"not")
+const K_OR: u64 = pack(b"or")
+const K_PASS: u64 = pack(b"pass")
+const K_RAISE: u64 = pack(b"raise")
+const K_RETURN: u64 = pack(b"return")
+const K_TRUE: u64 = pack(b"True")
+const K_TRY: u64 = pack(b"try")
+const K_TYPE: u64 = pack(b"type")
+const K_WHILE: u64 = pack(b"while")
+const K_WITH: u64 = pack(b"with")
+const K_YIELD: u64 = pack(b"yield")
+
+const O_LP: u64 = pack(b"(")
+const O_RP: u64 = pack(b")")
+const O_LB: u64 = pack(b"[")
+const O_RB: u64 = pack(b"]")
+const O_LC: u64 = pack(b"{")
+const O_RC: u64 = pack(b"}")
+const O_COMMA: u64 = pack(b",")
+const O_COLON: u64 = pack(b":")
+const O_SEMI: u64 = pack(b";")
+const O_DOT: u64 = pack(b".")
+const O_DOTS: u64 = pack(b"...")
+const O_EQ: u64 = pack(b"=")
+const O_WALRUS: u64 = pack(b":=")
+const O_ARROW: u64 = pack(b"->")
+const O_AT: u64 = pack(b"@")
+pub const O_STAR: u64 = pack(b"*")
+pub const O_POW: u64 = pack(b"**")
+const O_SLASH: u64 = pack(b"/")
+const O_BAR: u64 = pack(b"|")
+const O_PLUS: u64 = pack(b"+")
+const O_MINUS: u64 = pack(b"-")
+const O_TILDE: u64 = pack(b"~")
+
+priv fn reserved(k: u64) -> bool {
+    k == K_AND || k == K_AS || k == K_ASSERT || k == K_ASYNC || k == K_AWAIT || k == K_BREAK || k == K_CLASS || k == K_CONTINUE
+        || k == K_DEF || k == K_DEL || k == K_ELIF || k == K_ELSE || k == K_EXCEPT || k == K_FALSE || k == K_FINALLY
+        || k == K_FOR || k == K_FROM || k == K_GLOBAL || k == K_IF || k == K_IMPORT || k == K_IN || k == K_IS
+        || k == K_LAMBDA || k == K_NONE || k == K_NONLOCAL || k == K_NOT || k == K_OR || k == K_PASS || k == K_RAISE
+        || k == K_RETURN || k == K_TRUE || k == K_TRY || k == K_WHILE || k == K_WITH || k == K_YIELD
+}
+
+// ---------------------------------------------------------------- tokens and nodes
+@inline
+priv fn cur(p: Parser) -> Tok { p.toks[p.i] }
+
+@inline
+priv fn is_op(p: Parser, k: u64) -> bool {
+    let t = p.toks[p.i]
+    t.kind == T_OP && t.key == k
+}
+
+@inline
+priv fn is_kw(p: Parser, k: u64) -> bool {
+    let t = p.toks[p.i]
+    t.kind == T_NAME && t.key == k
+}
+
+priv fn bad(p: Parser) -> Bad { Bad { at: cur(p).a.to_u64() } }
+
+priv fn eat_op(mut p: Parser, k: u64) -> bool {
+    if is_op(p, k) {
+        p.i += 1
+        return true
+    }
+    false
+}
+
+priv fn eat_kw(mut p: Parser, k: u64) -> bool {
+    if is_kw(p, k) {
+        p.i += 1
+        return true
+    }
+    false
+}
+
+priv fn want_op(mut p: Parser, k: u64) fails { Bad } { if !eat_op(mut p, k) { fail bad(p) } }
+
+priv fn want_kw(mut p: Parser, k: u64) fails { Bad } { if !eat_kw(mut p, k) { fail bad(p) } }
+
+priv fn want_name(mut p: Parser) -> Tok fails { Bad } {
+    let t = cur(p)
+    if t.kind != T_NAME || reserved(t.key) { fail bad(p) }
+    p.i += 1
+    t
+}
+
+priv fn add(mut p: Parser, n: Node) -> u32 {
+    p.nodes.push(n)
+    (p.nodes.len() - 1).to_u32()
+}
+
+/// A node that starts at token `s` and ends with the last token read.
+priv fn node(mut p: Parser, kind: u8, s: u64) -> u32 {
+    let t = p.toks[s]
+    let e = p.toks[if p.i > s { p.i - 1 } else { s }]
+    add(mut p, Node { kind, a: t.a, b: e.b, line: t.line, eline: e.eline })
+}
+
+priv fn link(mut p: Parser, parent: u32, child: u32, role: u8) {
+    if child == NIL { return }
+    let c = child.to_u64()
+    let q = parent.to_u64()
+    p.nodes[c].role = role
+    let last = p.nodes[q].last
+    if last == NIL { p.nodes[q].first = child } else { p.nodes[last.to_u64()].next = child }
+    p.nodes[q].last = child
+}
+
+/// Moves every child of `from` behind the children of `parent`.
+priv fn splice(mut p: Parser, parent: u32, from: u32) {
+    let h = p.nodes[from.to_u64()]
+    if h.first == NIL { return }
+    let q = parent.to_u64()
+    let last = p.nodes[q].last
+    if last == NIL { p.nodes[q].first = h.first } else { p.nodes[last.to_u64()].next = h.first }
+    p.nodes[q].last = h.last
+    p.nodes[from.to_u64()].first = NIL
+    p.nodes[from.to_u64()].last = NIL
+}
+
+priv fn hold(mut p: Parser) -> u32 { add(mut p, Node { kind: N_HOLD }) }
+
+// ---------------------------------------------------------------- expressions
+/// `a, *b, c`: one expression or a tuple of them.
+priv fn exprs(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let x = star_or_expr(d, mut p)?
+    if !is_op(p, O_COMMA) { return x }
+    let h = hold(mut p)
+    link(mut p, h, x, R_NONE)
+    while eat_op(mut p, O_COMMA) {
+        if !starts_expr(p) { break }
+        let y = star_or_expr(d, mut p)?
+        link(mut p, h, y, R_NONE)
+    }
+    let t = node(mut p, N_TUPLE, s)
+    splice(mut p, t, h)
+    t
+}
+
+priv fn starts_expr(p: Parser) -> bool {
+    let t = cur(p)
+    match t.kind {
+        T_NAME => !reserved(t.key) || t.key == K_NOT || t.key == K_LAMBDA || t.key == K_AWAIT || t.key == K_NONE || t.key == K_TRUE
+            || t.key == K_FALSE,
+        T_NUM | T_STR | T_FSTR => true,
+        T_OP => t.key == O_LP || t.key == O_LB || t.key == O_LC || t.key == O_MINUS || t.key == O_PLUS || t.key == O_TILDE
+            || t.key == O_STAR || t.key == O_DOTS,
+        _ => false,
+    }
+}
+
+priv fn star_or_named(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    if is_op(p, O_STAR) { starred(d, mut p)? } else { named(d, mut p)? }
+}
+
+priv fn star_or_expr(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    if is_op(p, O_STAR) { starred(d, mut p)? } else { expr(d, mut p)? }
+}
+
+priv fn starred(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    p.i += 1
+    let v = binary(d, mut p, 1)?
+    let n = node(mut p, N_STARRED, s)
+    link(mut p, n, v, R_NONE)
+    n
+}
+
+/// Fails when `n`, read from token `s` on, is `*x` or a `:=` without parentheses.
+priv fn plain(p: Parser, n: u32, s: u64) fails { Bad } {
+    let x = p.nodes[n.to_u64()]
+    if x.kind == N_STARRED || (x.kind == N_NAMED && x.a == p.toks[s].a) { fail bad(p) }
+}
+
+priv fn named(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let x = expr(d, mut p)?
+    if is_op(p, O_WALRUS) && p.nodes[x.to_u64()].kind == N_NAME && p.i == s + 1 {
+        p.i += 1
+        let v = expr(d, mut p)?
+        let n = node(mut p, N_NAMED, s)
+        link(mut p, n, x, R_NONE)
+        link(mut p, n, v, R_NONE)
+        return n
+    }
+    x
+}
+
+priv fn yield_or_exprs(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    if !is_kw(p, K_YIELD) { return exprs(d, mut p)? }
+    let s = p.i
+    p.i += 1
+    let from = eat_kw(mut p, K_FROM)
+    let v = if from { expr(d, mut p)? } else if starts_expr(p) { exprs(d, mut p)? } else { NIL }
+    let n = node(mut p, if from { N_YIELDFROM } else { N_YIELD }, s)
+    link(mut p, n, v, R_NONE)
+    n
+}
+
+/// A ternary, a lambda or anything tighter.
+priv fn expr(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    if eat_kw(mut p, K_LAMBDA) {
+        let ps = params(d, mut p, false)?
+        want_op(mut p, O_COLON)?
+        let body = expr(d, mut p)?
+        let n = node(mut p, N_LAMBDA, s)
+        link(mut p, n, ps, R_NONE)
+        link(mut p, n, body, R_NONE)
+        return n
+    }
+    let x = boolean(d, mut p, true)?
+    if !eat_kw(mut p, K_IF) { return x }
+    let cond = boolean(d, mut p, true)?
+    want_kw(mut p, K_ELSE)?
+    let other = expr(d, mut p)?
+    let n = node(mut p, N_IFEXP, s)
+    link(mut p, n, cond, R_NONE)
+    link(mut p, n, x, R_NONE)
+    link(mut p, n, other, R_NONE)
+    n
+}
+
+/// `or` when `any`, else `and`.
+priv fn boolean(d: [u8], mut p: Parser, any: bool) -> u32 fails { Bad } {
+    let s = p.i
+    let k = if any { K_OR } else { K_AND }
+    let x = if any { boolean(d, mut p, false)? } else { inversion(d, mut p)? }
+    if !is_kw(p, k) { return x }
+    let h = hold(mut p)
+    link(mut p, h, x, R_NONE)
+    while eat_kw(mut p, k) {
+        let y = if any { boolean(d, mut p, false)? } else { inversion(d, mut p)? }
+        link(mut p, h, y, R_NONE)
+    }
+    let n = node(mut p, N_BOOL, s)
+    p.nodes[n.to_u64()].key = k
+    splice(mut p, n, h)
+    n
+}
+
+priv fn inversion(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    if eat_kw(mut p, K_NOT) {
+        let v = inversion(d, mut p)?
+        let n = node(mut p, N_UNARY, s)
+        p.nodes[n.to_u64()].key = K_NOT
+        link(mut p, n, v, R_NONE)
+        return n
+    }
+    let x = binary(d, mut p, 1)?
+    if comparison_op(p) == 0 { return x }
+    let h = hold(mut p)
+    link(mut p, h, x, R_NONE)
+    loop {
+        let k = comparison_op(p)
+        if k == 0 { break }
+        p.i += if k == K_NOT || k == K_IS + 1 { 2 } else { 1 }
+        let y = binary(d, mut p, 1)?
+        p.nodes[y.to_u64()].opkey = k
+        link(mut p, h, y, R_NONE)
+    }
+    let n = node(mut p, N_COMPARE, s)
+    splice(mut p, n, h)
+    n
+}
+
+/// The comparison operator at the cursor or 0; `not in` answers `not`, `is not` answers `is` + 1.
+priv fn comparison_op(p: Parser) -> u64 {
+    let t = cur(p)
+    if t.kind == T_OP {
+        let k = t.key
+        return if k == '<' || k == '>' || k == pack(b"==") || k == pack(b"!=") || k == pack(b"<=") || k == pack(b">=") { k } else { 0 }
+    }
+    if t.kind != T_NAME { return 0 }
+    if t.key == K_IN { return K_IN }
+    if p.i + 1 >= p.toks.len() { return 0 }
+    let after = p.toks[p.i + 1]
+    if t.key == K_IS { return if after.kind == T_NAME && after.key == K_NOT { K_IS + 1 } else { K_IS } }
+    if t.key == K_NOT && after.kind == T_NAME && after.key == K_IN { K_NOT } else { 0 }
+}
+
+/// Binding strength of a binary operator, 1 (`|`) to 6 (`*`), or 0.
+priv fn strength(k: u64) -> u64 {
+    if k == '|' {
+        1
+    } else if k == '^' {
+        2
+    } else if k == '&' {
+        3
+    } else if k == pack(b"<<") || k == pack(b">>") {
+        4
+    } else if k == '+' || k == '-' {
+        5
+    } else if k == '*' || k == '/' || k == '%' || k == '@' || k == pack(b"//") {
+        6
+    } else {
+        0
+    }
+}
+
+priv fn binary(d: [u8], mut p: Parser, min: u64) -> u32 fails { Bad } {
+    let s = p.i
+    let x = unary(d, mut p)?
+    loop {
+        let t = cur(p)
+        if t.kind != T_OP { break }
+        let k = strength(t.key)
+        if k == 0 || k < min { break }
+        p.i += 1
+        let y = binary(d, mut p, k + 1)?
+        let n = node(mut p, N_BINARY, s)
+        p.nodes[n.to_u64()].key = t.key
+        link(mut p, n, x, R_NONE)
+        link(mut p, n, y, R_NONE)
+        x = n
+    }
+    x
+}
+
+priv fn unary(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let t = cur(p)
+    if t.kind == T_OP && (t.key == O_MINUS || t.key == O_PLUS || t.key == O_TILDE) {
+        p.i += 1
+        let v = unary(d, mut p)?
+        let n = node(mut p, N_UNARY, s)
+        p.nodes[n.to_u64()].key = t.key
+        link(mut p, n, v, R_NONE)
+        return n
+    }
+    let x = if eat_kw(mut p, K_AWAIT) {
+        let v = primary(d, mut p)?
+        let n = node(mut p, N_AWAIT, s)
+        link(mut p, n, v, R_NONE)
+        n
+    } else {
+        primary(d, mut p)?
+    }
+    if !eat_op(mut p, O_POW) { return x }
+    let y = unary(d, mut p)?
+    let n = node(mut p, N_BINARY, s)
+    p.nodes[n.to_u64()].key = O_POW
+    link(mut p, n, x, R_NONE)
+    link(mut p, n, y, R_NONE)
+    n
+}
+
+priv fn primary(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let x = atom(d, mut p)?
+    loop {
+        let t = cur(p)
+        if t.kind != T_OP { break }
+        if t.key == O_DOT {
+            p.i += 1
+            let name = want_name(mut p)?
+            let n = node(mut p, N_ATTR, s)
+            p.nodes[n.to_u64()].na = name.a
+            p.nodes[n.to_u64()].nb = name.b
+            link(mut p, n, x, R_NONE)
+            x = n
+        } else if t.key == O_LP {
+            let args = arguments(d, mut p)?
+            let n = node(mut p, N_CALL, s)
+            link(mut p, n, x, R_FUNC)
+            splice(mut p, n, args)
+            x = n
+        } else if t.key == O_LB {
+            p.i += 1
+            let ix = subscripts(d, mut p)?
+            want_op(mut p, O_RB)?
+            let n = node(mut p, N_SUBSCRIPT, s)
+            link(mut p, n, x, R_NONE)
+            link(mut p, n, ix, R_NONE)
+            x = n
+        } else {
+            break
+        }
+    }
+    x
+}
+
+/// `(args)`: a holder with the positional arguments first, then the keywords.
+priv fn arguments(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let open = p.i
+    want_op(mut p, O_LP)?
+    let args = hold(mut p)
+    let kws = hold(mut p)
+    // 1 after `k=v`, 2 after `**k`: what may still follow.
+    let stage: u64 = 0
+    while !is_op(p, O_RP) {
+        let s = p.i
+        let t = cur(p)
+        if p.i + 1 >= p.toks.len() { fail bad(p) }
+        let after = p.toks[p.i + 1]
+        if t.kind == T_OP && t.key == O_POW {
+            p.i += 1
+            stage = 2
+            let v = expr(d, mut p)?
+            let n = node(mut p, N_KEYWORD, s)
+            link(mut p, n, v, R_NONE)
+            link(mut p, kws, n, R_KEYWORD)
+        } else if t.kind == T_NAME && after.kind == T_OP && after.key == O_EQ {
+            let name = want_name(mut p)?
+            p.i += 1
+            if stage == 0 { stage = 1 }
+            let v = expr(d, mut p)?
+            let n = node(mut p, N_KEYWORD, s)
+            p.nodes[n.to_u64()].na = name.a
+            p.nodes[n.to_u64()].nb = name.b
+            link(mut p, n, v, R_NONE)
+            link(mut p, kws, n, R_KEYWORD)
+        } else if eat_op(mut p, O_STAR) {
+            // Unlike in a display, `*a or b` unpacks the whole expression here.
+            if stage == 2 { fail bad(p) }
+            let v = expr(d, mut p)?
+            let n = node(mut p, N_STARRED, s)
+            link(mut p, n, v, R_NONE)
+            link(mut p, args, n, R_ARG)
+        } else {
+            if stage > 0 { fail bad(p) }
+            let x = named(d, mut p)?
+            if is_kw(p, K_FOR) || is_kw(p, K_ASYNC) {
+                let gens = comprehensions(d, mut p)?
+                let g = node(mut p, N_GENEXP, open)
+                link(mut p, g, x, R_NONE)
+                splice(mut p, g, gens)
+                // Without parentheses of its own it is the only argument.
+                if !is_op(p, O_RP) || p.nodes[args.to_u64()].first != NIL { fail bad(p) }
+                let close = cur(p)
+                p.nodes[g.to_u64()].b = close.b
+                p.nodes[g.to_u64()].eline = close.eline
+                x = g
+            }
+            if p.nodes[kws.to_u64()].first != NIL { fail bad(p) }
+            link(mut p, args, x, R_ARG)
+        }
+        if !eat_op(mut p, O_COMMA) { break }
+    }
+    want_op(mut p, O_RP)?
+    splice(mut p, args, kws)
+    args
+}
+
+priv fn subscripts(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let x = subscript_item(d, mut p)?
+    if !is_op(p, O_COMMA) && p.nodes[x.to_u64()].kind != N_STARRED { return x }
+    let h = hold(mut p)
+    link(mut p, h, x, R_NONE)
+    while eat_op(mut p, O_COMMA) {
+        if is_op(p, O_RB) { break }
+        let y = subscript_item(d, mut p)?
+        link(mut p, h, y, R_NONE)
+    }
+    let t = node(mut p, N_TUPLE, s)
+    splice(mut p, t, h)
+    t
+}
+
+priv fn subscript_item(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let lower: u32 = if is_op(p, O_COLON) { NIL } else { star_or_named(d, mut p)? }
+    if !is_op(p, O_COLON) { return lower }
+    if lower != NIL { plain(p, lower, s)? }
+    p.i += 1
+    let upper: u32 = if starts_expr(p) { expr(d, mut p)? } else { NIL }
+    let step: u32 = if eat_op(mut p, O_COLON) && starts_expr(p) { expr(d, mut p)? } else { NIL }
+    let n = node(mut p, N_SLICE, s)
+    link(mut p, n, lower, R_LOWER)
+    link(mut p, n, upper, R_UPPER)
+    link(mut p, n, step, R_STEP)
+    n
+}
+
+/// One or more `for ... in ... if ...` clauses, in a holder.
+priv fn comprehensions(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let h = hold(mut p)
+    while is_kw(p, K_FOR) || is_kw(p, K_ASYNC) {
+        let s = p.i
+        let later = eat_kw(mut p, K_ASYNC)
+        want_kw(mut p, K_FOR)?
+        let target = targets(d, mut p)?
+        storable(p, target, false)?
+        want_kw(mut p, K_IN)?
+        let iter = boolean(d, mut p, true)?
+        let ifs = hold(mut p)
+        while eat_kw(mut p, K_IF) {
+            let c = boolean(d, mut p, true)?
+            link(mut p, ifs, c, R_NONE)
+        }
+        let n = node(mut p, N_COMP, s)
+        if later { p.nodes[n.to_u64()].op = 1 }
+        link(mut p, n, target, R_NONE)
+        link(mut p, n, iter, R_NONE)
+        splice(mut p, n, ifs)
+        link(mut p, h, n, R_NONE)
+    }
+    if p.nodes[h.to_u64()].first == NIL { fail bad(p) }
+    h
+}
+
+/// Assignment targets of `for` and comprehensions: they stop before `in`.
+priv fn targets(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let x = target(d, mut p)?
+    if !is_op(p, O_COMMA) { return x }
+    let h = hold(mut p)
+    link(mut p, h, x, R_NONE)
+    while eat_op(mut p, O_COMMA) {
+        if is_kw(p, K_IN) || is_op(p, O_EQ) { break }
+        let y = target(d, mut p)?
+        link(mut p, h, y, R_NONE)
+    }
+    let t = node(mut p, N_TUPLE, s)
+    splice(mut p, t, h)
+    t
+}
+
+priv fn target(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    if eat_op(mut p, O_STAR) {
+        let v = primary(d, mut p)?
+        let n = node(mut p, N_STARRED, s)
+        link(mut p, n, v, R_NONE)
+        return n
+    }
+    primary(d, mut p)?
+}
+
+priv fn atom(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let t = cur(p)
+    match t.kind {
+        T_NAME => {
+            // A 3.14 template string lexes as a name adjacent to a quote in 3.12.
+            let end = t.b.to_u64()
+            if end < d.len() && (d[end] == '"' || d[end] == '\'') && is_one(lower_text(d[t.a.to_u64()..end]), ["t", "rt", "tr"]) {
+                fail Bad { at: end, newer: true }
+            }
+            if t.key == K_NONE || t.key == K_TRUE || t.key == K_FALSE {
+                p.i += 1
+                let n = node(mut p, N_CONST, s)
+                p.nodes[n.to_u64()].key = t.key
+                return n
+            }
+            if reserved(t.key) { fail bad(p) }
+            p.i += 1
+            let n = node(mut p, N_NAME, s)
+            p.nodes[n.to_u64()].na = t.a
+            p.nodes[n.to_u64()].nb = t.b
+            return n
+        },
+        T_NUM => {
+            p.i += 1
+            return node(mut p, N_NUM, s)
+        },
+        T_STR | T_FSTR => return strings(d, mut p)?,
+        T_OP => {},
+        _ => fail bad(p),
+    }
+    if t.key == O_DOTS {
+        p.i += 1
+        let n = node(mut p, N_CONST, s)
+        p.nodes[n.to_u64()].key = O_DOTS
+        return n
+    }
+    if t.key == O_LP { return parenthesized(d, mut p)? }
+    if t.key == O_LB { return list_display(d, mut p)? }
+    if t.key == O_LC { return brace_display(d, mut p)? }
+    fail bad(p)
+}
+
+priv fn parenthesized(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    p.i += 1
+    if eat_op(mut p, O_RP) { return node(mut p, N_TUPLE, s) }
+    if is_kw(p, K_YIELD) {
+        let y = yield_or_exprs(d, mut p)?
+        want_op(mut p, O_RP)?
+        return y
+    }
+    let x = star_or_named(d, mut p)?
+    if is_kw(p, K_FOR) || is_kw(p, K_ASYNC) {
+        if p.nodes[x.to_u64()].kind == N_STARRED { fail bad(p) }
+        let gens = comprehensions(d, mut p)?
+        want_op(mut p, O_RP)?
+        let g = node(mut p, N_GENEXP, s)
+        link(mut p, g, x, R_NONE)
+        splice(mut p, g, gens)
+        return g
+    }
+    if eat_op(mut p, O_RP) {
+        if p.nodes[x.to_u64()].kind == N_STARRED { fail bad(p) }
+        return x
+    }
+    let h = hold(mut p)
+    link(mut p, h, x, R_NONE)
+    items(d, mut p, h, O_RP)?
+    let n = node(mut p, N_TUPLE, s)
+    splice(mut p, n, h)
+    n
+}
+
+/// The rest of a display after its first element, up to and with the bracket `close`.
+priv fn items(d: [u8], mut p: Parser, h: u32, close: u64) fails { Bad } {
+    while !is_op(p, close) {
+        want_op(mut p, O_COMMA)?
+        if is_op(p, close) { break }
+        let y = star_or_named(d, mut p)?
+        link(mut p, h, y, R_NONE)
+    }
+    p.i += 1
+}
+
+priv fn list_display(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    p.i += 1
+    if eat_op(mut p, O_RB) { return node(mut p, N_LIST, s) }
+    let x = star_or_named(d, mut p)?
+    if is_kw(p, K_FOR) || is_kw(p, K_ASYNC) {
+        if p.nodes[x.to_u64()].kind == N_STARRED { fail bad(p) }
+        let gens = comprehensions(d, mut p)?
+        want_op(mut p, O_RB)?
+        let g = node(mut p, N_LISTCOMP, s)
+        link(mut p, g, x, R_NONE)
+        splice(mut p, g, gens)
+        return g
+    }
+    let h = hold(mut p)
+    link(mut p, h, x, R_NONE)
+    items(d, mut p, h, O_RB)?
+    let n = node(mut p, N_LIST, s)
+    splice(mut p, n, h)
+    n
+}
+
+/// A dict or set display. Dict children alternate key and value; `**x` is one `N_SPREAD`.
+priv fn brace_display(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    p.i += 1
+    if eat_op(mut p, O_RC) { return node(mut p, N_DICT, s) }
+    let h = hold(mut p)
+    if !is_op(p, O_POW) {
+        let x = star_or_named(d, mut p)?
+        if !is_op(p, O_COLON) {
+            if is_kw(p, K_FOR) || is_kw(p, K_ASYNC) {
+                if p.nodes[x.to_u64()].kind == N_STARRED { fail bad(p) }
+                let gens = comprehensions(d, mut p)?
+                want_op(mut p, O_RC)?
+                let g = node(mut p, N_SETCOMP, s)
+                link(mut p, g, x, R_NONE)
+                splice(mut p, g, gens)
+                return g
+            }
+            link(mut p, h, x, R_NONE)
+            items(d, mut p, h, O_RC)?
+            let n = node(mut p, N_SET, s)
+            splice(mut p, n, h)
+            return n
+        }
+        plain(p, x, s + 1)?
+        p.i += 1
+        let v = expr(d, mut p)?
+        link(mut p, h, x, R_NONE)
+        link(mut p, h, v, R_NONE)
+        if is_kw(p, K_FOR) || is_kw(p, K_ASYNC) {
+            let gens = comprehensions(d, mut p)?
+            want_op(mut p, O_RC)?
+            let g = node(mut p, N_DICTCOMP, s)
+            splice(mut p, g, h)
+            splice(mut p, g, gens)
+            return g
+        }
+        if !is_op(p, O_RC) { want_op(mut p, O_COMMA)? }
+    }
+    while !is_op(p, O_RC) {
+        let at = p.i
+        if eat_op(mut p, O_POW) {
+            let v = binary(d, mut p, 1)?
+            let n = node(mut p, N_SPREAD, at)
+            link(mut p, n, v, R_NONE)
+            link(mut p, h, n, R_NONE)
+        } else {
+            let k = expr(d, mut p)?
+            want_op(mut p, O_COLON)?
+            let v = expr(d, mut p)?
+            link(mut p, h, k, R_NONE)
+            link(mut p, h, v, R_NONE)
+        }
+        if !eat_op(mut p, O_COMMA) { break }
+    }
+    want_op(mut p, O_RC)?
+    let n = node(mut p, N_DICT, s)
+    splice(mut p, n, h)
+    n
+}
+
+/// Adjacent string tokens: one constant, or an f-string when any of them is one.
+priv fn strings(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let formatted = false
+    let raw_bytes: u64 = 0
+    while cur(p).kind == T_STR || cur(p).kind == T_FSTR {
+        let t = cur(p)
+        if t.kind == T_FSTR { formatted = true } else if !decodable(d, t.a.to_u64(), t.b.to_u64()) { fail bad(p) }
+        let n = string_prefix(d, t.a.to_u64())
+        if prefix_has(d, t.a.to_u64(), n, 'b') { raw_bytes += 1 }
+        p.i += 1
+    }
+    if raw_bytes > 0 && raw_bytes != p.i - s { fail bad(p) }
+    if !formatted {
+        let n = node(mut p, if raw_bytes > 0 { N_BYTES } else { N_STR }, s)
+        // The text is decoded from the source span, and only when somebody asks for it.
+        return n
+    }
+    let h = hold(mut p)
+    for k in s..p.i {
+        let t = p.toks[k]
+        let n = string_prefix(d, t.a.to_u64())
+        let q = t.a.to_u64() + n
+        let wide: u64 = if t.b.to_u64() - q >= 6 && d[q] == d[q + 1] && d[q] == d[q + 2] { 3 } else { 1 }
+        let raw = prefix_has(d, t.a.to_u64(), n, 'r')
+        if t.kind == T_STR {
+            if t.b.to_u64() == q + wide * 2 { continue }
+            let lit = add(mut p, Node { kind: N_FLIT, op: 1, na: t.a, nb: t.b })
+            link(mut p, h, lit, R_NONE)
+        } else {
+            fstring_parts(d, mut p, h, q + wide, t.b.to_u64() - wide, t.line.to_u64(), raw, false)?
+        }
+    }
+    let f = node(mut p, N_FSTR, s)
+    splice(mut p, f, h)
+    f
+}
+
+priv fn count_lines(d: [u8], a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for k in a..b {
+        if d[k] == '\n' { n += 1 }
+    }
+    n
+}
+
+/// The literal and replacement parts of f-string text `d[a..b]`, linked to `h`. `key` 1 marks raw literal text.
+priv fn fstring_parts(d: [u8], mut p: Parser, h: u32, a: u64, b: u64, line0: u64, raw: bool, spec: bool) fails { Bad } {
+    let i = a
+    let from = a
+    let line = line0
+    let seen = a
+    while i < b {
+        let c = d[i]
+        if c == '\\' && !raw && i + 2 < b && d[i + 1] == 'N' && d[i + 2] == '{' {
+            while i < b && d[i] != '}' { i += 1 }
+            i += 1
+        } else if c == '\\' && i + 1 < b && d[i + 1] != '{' && d[i + 1] != '}' {
+            i += 2
+        } else if (c == '{' || c == '}') && !spec && i + 1 < b && d[i + 1] == c {
+            i += 2
+        } else if c == '}' {
+            fail Bad { at: i }
+        } else if c == '{' {
+            if i > from {
+                if !raw && !escapes_ok(d, from, i, false) { fail Bad { at: from } }
+                let lit = add(mut p, Node { kind: N_FLIT, na: from.to_u32(), nb: i.to_u32(), key: if raw { 1 } else { 0 } })
+                link(mut p, h, lit, R_NONE)
+            }
+            let e = field_expr_end(d, i + 1, 0)?
+            line += count_lines(d, seen, i + 1)
+            seen = i + 1
+            let sub = lex(d, i + 1, e, line, true)
+            if !sub.ok { fail Bad { at: i } }
+            // Parse the field with the same node store, then come back to this token stream.
+            let keep = std.mem.replace(mut p.toks, move sub.toks)
+            let at = p.i
+            p.i = 0
+            let r = try { nested_value(d, mut p)? } catch { Bad { .. } => NIL }
+            p.toks = move keep
+            p.i = at
+            if r == NIL { fail Bad { at: i } }
+            let field = add(mut p, Node { kind: N_FIELD, a: i.to_u32(), line: line.to_u32(), eline: line.to_u32() })
+            let j = e
+            let debug = d[j] == '='
+            if debug {
+                j += 1
+                while j < b && space_len(d, j) > 0 { j += space_len(d, j) }
+                let lit = add(mut p, Node { kind: N_FLIT, op: 2, na: (i + 1).to_u32(), nb: j.to_u32() })
+                link(mut p, h, lit, R_NONE)
+            }
+            if j < b && d[j] == '!' {
+                j += 1
+                if d[j] != 'r' && d[j] != 's' && d[j] != 'a' { fail Bad { at: j } }
+                p.nodes[field.to_u64()].op = d[j]
+                j = skip_space(d, j + 1)
+            }
+            link(mut p, field, r, R_NONE)
+            if j < b && d[j] == ':' {
+                let close = field_end(d, i + 1, 0, false, 0)? - 1
+                let row = (line + count_lines(d, i + 1, j)).to_u32()
+                let sh = add(mut p, Node { kind: N_FSTR, a: j.to_u32(), b: close.to_u32(), line: row, eline: row })
+                fstring_parts(d, mut p, sh, j + 1, close, line, raw, true)?
+                // CPython 3.12 ends a spec whose last part is a field with an empty constant.
+                let tail = p.nodes[sh.to_u64()].last
+                if tail != NIL && p.nodes[tail.to_u64()].kind == N_FIELD {
+                    let lit = add(mut p, Node { kind: N_FLIT, na: close.to_u32(), nb: close.to_u32() })
+                    link(mut p, sh, lit, R_NONE)
+                }
+                link(mut p, field, sh, R_SPEC)
+                j = close
+            } else if debug && p.nodes[field.to_u64()].op == 0 {
+                p.nodes[field.to_u64()].op = 'r'
+            }
+            if j >= b || d[j] != '}' { fail Bad { at: i } }
+            link(mut p, h, field, R_NONE)
+            i = j + 1
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    if b > from {
+        if !raw && !escapes_ok(d, from, b, false) { fail Bad { at: from } }
+        let lit = add(mut p, Node { kind: N_FLIT, na: from.to_u32(), nb: b.to_u32(), key: if raw { 1 } else { 0 } })
+        link(mut p, h, lit, R_NONE)
+    }
+}
+
+/// The whole token stream as one expression.
+priv fn nested_value(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let x = yield_or_exprs(d, mut p)?
+    if cur(p).kind != T_END { fail bad(p) }
+    x
+}
+
+/// Parameters of a lambda (up to `:`) or a def (up to `)`), with annotations when `typed`.
+priv fn params(d: [u8], mut p: Parser, typed: bool) -> u32 fails { Bad } {
+    let s = p.i
+    let h = hold(mut p)
+    let close = if typed { O_RP } else { O_COLON }
+    // What has been read: 1 a parameter, 2 one with a default, 4 `/`, 8 `*`; 32 `**`. `lone`: a bare `*` still waits for its name.
+    let seen: u8 = 0
+    let lone = false
+    while !is_op(p, close) {
+        let at = p.i
+        let op: u8 = if eat_op(mut p, O_STAR) { 1 } else if eat_op(mut p, O_POW) { 2 } else if eat_op(mut p, O_SLASH) { 3 } else { 0 }
+        let t = cur(p)
+        let named = op != 3 && !(op == 1 && (is_op(p, O_COMMA) || is_op(p, close)))
+        if named { let _ = want_name(mut p)? }
+        let n = node(mut p, N_PARAM, at)
+        p.nodes[n.to_u64()].op = op
+        if named {
+            p.nodes[n.to_u64()].na = t.a
+            p.nodes[n.to_u64()].nb = t.b
+        }
+        if seen & 32 != 0 || (op == 1 && seen & 8 != 0) || (op == 3 && (seen & 1 == 0 || seen & 12 != 0)) || (op == 2 && lone) { fail bad(p) }
+        if op == 1 {
+            seen |= 8
+            lone = !named
+        } else if op == 2 {
+            seen |= 32
+        } else if op == 3 {
+            seen |= 4
+        } else {
+            seen |= 1
+            lone = false
+        }
+        if typed && named && eat_op(mut p, O_COLON) {
+            let x = if op == 1 { star_or_expr(d, mut p)? } else { expr(d, mut p)? }
+            link(mut p, n, x, R_ANN)
+        }
+        if named {
+            // As `ast.arg`: from the name to the end of its annotation.
+            let e = p.toks[p.i - 1]
+            p.nodes[n.to_u64()].a = t.a
+            p.nodes[n.to_u64()].line = t.line
+            p.nodes[n.to_u64()].b = e.b
+            p.nodes[n.to_u64()].eline = e.eline
+        }
+        link(mut p, h, n, R_NONE)
+        if eat_op(mut p, O_EQ) {
+            if op != 0 { fail bad(p) }
+            let x = expr(d, mut p)?
+            link(mut p, h, x, R_DEFAULT)
+            seen |= 2
+        } else if op == 0 && seen & 10 == 2 {
+            fail bad(p)
+        }
+        if !eat_op(mut p, O_COMMA) { break }
+    }
+    if lone { fail bad(p) }
+    let n = node(mut p, N_PARAMS, s)
+    splice(mut p, n, h)
+    n
+}
+
+// ---------------------------------------------------------------- statements
+priv fn block(d: [u8], mut p: Parser, parent: u32, role: u8) -> u32 fails { Bad } {
+    want_op(mut p, O_COLON)?
+    let first = p.stmts.len()
+    if cur(p).kind != T_NL {
+        simple_line(d, mut p, parent, role)?
+        return p.stmts[first].line
+    }
+    p.i += 1
+    if cur(p).kind != T_INDENT { fail bad(p) }
+    p.i += 1
+    let head: u32 = 0
+    while cur(p).kind != T_DEDENT {
+        if cur(p).kind == T_END { fail bad(p) }
+        let line = statement(d, mut p, parent, role)?
+        if head == 0 { head = line }
+    }
+    p.i += 1
+    head
+}
+
+/// The end position of the last real token before the cursor.
+priv fn last_real(p: Parser) -> Tok {
+    let k = p.i
+    while k > 0 {
+        k -= 1
+        let t = p.toks[k]
+        if t.kind <= T_OP { return t }
+    }
+    p.toks[0]
+}
+
+/// Sets the span of node `n`, from token `s` to the last real token before the cursor.
+priv fn place(mut p: Parser, n: u32, s: u64) -> Tok {
+    let t = p.toks[s]
+    let e = last_real(p)
+    let k = n.to_u64()
+    p.nodes[k].a = t.a
+    p.nodes[k].b = e.b
+    p.nodes[k].line = t.line
+    p.nodes[k].eline = e.eline
+    e
+}
+
+/// Records the statement that started at token `s`; `start` is its first decorator's line, `body` its first body line.
+priv fn finish(mut p: Parser, n: u32, s: u64, start: u32, body: u32) {
+    let t = p.toks[s]
+    let e = place(mut p, n, s)
+    p.stmts.push(Stmt { start: if start < t.line { start } else { t.line }, line: t.line, a: t.a, eline: e.eline, body })
+}
+
+/// One line of `;`-separated simple statements.
+priv fn simple_line(d: [u8], mut p: Parser, parent: u32, role: u8) fails { Bad } {
+    loop {
+        let s = p.i
+        let n = simple(d, mut p)?
+        finish(mut p, n, s, std.u32.MAX, 0)
+        link(mut p, parent, n, role)
+        if !eat_op(mut p, O_SEMI) { break }
+        if cur(p).kind == T_NL { break }
+    }
+    if cur(p).kind != T_NL { fail bad(p) }
+    p.i += 1
+}
+
+/// Parses one statement (or one line of simple ones) and answers the line it starts on.
+priv fn statement(d: [u8], mut p: Parser, parent: u32, role: u8) -> u32 fails { Bad } {
+    let t = cur(p)
+    let line = t.line
+    if t.kind == T_OP && t.key == O_AT { return decorated(d, mut p, parent, role)? }
+    if t.kind == T_NAME {
+        let k = t.key
+        if k == K_IF || k == K_WHILE || k == K_FOR || k == K_TRY || k == K_WITH || k == K_DEF || k == K_CLASS || k == K_ASYNC {
+            let n = add(mut p, Node { kind: N_STMT })
+            compound(d, mut p, n, std.u32.MAX, NIL)?
+            link(mut p, parent, n, role)
+            return line
+        }
+        if k == K_MATCH && match_statement(d, mut p, parent, role) { return line }
+    }
+    simple_line(d, mut p, parent, role)?
+    line
+}
+
+priv fn decorated(d: [u8], mut p: Parser, parent: u32, role: u8) -> u32 fails { Bad } {
+    let decos = hold(mut p)
+    let start: u32 = std.u32.MAX
+    while eat_op(mut p, O_AT) {
+        let x = named(d, mut p)?
+        let l = p.nodes[x.to_u64()].line
+        if l < start { start = l }
+        link(mut p, decos, x, R_DECO)
+        if cur(p).kind != T_NL { fail bad(p) }
+        p.i += 1
+    }
+    if !is_kw(p, K_DEF) && !is_kw(p, K_CLASS) && !is_kw(p, K_ASYNC) { fail bad(p) }
+    let line = cur(p).line
+    let n = add(mut p, Node { kind: N_STMT })
+    compound(d, mut p, n, start, decos)?
+    link(mut p, parent, n, role)
+    line
+}
+
+priv fn compound(d: [u8], mut p: Parser, n: u32, start: u32, decos: u32) fails { Bad } {
+    let s = p.i
+    let later = eat_kw(mut p, K_ASYNC)
+    let k = cur(p).key
+    if later && k != K_DEF && k != K_FOR && k != K_WITH { fail bad(p) }
+    p.i += 1
+    let at = n.to_u64()
+    let body: u32 = if k == K_IF {
+        p.nodes[at].op = S_IF
+        conditional(d, mut p, n)?
+    } else if k == K_WHILE {
+        p.nodes[at].op = S_WHILE
+        let cond = named(d, mut p)?
+        link(mut p, n, cond, R_TEST)
+        let head = block(d, mut p, n, R_BODY)?
+        if eat_kw(mut p, K_ELSE) { let _ = block(d, mut p, n, R_ORELSE)? }
+        head
+    } else if k == K_FOR {
+        p.nodes[at].op = if later { S_ASYNCFOR } else { S_FOR }
+        let t = targets(d, mut p)?
+        storable(p, t, false)?
+        want_kw(mut p, K_IN)?
+        let it = exprs(d, mut p)?
+        link(mut p, n, t, R_TARGET)
+        link(mut p, n, it, R_VALUE)
+        let head = block(d, mut p, n, R_BODY)?
+        if eat_kw(mut p, K_ELSE) { let _ = block(d, mut p, n, R_ORELSE)? }
+        head
+    } else if k == K_TRY {
+        p.nodes[at].op = S_TRY
+        try_statement(d, mut p, n)?
+    } else if k == K_WITH {
+        p.nodes[at].op = if later { S_ASYNCWITH } else { S_WITH }
+        with_statement(d, mut p, n)?
+    } else if k == K_DEF {
+        p.nodes[at].op = if later { S_ASYNCDEF } else { S_DEF }
+        let name = want_name(mut p)?
+        p.nodes[at].na = name.a
+        p.nodes[at].nb = name.b
+        let types = type_params(d, mut p)?
+        want_op(mut p, O_LP)?
+        let ps = params(d, mut p, true)?
+        want_op(mut p, O_RP)?
+        link(mut p, n, ps, R_PARAMS)
+        let returns: u32 = if eat_op(mut p, O_ARROW) { expr(d, mut p)? } else { NIL }
+        let head = block(d, mut p, n, R_BODY)?
+        if decos != NIL { splice(mut p, n, decos) }
+        link(mut p, n, returns, R_RETURNS)
+        splice(mut p, n, types)
+        head
+    } else if k == K_CLASS {
+        p.nodes[at].op = S_CLASS
+        let name = want_name(mut p)?
+        p.nodes[at].na = name.a
+        p.nodes[at].nb = name.b
+        let types = type_params(d, mut p)?
+        if is_op(p, O_LP) {
+            let open = cur(p).a
+            let args = arguments(d, mut p)?
+            let only = p.nodes[p.nodes[args.to_u64()].first.to_u64()]
+            if only.kind == N_GENEXP && only.a == open { fail bad(p) }
+            splice(mut p, n, args)
+        }
+        let head = block(d, mut p, n, R_BODY)?
+        if decos != NIL { splice(mut p, n, decos) }
+        splice(mut p, n, types)
+        head
+    } else {
+        fail bad(p)
+    }
+    finish(mut p, n, s, start, body)
+}
+
+/// After `if` or `elif`. An `elif` is an `If` of its own, as in `ast`.
+priv fn conditional(d: [u8], mut p: Parser, n: u32) -> u32 fails { Bad } {
+    let cond = named(d, mut p)?
+    link(mut p, n, cond, R_TEST)
+    let head = block(d, mut p, n, R_BODY)?
+    if is_kw(p, K_ELIF) {
+        let s = p.i
+        p.i += 1
+        let inner = add(mut p, Node { kind: N_STMT, op: S_IF })
+        let first = conditional(d, mut p, inner)?
+        finish(mut p, inner, s, std.u32.MAX, first)
+        link(mut p, n, inner, R_ORELSE)
+    } else if eat_kw(mut p, K_ELSE) {
+        let _ = block(d, mut p, n, R_ORELSE)?
+    }
+    head
+}
+
+/// `[T, *Ts, **P]` in a holder, empty when there is none.
+priv fn type_params(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let h = hold(mut p)
+    if !eat_op(mut p, O_LB) { return h }
+    while !is_op(p, O_RB) {
+        let s = p.i
+        let many = eat_op(mut p, O_STAR) || eat_op(mut p, O_POW)
+        let _ = want_name(mut p)?
+        let bound: u32 = if !many && eat_op(mut p, O_COLON) { expr(d, mut p)? } else { NIL }
+        // Type parameter defaults were added in Python 3.13.
+        if is_op(p, O_EQ) { fail Bad { at: cur(p).a.to_u64(), newer: true } }
+        let n = node(mut p, N_TYPEPARAM, s)
+        link(mut p, n, bound, R_NONE)
+        link(mut p, h, n, R_TYPEPARAM)
+        if !eat_op(mut p, O_COMMA) { break }
+    }
+    if p.nodes[h.to_u64()].first == NIL { fail bad(p) }
+    want_op(mut p, O_RB)?
+    h
+}
+
+priv fn try_statement(d: [u8], mut p: Parser, n: u32) -> u32 fails { Bad } {
+    let head = block(d, mut p, n, R_BODY)?
+    let handlers: u64 = 0
+    while is_kw(p, K_EXCEPT) {
+        let s = p.i
+        p.i += 1
+        handlers += 1
+        let star = eat_op(mut p, O_STAR)
+        // One try has only `except` or only `except*` clauses, and `except*` names what it catches.
+        if handlers > 1 && star != (p.nodes[n.to_u64()].op == S_TRYSTAR) || star && is_op(p, O_COLON) { fail bad(p) }
+        if star { p.nodes[n.to_u64()].op = S_TRYSTAR }
+        let h = add(mut p, Node { kind: N_BLOCK, op: B_HANDLER })
+        if !is_op(p, O_COLON) {
+            let x = expr(d, mut p)?
+            // Python 3.14 accepts unparenthesized exception lists.
+            if is_op(p, O_COMMA) { fail Bad { at: cur(p).a.to_u64(), newer: true } }
+            link(mut p, h, x, R_TEST)
+            if eat_kw(mut p, K_AS) {
+                let name = want_name(mut p)?
+                p.nodes[h.to_u64()].na = name.a
+                p.nodes[h.to_u64()].nb = name.b
+            }
+        }
+        let _ = block(d, mut p, h, R_BODY)?
+        let _ = place(mut p, h, s)
+        link(mut p, n, h, R_HANDLER)
+    }
+    if handlers > 0 && eat_kw(mut p, K_ELSE) { let _ = block(d, mut p, n, R_ORELSE)? }
+    if eat_kw(mut p, K_FINALLY) {
+        let _ = block(d, mut p, n, R_FINAL)?
+    } else if handlers == 0 {
+        fail bad(p)
+    }
+    head
+}
+
+priv fn with_statement(d: [u8], mut p: Parser, n: u32) -> u32 fails { Bad } {
+    let save = p.i
+    let count = p.nodes.len()
+    let grouped = is_op(p, O_LP)
+    let h = hold(mut p)
+    let ok = grouped && (try {
+        p.i += 1
+        with_items(d, mut p, h, true)?
+        want_op(mut p, O_RP)?
+        is_op(p, O_COLON)
+    } catch { Bad { .. } => false })
+    if !ok {
+        p.i = save
+        p.nodes.truncate(count)
+        h = hold(mut p)
+        with_items(d, mut p, h, false)?
+    }
+    splice(mut p, n, h)
+    block(d, mut p, n, R_BODY)?
+}
+
+priv fn with_items(d: [u8], mut p: Parser, h: u32, grouped: bool) fails { Bad } {
+    loop {
+        let x = expr(d, mut p)?
+        let call = p.nodes[x.to_u64()]
+        let w = add(mut p, Node { kind: N_BLOCK, op: B_ITEM, line: call.line, eline: call.eline, a: call.a, b: call.b })
+        link(mut p, w, x, R_VALUE)
+        if eat_kw(mut p, K_AS) {
+            let t = target(d, mut p)?
+            storable(p, t, false)?
+            link(mut p, w, t, R_TARGET)
+        }
+        link(mut p, h, w, R_ITEM)
+        if !eat_op(mut p, O_COMMA) { break }
+        if grouped && is_op(p, O_RP) { break }
+    }
+}
+
+/// Tries a `match` statement; false (and nothing read) when `match` is a plain name here.
+priv fn match_statement(d: [u8], mut p: Parser, parent: u32, role: u8) -> bool {
+    let save = p.i
+    let count = p.nodes.len()
+    let head = try {
+        p.i += 1
+        let first = p.i
+        let subject = star_or_named(d, mut p)?
+        if is_op(p, O_COMMA) {
+            let h = hold(mut p)
+            link(mut p, h, subject, R_NONE)
+            while eat_op(mut p, O_COMMA) {
+                if !starts_expr(p) { break }
+                let y = star_or_named(d, mut p)?
+                link(mut p, h, y, R_NONE)
+            }
+            subject = node(mut p, N_TUPLE, first)
+            splice(mut p, subject, h)
+        } else if p.nodes[subject.to_u64()].kind == N_STARRED {
+            fail bad(p)
+        }
+        want_op(mut p, O_COLON)?
+        if cur(p).kind != T_NL || p.toks[p.i + 1].kind != T_INDENT { fail bad(p) }
+        p.i += 2
+        if !is_kw(p, K_CASE) { fail bad(p) }
+        subject
+    } catch { Bad { .. } => NIL }
+    if head == NIL {
+        p.i = save
+        p.nodes.truncate(count)
+        return false
+    }
+    let n = add(mut p, Node { kind: N_STMT, op: S_MATCH })
+    link(mut p, n, head, R_VALUE)
+    let ok = try {
+        while eat_kw(mut p, K_CASE) {
+            let c = add(mut p, Node { kind: N_BLOCK, op: B_CASE })
+            let x = open_pattern(d, mut p)?
+            link(mut p, c, x, R_PATTERN)
+            if eat_kw(mut p, K_IF) {
+                let guard = named(d, mut p)?
+                link(mut p, c, guard, R_TEST)
+            }
+            let _ = block(d, mut p, c, R_BODY)?
+            link(mut p, n, c, R_CASE)
+        }
+        if cur(p).kind != T_DEDENT { fail bad(p) }
+        p.i += 1
+        true
+    } catch { Bad { .. } => false }
+    if !ok {
+        // Not a match statement after all, or broken: the simple-statement path reports the error.
+        p.i = save
+        return false
+    }
+    finish(mut p, n, save, std.u32.MAX, 0)
+    link(mut p, parent, n, role)
+    true
+}
+
+priv fn pattern_node(mut p: Parser, op: u8, s: u64) -> u32 {
+    let n = node(mut p, N_PATTERN, s)
+    p.nodes[n.to_u64()].op = op
+    n
+}
+
+/// The pattern of a `case`, up to its `if` or `:`.
+priv fn open_pattern(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let x = star_or_pattern(d, mut p)?
+    if !is_op(p, O_COMMA) {
+        if p.nodes[x.to_u64()].op == PT_STAR { fail bad(p) }
+        return x
+    }
+    let h = hold(mut p)
+    link(mut p, h, x, R_NONE)
+    while eat_op(mut p, O_COMMA) {
+        if is_op(p, O_COLON) || is_kw(p, K_IF) { break }
+        let y = star_or_pattern(d, mut p)?
+        link(mut p, h, y, R_NONE)
+    }
+    let n = pattern_node(mut p, PT_SEQUENCE, s)
+    splice(mut p, n, h)
+    n
+}
+
+priv fn star_or_pattern(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    if eat_op(mut p, O_STAR) {
+        let _ = want_name(mut p)?
+        return pattern_node(mut p, PT_STAR, s)
+    }
+    pattern(d, mut p)?
+}
+
+priv fn pattern(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let x = closed_pattern(d, mut p)?
+    if is_op(p, O_BAR) {
+        let h = hold(mut p)
+        link(mut p, h, x, R_NONE)
+        while eat_op(mut p, O_BAR) {
+            let y = closed_pattern(d, mut p)?
+            link(mut p, h, y, R_NONE)
+        }
+        x = pattern_node(mut p, PT_OR, s)
+        splice(mut p, x, h)
+    }
+    if eat_kw(mut p, K_AS) {
+        let name = want_name(mut p)?
+        let after = cur(p)
+        if name.key == '_' || (after.kind == T_OP && (after.key == O_DOT || after.key == O_LP || after.key == O_EQ)) { fail bad(p) }
+        let n = pattern_node(mut p, PT_AS, s)
+        link(mut p, n, x, R_NONE)
+        return n
+    }
+    x
+}
+
+priv fn imaginary(d: [u8], t: Tok) -> bool { d[t.b.to_u64() - 1] | 32 == 'j' }
+
+/// A number with an optional sign and an optional imaginary part, as an expression.
+priv fn pattern_number(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let minus = eat_op(mut p, O_MINUS)
+    if cur(p).kind != T_NUM { fail bad(p) }
+    p.i += 1
+    let x = node(mut p, N_NUM, p.i - 1)
+    if minus {
+        let v = x
+        x = node(mut p, N_UNARY, s)
+        p.nodes[x.to_u64()].key = O_MINUS
+        link(mut p, x, v, R_NONE)
+    }
+    if is_op(p, O_PLUS) || is_op(p, O_MINUS) {
+        let op = cur(p).key
+        if imaginary(d, p.toks[p.i - 1]) { fail bad(p) }
+        p.i += 1
+        if cur(p).kind != T_NUM || !imaginary(d, cur(p)) { fail bad(p) }
+        p.i += 1
+        let y = node(mut p, N_NUM, p.i - 1)
+        let n = node(mut p, N_BINARY, s)
+        p.nodes[n.to_u64()].key = op
+        link(mut p, n, x, R_NONE)
+        link(mut p, n, y, R_NONE)
+        x = n
+    }
+    x
+}
+
+priv fn pattern_value(mut p: Parser, x: u32, s: u64) -> u32 {
+    let n = pattern_node(mut p, PT_VALUE, s)
+    link(mut p, n, x, R_NONE)
+    n
+}
+
+priv fn closed_pattern(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let s = p.i
+    let t = cur(p)
+    if t.kind == T_STR {
+        let x = strings(d, mut p)?
+        if p.nodes[x.to_u64()].kind == N_FSTR { fail bad(p) }
+        return pattern_value(mut p, x, s)
+    }
+    if t.kind == T_NUM || (t.kind == T_OP && t.key == O_MINUS) {
+        let x = pattern_number(d, mut p)?
+        return pattern_value(mut p, x, s)
+    }
+    if t.kind == T_NAME {
+        p.i += 1
+        if t.key == K_NONE || t.key == K_TRUE || t.key == K_FALSE { return pattern_node(mut p, PT_SINGLETON, s) }
+        if reserved(t.key) { fail bad(p) }
+        if !is_op(p, O_DOT) && !is_op(p, O_LP) { return pattern_node(mut p, PT_AS, s) }
+        let x = node(mut p, N_NAME, s)
+        p.nodes[x.to_u64()].na = t.a
+        p.nodes[x.to_u64()].nb = t.b
+        while eat_op(mut p, O_DOT) {
+            let name = want_name(mut p)?
+            let n = node(mut p, N_ATTR, s)
+            p.nodes[n.to_u64()].na = name.a
+            p.nodes[n.to_u64()].nb = name.b
+            link(mut p, n, x, R_NONE)
+            x = n
+        }
+        if eat_op(mut p, O_LP) {
+            let args = class_arguments(d, mut p)?
+            let n = pattern_node(mut p, PT_CLASS, s)
+            link(mut p, n, x, R_NONE)
+            splice(mut p, n, args)
+            return n
+        }
+        return pattern_value(mut p, x, s)
+    }
+    if eat_op(mut p, O_LP) || is_op(p, O_LB) {
+        let close = if t.key == O_LP { O_RP } else { O_RB }
+        if close == O_RB { p.i += 1 }
+        let h = hold(mut p)
+        let count: u64 = 0
+        let commas: u64 = 0
+        let only = NIL
+        while !is_op(p, close) {
+            only = star_or_pattern(d, mut p)?
+            link(mut p, h, only, R_NONE)
+            count += 1
+            if !eat_op(mut p, O_COMMA) { break }
+            commas += 1
+        }
+        want_op(mut p, close)?
+        // `(p)` is the pattern inside it.
+        if close == O_RP && count == 1 && commas == 0 {
+            if p.nodes[only.to_u64()].op == PT_STAR { fail bad(p) }
+            return only
+        }
+        let n = pattern_node(mut p, PT_SEQUENCE, s)
+        splice(mut p, n, h)
+        return n
+    }
+    want_op(mut p, O_LC)?
+    let keys = hold(mut p)
+    let values = hold(mut p)
+    while !is_op(p, O_RC) {
+        if eat_op(mut p, O_POW) {
+            let _ = want_name(mut p)?
+            let _ = eat_op(mut p, O_COMMA)
+            break
+        }
+        let key = cur(p)
+        let from = p.i
+        if key.kind == T_OP && key.key != O_MINUS { fail bad(p) }
+        let k = closed_pattern(d, mut p)?
+        // A key is a literal or a dotted name, never a plain name or a class pattern.
+        let last = p.toks[p.i - 1]
+        if key.kind == T_NAME && key.key != K_NONE && key.key != K_TRUE && key.key != K_FALSE
+            && (p.i == from + 1 || last.kind != T_NAME) { fail bad(p) }
+        let value = p.nodes[k.to_u64()].first
+        if value == NIL {
+            value = node(mut p, N_CONST, from)
+            p.nodes[value.to_u64()].key = key.key
+        }
+        link(mut p, keys, value, R_NONE)
+        want_op(mut p, O_COLON)?
+        let v = pattern(d, mut p)?
+        link(mut p, values, v, R_NONE)
+        if !eat_op(mut p, O_COMMA) { break }
+    }
+    want_op(mut p, O_RC)?
+    let n = pattern_node(mut p, PT_MAPPING, s)
+    splice(mut p, n, keys)
+    splice(mut p, n, values)
+    n
+}
+
+priv fn class_arguments(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let h = hold(mut p)
+    let named = false
+    while !is_op(p, O_RP) {
+        if p.i + 1 >= p.toks.len() { fail bad(p) }
+        let after = p.toks[p.i + 1]
+        if cur(p).kind == T_NAME && after.kind == T_OP && after.key == O_EQ {
+            let _ = want_name(mut p)?
+            p.i += 1
+            named = true
+        } else if named {
+            fail bad(p)
+        }
+        let x = pattern(d, mut p)?
+        link(mut p, h, x, R_NONE)
+        if !eat_op(mut p, O_COMMA) { break }
+    }
+    want_op(mut p, O_RP)?
+    h
+}
+
+priv fn dotted(mut p: Parser) -> (u32, u32) fails { Bad } {
+    let t = want_name(mut p)?
+    let end = t.b
+    while eat_op(mut p, O_DOT) {
+        if p.toks[p.i - 1].a != end || cur(p).a != end + 1 { p.spaced = true }
+        end = want_name(mut p)?.b
+    }
+    (t.a, end)
+}
+
+/// One imported name; `from`: of `from x import`, so without dots.
+priv fn alias(mut p: Parser, parent: u32, from: bool) fails { Bad } {
+    let s = p.i
+    let (a, b) = dotted(mut p)?
+    if from && p.i > s + 1 { fail bad(p) }
+    let as_name = if eat_kw(mut p, K_AS) { want_name(mut p)? } else { Tok { kind: T_END, a: 0, b: 0, line: 0, eline: 0, key: 0 } }
+    let n = node(mut p, N_ALIAS, s)
+    p.nodes[n.to_u64()].na = a
+    p.nodes[n.to_u64()].nb = b
+    p.nodes[n.to_u64()].xa = as_name.a
+    p.nodes[n.to_u64()].xb = as_name.b
+    link(mut p, parent, n, R_NONE)
+}
+
+priv fn simple(d: [u8], mut p: Parser) -> u32 fails { Bad } {
+    let t = cur(p)
+    if t.kind == T_NAME {
+        let k = t.key
+        if k == K_IMPORT {
+            p.i += 1
+            let n = add(mut p, Node { kind: N_IMPORT })
+            loop {
+                alias(mut p, n, false)?
+                if !eat_op(mut p, O_COMMA) { break }
+            }
+            return n
+        }
+        if k == K_FROM { return import_from(mut p)? }
+        if k == K_PASS || k == K_BREAK || k == K_CONTINUE {
+            p.i += 1
+            return add(mut p, Node { kind: N_STMT, op: if k == K_PASS { S_PASS } else if k == K_BREAK { S_BREAK } else { S_CONTINUE } })
+        }
+        if k == K_GLOBAL || k == K_NONLOCAL {
+            p.i += 1
+            loop {
+                let _ = want_name(mut p)?
+                if !eat_op(mut p, O_COMMA) { break }
+            }
+            return add(mut p, Node { kind: N_STMT, op: if k == K_GLOBAL { S_GLOBAL } else { S_NONLOCAL } })
+        }
+        if k == K_DEL {
+            p.i += 1
+            let n = add(mut p, Node { kind: N_STMT, op: S_DELETE })
+            loop {
+                let x = primary(d, mut p)?
+                storable(p, x, false)?
+                unstarred(p, x)?
+                link(mut p, n, x, R_TARGET)
+                if !eat_op(mut p, O_COMMA) || !starts_expr(p) { break }
+            }
+            return n
+        }
+        if k == K_RETURN || k == K_RAISE || k == K_ASSERT {
+            p.i += 1
+            let n = add(mut p, Node { kind: N_STMT, op: if k == K_RETURN { S_RETURN } else if k == K_RAISE { S_RAISE } else { S_ASSERT } })
+            if starts_expr(p) {
+                let x = if k == K_RETURN { exprs(d, mut p)? } else { expr(d, mut p)? }
+                link(mut p, n, x, if k == K_ASSERT { R_TEST } else { R_VALUE })
+                if (k == K_RAISE && eat_kw(mut p, K_FROM)) || (k == K_ASSERT && eat_op(mut p, O_COMMA)) {
+                    let y = expr(d, mut p)?
+                    link(mut p, n, y, R_NONE)
+                }
+            } else if k == K_ASSERT {
+                fail bad(p)
+            }
+            return n
+        }
+        if p.i + 1 >= p.toks.len() { fail bad(p) }
+        let after = p.toks[p.i + 1]
+        if k == K_TYPE && after.kind == T_NAME && !reserved(after.key) {
+            p.i += 1
+            let name = atom(d, mut p)?
+            let types = type_params(d, mut p)?
+            want_op(mut p, O_EQ)?
+            let n = add(mut p, Node { kind: N_STMT, op: S_TYPE })
+            let x = expr(d, mut p)?
+            link(mut p, n, name, R_TARGET)
+            splice(mut p, n, types)
+            link(mut p, n, x, R_VALUE)
+            return n
+        }
+    }
+    let n = add(mut p, Node { kind: N_STMT, op: S_EXPR })
+    let x = yield_or_exprs(d, mut p)?
+    if eat_op(mut p, O_COLON) {
+        storable(p, x, true)?
+        p.nodes[n.to_u64()].op = S_ANNASSIGN
+        link(mut p, n, x, R_TARGET)
+        let ann = expr(d, mut p)?
+        link(mut p, n, ann, R_ANN)
+        if eat_op(mut p, O_EQ) {
+            let v = yield_or_exprs(d, mut p)?
+            link(mut p, n, v, R_VALUE)
+        }
+        return n
+    }
+    if cur(p).kind == T_OP && augmented(d[cur(p).a.to_u64()..cur(p).b.to_u64()]) {
+        storable(p, x, true)?
+        p.nodes[n.to_u64()].op = S_AUGASSIGN
+        p.nodes[n.to_u64()].key = cur(p).key >> 8
+        p.i += 1
+        let v = yield_or_exprs(d, mut p)?
+        link(mut p, n, x, R_TARGET)
+        link(mut p, n, v, R_VALUE)
+        return n
+    }
+    link(mut p, n, x, R_VALUE)
+    let last = x
+    while eat_op(mut p, O_EQ) {
+        storable(p, last, false)?
+        p.nodes[last.to_u64()].role = R_TARGET
+        p.nodes[n.to_u64()].op = S_ASSIGN
+        last = yield_or_exprs(d, mut p)?
+        link(mut p, n, last, R_VALUE)
+    }
+    n
+}
+
+/// Fails when a target of `del` holds a `*x`.
+priv fn unstarred(p: Parser, n: u32) fails { Bad } {
+    let x = p.nodes[n.to_u64()]
+    if x.kind == N_STARRED { fail Bad { at: x.a.to_u64() } }
+    if x.kind != N_TUPLE && x.kind != N_LIST { return }
+    let c = x.first
+    while c != NIL {
+        unstarred(p, c)?
+        c = p.nodes[c.to_u64()].next
+    }
+}
+
+/// Fails when `n` cannot be stored to. `single` refuses tuples, lists and stars, as in `x: int` and `x += 1`.
+priv fn storable(p: Parser, n: u32, single: bool) fails { Bad } {
+    let x = p.nodes[n.to_u64()]
+    if x.kind == N_NAME || x.kind == N_ATTR || x.kind == N_SUBSCRIPT { return }
+    if single || (x.kind != N_TUPLE && x.kind != N_LIST && x.kind != N_STARRED) { fail Bad { at: x.a.to_u64() } }
+    let c = x.first
+    while c != NIL {
+        storable(p, c, false)?
+        c = p.nodes[c.to_u64()].next
+    }
+}
+
+priv fn augmented(op: [u8]) -> bool {
+    is_one(op, ["+=", "-=", "*=", "/=", "//=", "%=", "@=", "&=", "|=", "^=", ">>=", "<<=", "**="])
+}
+
+priv fn import_from(mut p: Parser) -> u32 fails { Bad } {
+    p.i += 1
+    let dots: u8 = 0
+    while is_op(p, O_DOT) || is_op(p, O_DOTS) {
+        dots += if is_op(p, O_DOT) { 1 } else { 3 }
+        p.i += 1
+    }
+    let n = add(mut p, Node { kind: N_IMPORTFROM, op: dots })
+    if !is_kw(p, K_IMPORT) {
+        let (a, b) = dotted(mut p)?
+        p.nodes[n.to_u64()].na = a
+        p.nodes[n.to_u64()].nb = b
+    } else if dots == 0 {
+        fail bad(p)
+    }
+    want_kw(mut p, K_IMPORT)?
+    if is_op(p, O_STAR) {
+        let t = cur(p)
+        p.i += 1
+        let star = node(mut p, N_ALIAS, p.i - 1)
+        p.nodes[star.to_u64()].na = t.a
+        p.nodes[star.to_u64()].nb = t.b
+        link(mut p, n, star, R_NONE)
+        return n
+    }
+    let grouped = eat_op(mut p, O_LP)
+    loop {
+        alias(mut p, n, true)?
+        if !eat_op(mut p, O_COMMA) { break }
+        if grouped && is_op(p, O_RP) { break }
+    }
+    if grouped { want_op(mut p, O_RP)? }
+    n
+}
+
+// ---------------------------------------------------------------- entry points
+priv fn parser(move toks: Vec<Tok>) -> Parser {
+    let n = toks.len()
+    let nodes: Vec<Node> = Vec.with_capacity(n + 8)
+    nodes.push(Node { kind: 0 })
+    Parser { toks: move toks, i: 0, nodes: move nodes, stmts: [], spaced: false }
+}
+
+/// The syntax tree of a whole file from its tokens, or a failure when it does not parse.
+priv fn parse_module(d: [u8], move toks: Vec<Tok>) -> Ast fails { Bad } {
+    let p = parser(move toks)
+    let root = add(mut p, Node { kind: N_BLOCK })
+    while cur(p).kind != T_END { let _ = statement(d, mut p, root, R_BODY)? }
+    Ast { nodes: move p.nodes, stmts: move p.stmts, root, spaced: p.spaced }
+}
+
+/// `ast.parse(d, mode="eval").body`.
+priv fn parse_expr(d: [u8]) -> Ast fails { Bad } {
+    let l = lex(d, 0, d.len(), 1, true)
+    if !l.ok { fail Bad { at: 0 } }
+    let p = parser(move l.toks)
+    let root = exprs(d, mut p)?
+    if cur(p).kind != T_END { fail bad(p) }
+    Ast { nodes: move p.nodes, stmts: move p.stmts, root, spaced: p.spaced }
+}
+
+/// Every node under `root`, breadth first, as `Source.nodes` orders them.
+priv fn breadth_first(t: Ast, root: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(t.nodes.len())
+    out.push(root)
+    let i: u64 = 0
+    while i < out.len() {
+        push_kids(t, out[i], mut out)
+        i += 1
+    }
+    out
+}
+
+/// Appends the children of a node in the order of `ast.iter_child_nodes`.
+priv fn push_kids(t: Ast, at: u32, mut out: Vec<u32>) {
+    let n = t.nodes[at.to_u64()]
+    if n.kind == N_DICT {
+        dict_children(t, n.first, mut out)
+        return
+    }
+    if n.kind == N_PARAMS {
+        parameter_children(t, n.first, mut out)
+        return
+    }
+    let c = n.first
+    let joined = false
+    while c != NIL {
+        let k = t.nodes[c.to_u64()]
+        // Neighbouring literal text of an f-string is one constant: its first piece stands for it.
+        if k.kind != N_FLIT || !joined { out.push(c) }
+        joined = k.kind == N_FLIT
+        c = k.next
+    }
+}
+
+/// `ast.arguments` holds the plain parameters, `*args`, the keyword-only ones and their defaults, `**kw`, the defaults.
+priv fn parameter_children(t: Ast, first: u32, mut out: Vec<u32>) {
+    for stage in 0..6 {
+        let c = first
+        let starred = false
+        while c != NIL {
+            let n = t.nodes[c.to_u64()]
+            let named = n.nb > n.na
+            if n.role == R_DEFAULT {
+                if (stage == 3 && starred) || (stage == 5 && !starred) { out.push(c) }
+            } else if n.op == 1 {
+                starred = true
+                if stage == 1 && named { out.push(c) }
+            } else if n.op == 2 {
+                if stage == 4 { out.push(c) }
+            } else if n.op == 0 && ((stage == 0 && !starred) || (stage == 2 && starred)) {
+                out.push(c)
+            }
+            c = n.next
+        }
+    }
+}
+
+/// `ast.Dict` holds all keys, then all values; a `**value` is a value without a key.
+priv fn dict_children(t: Ast, first: u32, mut out: Vec<u32>) {
+    for values in 0..2 {
+        let c = first
+        while c != NIL {
+            let n = t.nodes[c.to_u64()]
+            if n.kind == N_SPREAD {
+                if values == 1 { out.push(n.first) }
+                c = n.next
+            } else {
+                out.push(if values == 1 { n.next } else { c })
+                c = t.nodes[n.next.to_u64()].next
+            }
+        }
+    }
+}
+
+priv fn text_of(d: [u8], n: Node) -> [u8] { d[n.na.to_u64()..n.nb.to_u64()] }
+
+/// The value of the keyword argument `name`, or `NIL`.
+priv fn keyword(d: [u8], t: Ast, call: u32, name: [u8]) -> u32 {
+    let c = t.nodes[call.to_u64()].first
+    while c != NIL {
+        let n = t.nodes[c.to_u64()]
+        if n.kind == N_KEYWORD && n.nb > n.na && std.slice.eq(text_of(d, n), name) { return n.first }
+        c = n.next
+    }
+    NIL
+}
+
+test "parses statements, positions and soft keywords" {
+    let src = "import subprocess as sp, os\n@deco(1)\nasync def f(a, *b, c: int = 2, **k) -> int:\n    with (open('x') as g, h()):\n        match = [x for x in y if x]\n        match a, b:\n            case {'k': v} if v > 1: return sp.run(['git', *b], timeout=3)[0].x\n            case _: pass\n    print(f'{a!r:>{c}} {d[\"x\"]=}', end='') ; x: int = 3\nmatch(3)\n"
+    let l = lex(src, 0, src.len(), 1, false)
+    let t = parse_module(src, move l.toks)?
+    let calls: u64 = 0
+    for n in breadth_first(t, t.root) { if t.nodes[n.to_u64()].kind == N_CALL { calls += 1 } }
+    assert calls == 6
+    assert t.stmts.len() == 10
+}

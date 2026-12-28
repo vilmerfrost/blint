@@ -1,0 +1,465 @@
+namespace blint
+priv const PARAM_POS_ONLY: u8 = 0u8
+priv const PARAM_VAR_POS: u8 = 3u8
+priv const HIDDEN_STR: str = "\"...\""
+// In tokens. Brackets that are wider do not decide what a name means.
+priv const MAX_BRACKET_SCAN: u64 = 500u64
+
+priv struct ParamInfo {
+    pub name: str,
+    pub kind: u8,
+    pub has_default: bool,
+}
+priv fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+priv fn slice_to_str(raw: [u8], a: u64, b: u64) -> str {
+    if a >= b || b > raw.len() {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[a..b])
+}
+
+priv const JTK_IDENT: u8 = 1u8
+priv const JTK_NUM: u8 = 2u8
+priv const JTK_STR: u8 = 3u8
+priv const JTK_OP: u8 = 4u8
+priv const JTK_PUNCT: u8 = 5u8
+priv const JTK_REGEX: u8 = 6u8
+
+priv struct JsTok {
+    pub kind: u8,
+    pub text: str,
+    pub line: u32,
+}
+
+priv struct JsComment {
+    pub line: u32,
+    pub text: str,
+}
+priv fn prev_allows_regex(tokens: [JsTok]) -> bool {
+    if tokens.len() == 0u64 { return true }
+    let prev = tokens[tokens.len() - 1u64]
+    if prev.kind == JTK_NUM || prev.kind == JTK_STR || prev.kind == JTK_REGEX {
+        return false
+    }
+    if prev.kind == JTK_IDENT {
+        let t = prev.text
+        return t == "return" || t == "throw" || t == "case" || t == "in" || t == "of"
+            || t == "typeof" || t == "void" || t == "delete" || t == "new"
+            || t == "yield" || t == "await" || t == "else"
+    }
+    let t = prev.text
+    !(t == ")" || t == "]" || t == "}" || t == "++" || t == "--")
+}
+
+// ---------- Vue SFC Extractor ----------
+
+priv fn lex_js(raw: [u8], line_offset: u32) -> (Vec<JsTok>, Vec<JsComment>, u32, bool) {
+    let tokens: Vec<JsTok> = []
+    let comments: Vec<JsComment> = []
+    let n = raw.len()
+    if n > MAX_SOURCE_BYTES {
+        return (tokens, comments, line_offset, false)
+    }
+
+    let pos: u64 = 0
+    let line: u32 = line_offset
+    while pos < n {
+        if tokens.len() >= MAX_TOKENS {
+            return (tokens, comments, line, false)
+        }
+        let b = raw[pos]
+        if b == ' ' || b == '\t' || b == '\r' {
+            pos = pos + 1u64
+            continue
+        }
+        if b == '\n' {
+            line = line + 1u32
+            pos = pos + 1u64
+            continue
+        }
+
+        // Single-line comment // ...
+        if b == '/' && pos + 1u64 < n && raw[pos + 1u64] == '/' {
+            let cstart = pos + 2u64
+            pos = pos + 2u64
+            while pos < n && raw[pos] != '\n' {
+                pos = pos + 1u64
+            }
+            let cend = pos
+            if cend > cstart && raw[cend - 1u64] == '\r' { cend = cend - 1u64 }
+            comments.push(JsComment { line, text: slice_to_str(raw, cstart, cend).trim() })
+            continue
+        }
+
+        // Block comment /* ... */
+        if b == '/' && pos + 1u64 < n && raw[pos + 1u64] == '*' {
+            let cline = line
+            let cstart = pos + 2u64
+            pos = pos + 2u64
+            let cend = n
+            while pos < n {
+                if raw[pos] == '\n' { line = line + 1u32 }
+                if raw[pos] == '*' && pos + 1u64 < n && raw[pos + 1u64] == '/' {
+                    cend = pos
+                    pos = pos + 2u64
+                    break
+                }
+                pos = pos + 1u64
+            }
+            if cend == n { return (tokens, comments, line, false) }
+            let cap_end = if cend - cstart > 160u64 { cstart + 160u64 } else { cend }
+            comments.push(JsComment { line: cline, text: slice_to_str(raw, cstart, cap_end).trim() })
+            continue
+        }
+
+        // Regex literal /.../flags (only when syntactically allowed; never crosses unescaped newline!)
+        if b == '/' && prev_allows_regex(tokens) {
+            let rline = line
+            let scan = pos + 1u64
+            let in_class = false
+            let closed = false
+            while scan < n && raw[scan] != '\n' && raw[scan] != '\r' {
+                let c = raw[scan]
+                if c == '\\' {
+                    scan = scan + 2u64
+                    continue
+                }
+                if c == '[' { in_class = true }
+                else if c == ']' { in_class = false }
+                else if c == '/' && !in_class {
+                    closed = true
+                    scan = scan + 1u64
+                    while scan < n && is_ascii_alpha(raw[scan]) { scan = scan + 1u64 }
+                    break
+                }
+                scan = scan + 1u64
+            }
+            if closed {
+                tokens.push(JsTok { kind: JTK_REGEX, text: "/re/", line: rline })
+                pos = scan
+                continue
+            }
+        }
+
+        // String literal '...' or "..."
+        if b == '\'' || b == '"' {
+            let sline = line
+            let q = b
+            let sstart = pos + 1u64
+            pos = pos + 1u64
+            let send = n
+            while pos < n {
+                let c = raw[pos]
+                if c == '\\' {
+                    pos = pos + 1u64
+                    if pos < n {
+                        if raw[pos] == '\n' { line = line + 1u32 }
+                        pos = pos + 1u64
+                    }
+                    continue
+                }
+                if c == '\n' {
+                    return (tokens, comments, line, false)
+                }
+                if c == q {
+                    send = pos
+                    pos = pos + 1u64
+                    break
+                }
+                pos = pos + 1u64
+            }
+            if send == n { return (tokens, comments, line, false) }
+            let cap_end = if send > sstart && send - sstart > 64u64 { sstart + 64u64 } else { send }
+            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, sstart, cap_end), line: sline })
+            continue
+        }
+
+        // Template literal `...` (strictly linear bounded scan, skips ${...} cleanly)
+        if b == '`' {
+            let tline = line
+            let tstart = pos + 1u64
+            pos = pos + 1u64
+            let tend = n
+            while pos < n {
+                let c = raw[pos]
+                if c == '\\' {
+                    pos = pos + 1u64
+                    if pos < n {
+                        if raw[pos] == '\n' { line = line + 1u32 }
+                        pos = pos + 1u64
+                    }
+                    continue
+                }
+                if c == '\n' {
+                    line = line + 1u32
+                    pos = pos + 1u64
+                    continue
+                }
+                if c == '$' && pos + 1u64 < n && raw[pos + 1u64] == '{' {
+                    // Advance past balanced ${ ... } without recursion
+                    pos = pos + 2u64
+                    let bd: i32 = 1
+                    while pos < n && bd > 0 {
+                        let bc = raw[pos]
+                        if bc == '\n' { line = line + 1u32 }
+                        else if bc == '\\' { pos = pos + 1u64 }
+                        else if bc == '{' { bd = bd + 1 }
+                        else if bc == '}' { bd = bd - 1 }
+                        pos = pos + 1u64
+                    }
+                    continue
+                }
+                if c == '`' {
+                    tend = pos
+                    pos = pos + 1u64
+                    break
+                }
+                pos = pos + 1u64
+            }
+            if tend == n { return (tokens, comments, line, false) }
+            let cap_end = if tend > tstart && tend - tstart > 64u64 { tstart + 64u64 } else { tend }
+            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, tstart, cap_end), line: tline })
+            continue
+        }
+
+        // Identifier / keyword
+        if is_ident_start(b) {
+            let start = pos
+            pos = pos + 1u64
+            while pos < n && is_ident_cont(raw[pos]) {
+                pos = pos + 1u64
+            }
+            tokens.push(JsTok { kind: JTK_IDENT, text: slice_to_str(raw, start, pos), line })
+            continue
+        }
+
+        // Number literal
+        if is_ascii_digit(b) {
+            let start = pos
+            pos = pos + 1u64
+            while pos < n && (is_hex_digit(raw[pos]) || raw[pos] == '_' || raw[pos] == '.'
+                || raw[pos] == 'x' || raw[pos] == 'X' || raw[pos] == 'o' || raw[pos] == 'O'
+                || raw[pos] == 'b' || raw[pos] == 'B' || raw[pos] == 'n' || raw[pos] == 'e' || raw[pos] == 'E') {
+                pos = pos + 1u64
+            }
+            tokens.push(JsTok { kind: JTK_NUM, text: slice_to_str(raw, start, pos), line })
+            continue
+        }
+
+        // Multi-char operators
+        if pos + 2u64 < n {
+            let b1 = raw[pos + 1u64]
+            let b2 = raw[pos + 2u64]
+            if (b == '=' && b1 == '=' && b2 == '=')
+                || (b == '!' && b1 == '=' && b2 == '=')
+                || (b == '.' && b1 == '.' && b2 == '.')
+                || (b == '?' && b1 == '?' && b2 == '=')
+                || (b == '&' && b1 == '&' && b2 == '=')
+                || (b == '|' && b1 == '|' && b2 == '=') {
+                tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + 3u64), line })
+                pos = pos + 3u64
+                continue
+            }
+        }
+        if pos + 1u64 < n {
+            let b1 = raw[pos + 1u64]
+            if (b == '=' && b1 == '>') || (b == '=' && b1 == '=')
+                || (b == '!' && b1 == '=') || (b == '<' && b1 == '=')
+                || (b == '>' && b1 == '=') || (b == '&' && b1 == '&')
+                || (b == '|' && b1 == '|') || (b == '?' && b1 == '?')
+                || (b == '?' && b1 == '.') || (b == '+' && b1 == '+')
+                || (b == '-' && b1 == '-') || (b == '+' && b1 == '=')
+                || (b == '-' && b1 == '=') || (b == '*' && b1 == '=')
+                || (b == '/' && b1 == '=') || (b == '%' && b1 == '=')
+                || (b == '*' && b1 == '*') {
+                tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + 2u64), line })
+                pos = pos + 2u64
+                continue
+            }
+        }
+
+        let tk_kind = if b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+            || b == ',' || b == ';' || b == ':' || b == '.' || b == '?' {
+            JTK_PUNCT
+        } else {
+            JTK_OP
+        }
+        tokens.push(JsTok { kind: tk_kind, text: slice_to_str(raw, pos, pos + 1u64), line })
+        pos = pos + 1u64
+    }
+    (tokens, comments, line, true)
+}
+
+// ---------- JS/TS Helper Utilities ----------
+
+// Is token `at` the literal `true` as a whole operand of `||`? Not in `x === true || y` or `x === 'true' || y`.
+priv fn find_matching_delim(tokens: [JsTok], open_idx: u64, open_ch: str, close_ch: str) -> u64 {
+    let n = tokens.len()
+    if open_idx >= n || tokens[open_idx].text != open_ch { return open_idx }
+    let d: i32 = 1
+    let i = open_idx + 1u64
+    while i < n && d > 0 {
+        let t = tokens[i].text
+        if t == open_ch { d = d + 1 }
+        else if t == close_ch {
+            d = d - 1
+            if d == 0 { return i }
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn skip_ts_generics(tokens: [JsTok], idx: u64) -> u64 {
+    // Skips balanced `<...>` generic parameter list with bounded lookahead (never hangs on `<` comparisons!)
+    let n = tokens.len()
+    if idx >= n || tokens[idx].text != "<" { return idx }
+    let d: i32 = 1
+    let i = idx + 1u64
+    let steps: u64 = 0
+    while i < n && d > 0 && steps < 64u64 {
+        let t = tokens[i].text
+        if t == ";" || t == "{" || t == "}" { return idx }
+        if t == "<" { d = d + 1 }
+        else if t == ">" { d = d - 1 }
+        i = i + 1u64
+        steps = steps + 1u64
+    }
+    if d == 0 { i } else { idx }
+}
+
+priv fn parse_js_params(tokens: [JsTok], open_idx: u64, close_idx: u64) -> Vec<ParamInfo> {
+    let params: Vec<ParamInfo> = []
+    if close_idx <= open_idx + 1u64 || close_idx >= tokens.len() {
+        return params
+    }
+    let item_start = open_idx + 1u64
+    let d: i32 = 0
+    let idx = item_start
+    while idx <= close_idx {
+        let at_end = idx == close_idx
+        let is_comma = !at_end && d == 0 && tokens[idx].text == ","
+        if !at_end && !is_comma {
+            let t = tokens[idx].text
+            if t == "(" || t == "[" || t == "{" || t == "<" { d = d + 1 }
+            else if t == ")" || t == "]" || t == "}" || t == ">" {
+                if d > 0 { d = d - 1 }
+            }
+        }
+        if at_end || is_comma {
+            if idx > item_start {
+                let s = item_start
+                // Skip TS visibility/readonly modifiers inside constructor params
+                while s < idx && (tokens[s].text == "public" || tokens[s].text == "private"
+                    || tokens[s].text == "protected" || tokens[s].text == "readonly") {
+                    s = s + 1u64
+                }
+                if s < idx {
+                    if tokens[s].text == "..." {
+                        let rname = if s + 1u64 < idx && tokens[s + 1u64].kind == JTK_IDENT {
+                            tokens[s + 1u64].text.clone()
+                        } else {
+                            "rest"
+                        }
+                        params.push(ParamInfo { name: rname, kind: PARAM_VAR_POS, has_default: false })
+                    } else if tokens[s].text == "this" && s + 1u64 < idx && tokens[s + 1u64].text == ":" {
+                        // TS fake `this:` parameter — skip
+                    } else if tokens[s].kind == JTK_IDENT || tokens[s].text == "{" || tokens[s].text == "[" {
+                        let pname = if tokens[s].kind == JTK_IDENT { tokens[s].text.clone() } else { "_destructured" }
+                        let has_def = false
+                        // Check optional `?` immediately after name or `=` at depth 0
+                        if s + 1u64 < idx && tokens[s + 1u64].text == "?" {
+                            has_def = true
+                        }
+                        let sd: i32 = 0
+                        let k = s + 1u64
+                        while k < idx && !has_def {
+                            let kt = tokens[k].text
+                            if kt == "(" || kt == "[" || kt == "{" || kt == "<" { sd = sd + 1 }
+                            else if kt == ")" || kt == "]" || kt == "}" || kt == ">" {
+                                if sd > 0 { sd = sd - 1 }
+                            } else if sd == 0 && kt == "=" {
+                                has_def = true
+                            }
+                            k = k + 1u64
+                        }
+                        params.push(ParamInfo { name: pname, kind: PARAM_POS_ONLY, has_default: has_def })
+                    }
+                }
+            }
+            item_start = idx + 1u64
+        }
+        idx = idx + 1u64
+    }
+    params
+}
+
+
+priv const MAX_SOURCE_BYTES: u64 = 8388608
+priv const MAX_TOKENS: u64 = 500000
+
+priv fn js_path(path: str) -> bool {
+    for suffix in [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue"] {
+        if path.ends_with(suffix) { return true }
+    }
+    false
+}
+
+priv fn js_facts(source: str) -> Facts {
+    let (ts, _, _, ok) = lex_js(source, 1)
+    let facts = Facts { parsed: ok }
+    let stack: Vec<str> = []
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if t.kind == JTK_PUNCT {
+            if t.text == "{" { stack.push("}") }
+            else if t.text == "(" { stack.push(")") }
+            else if t.text == "[" { stack.push("]") }
+            else if is_one(t.text, ["}", ")", "]"]) && (stack.pop() ?? "") != t.text { facts.parsed = false }
+        }
+        if t.kind != JTK_IDENT || i + 1 >= ts.len() { continue }
+        if t.text == "catch" {
+            let at = i + 1
+            if ts[at].text == "(" { at = find_matching_delim(ts, at, "(", ")") + 1 }
+            if at + 1 < ts.len() && ts[at].text == "{" && ts[at + 1].text == "}" { facts.silent.push(t.line.to_u64()) }
+        }
+        if is_one(t.text, ["assert", "expect", "requireThat"]) && is_one(ts[i + 1].text, ["(", "."]) { facts.assertions += 1 }
+        let arrow = is_one(t.text, ["const", "let", "var"]) && i + 3 < ts.len() && ts[i + 2].text == "="
+        if t.text != "function" && !arrow || ts[i + 1].kind != JTK_IDENT { continue }
+        let start = i
+        while start > 0 && is_one(ts[start - 1].text, ["async", "default", "declare"]) { start -= 1 }
+        let exported = start > 0 && ts[start - 1].text == "export"
+        if !exported && !stack.is_empty() { continue }
+        let idx = if arrow { i + 3 } else { i + 2 }
+        if idx < ts.len() && ts[idx].text == "async" { idx += 1 }
+        let open = skip_ts_generics(ts, idx)
+        if open >= ts.len() || ts[open].text != "(" { continue }
+        let close = find_matching_delim(ts, open, "(", ")")
+        if close >= ts.len() || arrow && (close + 1 >= ts.len() || ts[close + 1].text != "=>") { continue }
+        let name = ts[i + 1].text
+        let def = Definition { key: name.clone(), line: t.line.to_u64(), asyncDef: false,
+            publicApi: exported || !name.starts_with("_"), testCase: name.starts_with("test") }
+        for p in parse_js_params(ts, open, close) {
+            if p.kind == PARAM_VAR_POS { def.star = true }
+            else { def.params.push(Parameter { name: p.name.clone(), optional: p.has_default, named: false, positional: true }) }
+        }
+        facts.defs.push(move def)
+    }
+    if !stack.is_empty() { facts.parsed = false }
+    facts
+}

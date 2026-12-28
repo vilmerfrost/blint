@@ -1,0 +1,4 @@
+# The checkout uses all portable rules. An empty include list selects every path.
+packs = ["all"]
+include = []
+exclude = []

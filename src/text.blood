@@ -1,0 +1,345 @@
+/// Byte-level text helpers that answer the way Python's `str` and `re` do on UTF-8 source text.
+namespace blint
+
+pub const NIL: u32 = 0
+pub const NOPOS: u64 = std.u64.MAX
+
+/// Packs up to eight bytes into one integer, so short words compare in one step (0 when longer).
+priv fn pack(s: [u8]) -> u64 {
+    if s.len() > 8 { return 0 }
+    let k: u64 = 0
+    for c in s { k = (k << 8) | c.to_u64() }
+    k
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The code point at `i` and its length in bytes; `d` is valid UTF-8.
+priv fn decode(d: [u8], i: u64) -> (u32, u64) {
+    let c = d[i].to_u32()
+    if c < 0x80 { return (c, 1) }
+    if c < 0xe0 { return (((c & 0x1f) << 6) | (d[i + 1].to_u32() & 0x3f), 2) }
+    if c < 0xf0 {
+        return (((c & 0x0f) << 12) | ((d[i + 1].to_u32() & 0x3f) << 6) | (d[i + 2].to_u32() & 0x3f), 3)
+    }
+    (((c & 0x07) << 18) | ((d[i + 1].to_u32() & 0x3f) << 12) | ((d[i + 2].to_u32() & 0x3f) << 6) | (d[i + 3].to_u32() & 0x3f), 4)
+}
+
+/// Where the character that ends just before `i` starts (`i > 0`).
+priv fn prev_at(d: [u8], i: u64) -> u64 {
+    let j = i - 1
+    while j > 0 && (d[j] & 0xc0) == 0x80 { j -= 1 }
+    j
+}
+
+priv fn wide_word(cp: u32) -> bool { (cp < 0xd800 || cp > 0xdfff) && std.text.is_alphanumeric(std.text.Char(cp)) }
+
+/// Byte length of the `\w` character at `i`, or 0.
+priv fn word_len(d: [u8], i: u64) -> u64 {
+    if i >= d.len() { return 0 }
+    let c = d[i]
+    if c < 0x80 { return if is_alpha(c) || is_digit(c) || c == '_' { 1 } else { 0 } }
+    let (cp, n) = decode(d, i)
+    if wide_word(cp) { n } else { 0 }
+}
+
+/// Whether the character before `i` is a `\w`.
+priv fn word_before(d: [u8], i: u64) -> bool {
+    if i == 0 { return false }
+    let c = d[i - 1]
+    if c < 0x80 { return is_alpha(c) || is_digit(c) || c == '_' }
+    word_len(d, prev_at(d, i)) > 0
+}
+
+/// Whether `\b` matches at `i`.
+priv fn boundary(d: [u8], i: u64) -> bool { word_before(d, i) != (word_len(d, i) > 0) }
+
+/// The end of the `\w` run that starts at `i`.
+priv fn word_end(d: [u8], i: u64) -> u64 {
+    let j = i
+    loop {
+        let n = word_len(d, j)
+        if n == 0 { break }
+        j += n
+    }
+    j
+}
+
+/// The start of the `\w` run that ends at `i`, no further back than `lo`.
+priv fn word_start(d: [u8], lo: u64, i: u64) -> u64 {
+    let j = i
+    while j > lo && word_before(d, j) { j = prev_at(d, j) }
+    j
+}
+
+/// Byte length of the whitespace character (`str.isspace`, `\s`) at `i`, or 0.
+priv fn space_len(d: [u8], i: u64) -> u64 {
+    if i >= d.len() { return 0 }
+    let c = d[i]
+    if c < 0x80 { return if c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { 1 } else { 0 } }
+    if c != 0xc2 && c != 0xe1 && c != 0xe2 && c != 0xe3 { return 0 }
+    let (cp, n) = decode(d, i)
+    let hit = cp == 0x85 || cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029
+        || cp == 0x202f || cp == 0x205f || cp == 0x3000
+    if hit { n } else { 0 }
+}
+
+priv fn space_before(d: [u8], i: u64) -> bool { i > 0 && space_len(d, prev_at(d, i)) > 0 }
+
+/// The first position at or after `i` that holds no whitespace.
+priv fn skip_space(d: [u8], i: u64) -> u64 {
+    let j = i
+    loop {
+        let n = space_len(d, j)
+        if n == 0 { break }
+        j += n
+    }
+    j
+}
+
+/// The end of the text `d[lo..i]` without its trailing whitespace.
+priv fn trim_end(d: [u8], lo: u64, i: u64) -> u64 {
+    let j = i
+    while j > lo && space_before(d, j) { j = prev_at(d, j) }
+    j
+}
+
+/// The end of the non-whitespace run at `i`.
+priv fn token_end(d: [u8], i: u64) -> u64 {
+    let j = i
+    while j < d.len() && space_len(d, j) == 0 { j += 1 }
+    j
+}
+
+priv fn trim(d: [u8]) -> [u8] {
+    let a = skip_space(d, 0)
+    if a >= d.len() { return d[0..0] }
+    d[a..trim_end(d, a, d.len())]
+}
+
+priv fn starts_at(d: [u8], i: u64, s: [u8]) -> bool {
+    let n = s.len()
+    if i + n > d.len() { return false }
+    for k in 0..n {
+        if d[i + k] != s[k] { return false }
+    }
+    true
+}
+
+/// `starts_at` ignoring ASCII case; `s` is lower case.
+priv fn starts_at_ci(d: [u8], i: u64, s: [u8]) -> bool {
+    let n = s.len()
+    if i + n > d.len() { return false }
+    for k in 0..n {
+        if lower(d[i + k]) != s[k] { return false }
+    }
+    true
+}
+
+/// The first `s` at or after `from`, or `NOPOS`.
+priv fn find(d: [u8], from: u64, s: [u8]) -> u64 {
+    if from > d.len() || s.len() > d.len() - from { return NOPOS }
+    let at = std.bytes.find(d, from, d.len(), s)
+    if at >= d.len() { NOPOS } else { at }
+}
+
+priv fn has(d: [u8], s: [u8]) -> bool { find(d, 0, s) != NOPOS }
+
+/// The first case-insensitive `s` (lower case) at or after `from`, or `NOPOS`.
+priv fn find_ci(d: [u8], from: u64, s: [u8]) -> u64 {
+    let i = from
+    while i + s.len() <= d.len() {
+        if (s.is_empty() || lower(d[i]) == s[0]) && starts_at_ci(d, i, s) { return i }
+        i += 1
+    }
+    NOPOS
+}
+
+priv fn has_ci(d: [u8], s: [u8]) -> bool { find_ci(d, 0, s) != NOPOS }
+
+priv fn is_one(s: [u8], xs: [str]) -> bool {
+    for x in xs {
+        if std.slice.eq(s, x) { return true }
+    }
+    false
+}
+
+priv fn starts_with_any(s: [u8], xs: [str]) -> bool {
+    for x in xs {
+        if starts_at(s, 0, x) { return true }
+    }
+    false
+}
+
+priv fn ends_with(s: [u8], x: [u8]) -> bool { s.len() >= x.len() && starts_at(s, s.len() - x.len(), x) }
+
+/// Whether `\b<s>` occurs, followed by a boundary when `closed`.
+priv fn has_word(d: [u8], s: [u8], closed: bool) -> bool { find_word(d, 0, s, closed) != NOPOS }
+
+priv fn find_word(d: [u8], from: u64, s: [u8], closed: bool) -> u64 {
+    let at = find(d, from, s)
+    while at != NOPOS {
+        if boundary(d, at) && (!closed || boundary(d, at + s.len())) { return at }
+        at = find(d, at + 1, s)
+    }
+    NOPOS
+}
+
+priv fn rfind(d: [u8], c: u8) -> u64 {
+    let i = d.len()
+    while i > 0 {
+        i -= 1
+        if d[i] == c { return i }
+    }
+    NOPOS
+}
+
+priv fn base_name(p: [u8]) -> [u8] {
+    let at = rfind(p, '/')
+    if at == NOPOS { p } else { p[at + 1..] }
+}
+
+/// Number of characters.
+priv fn char_count(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d {
+        if (c & 0xc0) != 0x80 { n += 1 }
+    }
+    n
+}
+
+/// `len(text.split())`.
+priv fn word_count(d: [u8]) -> u64 {
+    let n: u64 = 0
+    let i = skip_space(d, 0)
+    while i < d.len() {
+        n += 1
+        i = skip_space(d, token_end(d, i))
+    }
+    n
+}
+
+/// `" ".join(text.split())` appended to `out`.
+priv fn push_squeezed(d: [u8], mut out: std.bytes.Bytes) {
+    let first = true
+    let i = skip_space(d, 0)
+    while i < d.len() {
+        let e = token_end(d, i)
+        if !first { out.push_byte(' ') }
+        first = false
+        out.push_bytes(d[i..e])
+        i = skip_space(d, e)
+    }
+}
+
+/// The start offset of every line; line numbers are 1-based.
+priv fn line_starts(d: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(d.len() / 32 + 1)
+    out.push(0)
+    let i: u64 = 0
+    while i < d.len() {
+        let nl = std.bytes.find_byte(d, i, d.len(), '\n')
+        if nl >= d.len() { break }
+        out.push((nl + 1).to_u32())
+        i = nl + 1
+    }
+    out
+}
+
+/// The 1-based line that holds offset `at`.
+priv fn line_of(starts: [u32], at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid].to_u64() <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The text of 1-based line `n`, without its newline.
+priv fn line_text(d: [u8], starts: [u32], n: u64) -> [u8] {
+    let a = starts[n - 1].to_u64()
+    let b = if n < starts.len() { starts[n].to_u64() - 1 } else { d.len() }
+    d[a..b]
+}
+
+/// First 32 hex digits of the SHA-256 of already squeezed and joined parts.
+priv fn short_hash(d: [u8]) -> str {
+    let sum = std.crypto.sha256(d)
+    let hex = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16 {
+        out.push_byte(hex[(sum[i] >> 4).to_u64()])
+        out.push_byte(hex[(sum[i] & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Stable identifier for whitespace-normalized parts.
+priv fn digest(parts: [[u8]]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for i in 0..parts.len() {
+        if i > 0 { buf.push_byte(0) }
+        push_squeezed(parts[i], mut buf)
+    }
+    if !has(buf, b"\xed") { return short_hash(buf) }
+    short_hash(without_surrogates(buf))
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { std.slice.eq(a, b) }
+
+/// `str.lower`.
+priv fn lower_text(d: [u8]) -> str { std.text.lower(lossy(d)) }
+
+/// Text as a `str`. A lone surrogate of a decoded literal becomes `?`, as `encode("utf-8", "replace")` writes it.
+priv fn lossy(d: [u8]) -> str {
+    let at = std.bytes.find_byte(d, 0, d.len(), 0xed)
+    while at + 1 < d.len() && d[at + 1] < 0xa0 { at = std.bytes.find_byte(d, at + 1, d.len(), 0xed) }
+    if at + 1 >= d.len() { return std.text.from_utf8_lossy(d) }
+    std.text.from_utf8_lossy(without_surrogates(d))
+}
+
+priv fn without_surrogates(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let lone = d[i] == 0xed && i + 1 < d.len() && d[i + 1] >= 0xa0
+        out.push_byte(if lone { '?' } else { d[i] })
+        i += if lone { 3 } else { 1 }
+    }
+    out
+}
+
+/// Raw file bytes as the shared reader sees them: no BOM, `\n` line ends, U+FFFD for bad bytes; `.None` when binary.
+priv fn normalize(move raw: Vec<u8>) -> Option<Vec<u8>> {
+    let plain = {
+        let d: [u8] = raw
+        if std.bytes.find_byte(d, 0, d.len(), 0) < d.len() { return .None }
+        std.bytes.find_byte(d, 0, d.len(), '\r') >= d.len() && std.bytes.is_valid_utf8(d) && !starts_at(d, 0, b"\xef\xbb\xbf")
+    }
+    if plain { return .Some(raw) }
+    let from: u64 = if starts_at(raw, 0, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let text = std.text.from_utf8_lossy(raw[from..])
+    let s: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        if s[i] == '\r' {
+            if i + 1 >= s.len() || s[i + 1] != '\n' { out.push('\n') }
+        } else {
+            out.push(s[i])
+        }
+    }
+    .Some(out)
+}
+
+test "words and spaces follow Python" {
+    assert word_count("  a b\tc\u{a0}d ") == 4
+    assert has_word("x read y", "read", true) && !has_word("xread", "read", true)
+    assert digest(["a  b", "c"]) == digest([" a b ", "c "])
+    assert line_of(line_starts("a\nb\n"), 2) == 2
+}

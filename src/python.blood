@@ -1,0 +1,264 @@
+namespace blint
+
+struct Python {
+    t: Ast, order: Vec<u32>, reasons: Map<u64, str> = Map.new(),
+}
+@derive(std.Json)
+struct Parameter { name: str, optional: bool, named: bool, positional: bool }
+struct Definition {
+    key: str, kind: str = "", line: u64, asyncDef: bool, publicApi: bool, testCase: bool, classScope: bool = false,
+    params: Vec<Parameter> = [], star: bool = false, kwargs: bool = false,
+    assertions: u64 = 0, work: u64 = 0,
+}
+
+priv fn reason_of(comment: str) -> str {
+    let prefix = "# blint-ok:"
+    if !comment.starts_with(prefix) { return "" }
+    comment[prefix.len()..comment.len()].trim()
+}
+
+priv fn parse_python(d: [u8]) -> Python fails { Bad } {
+    let l = lex(d, 0, d.len(), 1, false)
+    if !l.ok { fail Bad { at: 0 } }
+    // A long unary or power chain can recurse even without brackets.
+    let chain: u64 = 0
+    let operand = true
+    for tok in l.toks {
+        let k = tok.key
+        if tok.kind == T_NL { chain = 0 }
+        if tok.kind == T_OP && (k == O_POW || k == O_TILDE || operand && (k == O_PLUS || k == O_MINUS)) ||
+           tok.kind == T_NAME && (k == K_NOT || k == K_LAMBDA) {
+            chain += 1
+            if chain > 768 { fail Bad { at: tok.a.to_u64() } }
+        }
+        operand = tok.kind == T_OP && k != O_RP && k != O_RB && k != O_RC ||
+            tok.kind == T_NAME && reserved(k) && k != K_TRUE && k != K_FALSE && k != K_NONE ||
+            tok.kind == T_NL || tok.kind == T_INDENT || tok.kind == T_DEDENT
+    }
+    let tree = parse_module(d, move l.toks)?
+    let order = breadth_first(tree, tree.root)
+    let py = Python { t: move tree, order: move order }
+    for c in l.comments {
+        let why = reason_of(lossy(d[c.a.to_u64()..c.b.to_u64()]))
+        if !why.is_empty() { py.reasons.insert(c.line.to_u64(), move why) }
+    }
+    py
+}
+
+priv fn parameters(d: [u8], t: Ast, ps: Node, mut def: Definition) {
+    let positional = true
+    let at = ps.first
+    while at != NIL {
+        let p = t.nodes[at.to_u64()]
+        at = p.next
+        if p.kind != N_PARAM { continue }
+        let name = lossy(text_of(d, p))
+        if p.op == 3 {
+            for j in 0..def.params.len() { def.params[j].named = false }
+        } else if p.op == 2 { def.kwargs = true }
+        else if p.op == 1 { positional = false; def.star = !name.is_empty() }
+        else {
+            let optional = at != NIL && t.nodes[at.to_u64()].role == R_DEFAULT
+            def.params.push(Parameter { name: move name, optional, named: true, positional })
+        }
+    }
+}
+
+priv fn breaks(before: Definition, after: Definition) -> bool {
+    if before.asyncDef != after.asyncDef || before.star && !after.star || before.kwargs && !after.kwargs { return true }
+    for i in 0..before.params.len() {
+        let old = before.params[i]
+        if old.positional {
+            if i >= after.params.len() || !after.params[i].positional {
+                if !after.star { return true }
+            } else if old.named && old.name != after.params[i].name { return true }
+        }
+        if old.named {
+            let accepted = after.kwargs
+            for p in after.params {
+                if p.named && old.name == p.name {
+                    if old.optional && !p.optional { return true }
+                    accepted = true
+                }
+            }
+            if !accepted { return true }
+        }
+    }
+    for j in 0..after.params.len() {
+        let p = after.params[j]
+        if p.optional { continue }
+        let required = false
+        for i in 0..before.params.len() {
+            let prev = before.params[i]
+            if prev.optional { continue }
+            if prev.named && p.named && p.name == prev.name || !prev.named && p.positional && i == j { required = true }
+        }
+        if !required { return true }
+    }
+    false
+}
+
+priv fn assertion(d: [u8], t: Ast, n: Node) -> bool {
+    if n.kind == N_STMT && n.op == S_ASSERT {
+        let value = t.nodes[n.first.to_u64()]
+        if value.kind == N_CONST && value.key == K_TRUE { return false }
+        if value.kind == N_NUM && same(d[value.a.to_u64()..value.b.to_u64()], "1") { return false }
+        return true
+    }
+    if n.kind != N_CALL { return false }
+    let fnNode = t.nodes[n.first.to_u64()]
+    let name = lossy(text_of(d, fnNode))
+    name.starts_with("assert") || is_one(name, ["raises", "fail", "expect", "require"])
+}
+
+// Scope ids follow AST edges, so nested helpers never count as assertions in the enclosing test.
+priv fn definitions(d: [u8], py: Python) -> Vec<Definition> {
+    let defs: Vec<Definition> = []
+    let scopes = Vec.filled<u64>(py.t.nodes.len(), 0)
+    for index in py.order {
+        let i = index.to_u64()
+        let n = py.t.nodes[i]
+        let scope = scopes[i]
+        if n.kind == N_STMT && (n.op == S_DEF || n.op == S_ASYNCDEF || n.op == S_CLASS) {
+            let name = lossy(text_of(d, n))
+            let key = if scope == 0 { name.clone() } else { "${defs[scope - 1].key}.$name" }
+            let api = n.op != S_CLASS && (!name.starts_with("_") || name == "__init__") && (scope == 0 || defs[scope - 1].classScope)
+            defs.push(Definition { key: move key, line: n.line.to_u64(), publicApi: api, classScope: n.op == S_CLASS,
+                asyncDef: n.op == S_ASYNCDEF, testCase: name.starts_with("test") && n.op != S_CLASS })
+            scope = defs.len()
+        } else if scope > 0 {
+            if n.role == R_DECO && (n.kind == N_NAME || n.kind == N_ATTR) {
+                let kind = text_of(d, n)
+                if is_one(kind, ["property", "getter", "setter", "deleter", "overload"]) {
+                    defs[scope - 1].kind = lossy(kind)
+                }
+            }
+            if n.kind == N_PARAMS && n.role == R_PARAMS { parameters(d, py.t, n, mut defs[scope - 1]) }
+            if assertion(d, py.t, n) { defs[scope - 1].assertions += 1 }
+            if n.kind == N_STMT && n.op != S_PASS && n.op != S_RETURN && !(n.op == S_EXPR && py.t.nodes[n.first.to_u64()].kind == N_STR) {
+                defs[scope - 1].work += 1
+            }
+        }
+        let child = n.first
+        while child != NIL {
+            scopes[child.to_u64()] = scope
+            child = py.t.nodes[child.to_u64()].next
+        }
+    }
+    defs
+}
+
+// Inspect only context-manager calls, not arbitrary objects with a suppress method.
+priv fn broad_suppression(d: [u8], t: Ast, n: Node) -> bool {
+    if n.kind != N_BLOCK || n.op != B_ITEM { return false }
+    let call = t.nodes[n.first.to_u64()]
+    if call.kind != N_CALL { return false }
+    let func = t.nodes[call.first.to_u64()]
+    if !same(text_of(d, func), "suppress") { return false }
+    if func.kind == N_ATTR {
+        let owner = t.nodes[func.first.to_u64()]
+        if owner.kind != N_NAME || !same(text_of(d, owner), "contextlib") { return false }
+    } else if func.kind != N_NAME { return false }
+    let at = func.next
+    while at != NIL {
+        let arg = t.nodes[at.to_u64()]
+        if arg.role == R_ARG && arg.kind == N_NAME && is_one(text_of(d, arg), ["Exception", "BaseException"]) { return true }
+        at = arg.next
+    }
+    false
+}
+
+priv fn swallow(d: [u8], t: Ast, n: Node) -> bool {
+    if broad_suppression(d, t, n) { return true }
+    if n.kind != N_BLOCK || n.op != B_HANDLER { return false }
+    let at = n.first
+    let body = false
+    while at != NIL {
+        let item = t.nodes[at.to_u64()]
+        at = item.next
+        if item.role != R_BODY { continue }
+        body = true
+        if item.op == S_PASS || item.op == S_CONTINUE { continue }
+        if item.op == S_EXPR {
+            let v = t.nodes[item.first.to_u64()]
+            if v.kind == N_CONST && v.key == O_DOTS { continue }
+        }
+        if item.op == S_RETURN {
+            let v = t.nodes[item.first.to_u64()]
+            if item.first == NIL || v.kind == N_CONST && (v.key == K_TRUE || v.key == K_NONE) { continue }
+        }
+        return false
+    }
+    body
+}
+
+priv fn scan_calls(d: [u8], py: Python, path: str, cfg: Config, mut report: Report) {
+    let discarded: Set<u32> = Set.new()
+    for id in py.order {
+        let stmt = py.t.nodes[id.to_u64()]
+        if stmt.kind == N_STMT && stmt.op == S_EXPR { let _ = discarded.insert(stmt.first) }
+    }
+    let modules: Vec<str> = ["subprocess"]
+    let names: Vec<(str, str)> = []
+    for i in py.order {
+        let n = py.t.nodes[i.to_u64()]
+        if n.kind != N_IMPORT && n.kind != N_IMPORTFROM { continue }
+        let from = n.kind == N_IMPORTFROM
+        if from && !std.slice.eq(text_of(d, n), "subprocess") { continue }
+        let c = n.first
+        while c != NIL {
+            let a = py.t.nodes[c.to_u64()]
+            let name = text_of(d, a)
+            let local = if a.xb > a.xa { d[a.xa.to_u64()..a.xb.to_u64()] } else { name }
+            if from { names.push((lossy(local), lossy(name))) } else if std.slice.eq(name, "subprocess") { modules.push(lossy(local)) }
+            c = a.next
+        }
+    }
+    for i in py.order {
+        let call = py.t.nodes[i.to_u64()]
+        if call.kind != N_CALL { continue }
+        let func = py.t.nodes[call.first.to_u64()]
+        let name = ""
+        if func.kind == N_ATTR {
+            let attr = text_of(d, func)
+            let owner = py.t.nodes[func.first.to_u64()]
+            if !std.slice.eq(attr, "communicate") && !(owner.kind == N_NAME && is_one(text_of(d, owner), modules)) { continue }
+            name = lossy(attr)
+        } else if func.kind == N_NAME {
+            let local = text_of(d, func)
+            let known = false
+            // A later import of the same name wins.
+            for pair in names {
+                if std.slice.eq(local, pair.0) {
+                    name = pair.1.clone()
+                    known = true
+                }
+            }
+            if !known { continue }
+        } else {
+            continue
+        }
+        let timeout = keyword(d, py.t, i, "timeout")
+        let line = call.line.to_u64()
+        let reason = py.reasons.get(line) ?? (py.reasons.get(call.eline.to_u64()) ?? "")
+        let anchor = lossy(d[call.a.to_u64()..call.b.to_u64()])
+        let check = py.t.nodes[keyword(d, py.t, i, "check").to_u64()]
+        if enabled(cfg, "fail-open") && discarded.contains(i) && (name == "call" || name == "run" && check.kind == N_CONST && check.key == K_FALSE) {
+            emit(mut report, cfg, path, line, "IGNORED_EXIT", ("HIGH", "Subprocess status discarded"), anchor, reason)
+        }
+        if !enabled(cfg, "subprocess") { continue }
+        let blocking = is_one(name, ["run", "call", "check_call", "check_output", "communicate"])
+        if blocking && (timeout == NIL || py.t.nodes[timeout.to_u64()].key == K_NONE) {
+            emit(mut report, cfg, path, line, "MISSING_TIMEOUT", ("MEDIUM", "Set a finite subprocess timeout"), anchor, reason)
+        }
+        let shell = py.t.nodes[keyword(d, py.t, i, "shell").to_u64()]
+        if shell.kind == N_CONST && shell.key == K_TRUE {
+            emit(mut report, cfg, path, line, "SHELL_TRUE", ("HIGH", "Pass an argument list without shell=True"), anchor, reason)
+        }
+        let arg = if func.next != NIL && py.t.nodes[func.next.to_u64()].role == R_ARG { func.next } else { keyword(d, py.t, i, "args") }
+        let v = py.t.nodes[arg.to_u64()]
+        if v.kind == N_FSTR || v.kind == N_BINARY || v.kind == N_CALL && same(text_of(d, py.t.nodes[v.first.to_u64()]), "format") {
+            emit(mut report, cfg, path, line, "FORMATTED_COMMAND", ("HIGH", "Keep dynamic command arguments separate"), anchor, reason)
+        }
+    }
+}

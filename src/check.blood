@@ -1,0 +1,137 @@
+namespace blint
+
+priv fn python_path(path: str) -> bool { path.ends_with(".py") || path.ends_with(".pyi") }
+priv fn shell_path(path: str) -> bool {
+    path.ends_with(".sh") || path.ends_with(".bash") || path.ends_with(".zsh") || path.ends_with(".ksh")
+}
+
+priv fn fenced(path: str) -> bool { !bsafe.fence.check_path(bsafe.fence.FencePolicy {}, path).is_allowed() }
+
+priv fn secret_reference(line: str, shell: bool) -> bool {
+    let start: u64 = 0
+    for i in 0..=line.len() {
+        if i == line.len() || is_one_byte(line.byte(i), " \t'\"()[]<>,;=:") {
+            if i > start {
+                let name = line[start..i]
+                let quoted = start > 0 && (line.byte(start - 1) == 39 || line.byte(start - 1) == 34)
+                if (shell || quoted || name.contains("/")) && name.len() > 2 && fenced(name) { return true }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn check_secret(mut out: Report, cfg: Config, path: str, line: u64, raw: str, review: bool) {
+    if secret_literal(raw, path) {
+        let rule = if review { "SECRET_IN_DIFF" } else { "HARDCODED_SECRET" }
+        emit(mut out, cfg, path, line, rule, ("CRITICAL", "Credential material [REDACTED]"), "credential", "")
+    } else if !review && secret_reference(raw, shell_path(path)) {
+        let (code, why) = code_words(raw, js_path(path) || path.ends_with(".blood"))
+        emit(mut out, cfg, path, line, "SECRET_REFERENCE", ("HIGH", "Reference to a fenced file"), code, why)
+    }
+}
+
+// Blank quoted words and escapes without changing offsets. Only a shell comment can authorize suppression.
+priv fn code_words(line: str, slashes: bool) -> (str, str) {
+    let code = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let escaped = false
+    let reason = ""
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if escaped { escaped = false; code.push_byte('_') }
+        else if c == '\\' && quote != 39 { escaped = true; code.push_byte('_') }
+        else if quote != 0 { if quote == c { quote = 0 }; code.push_byte('_') }
+        else if c == 39 || c == '"' { quote = c; code.push_byte('_') }
+        else if slashes && starts_at(line, i, "//") {
+            reason = reason_of(line[i + 2..line.len()].trim())
+            break
+        } else if !slashes && c == '#' && (i == 0 || is_one_byte(line.byte(i - 1), " \t;|&")) {
+            reason = reason_of(line[i..line.len()])
+            break
+        } else { code.push_byte(c) }
+    }
+    (lossy(code).trim(), move reason)
+}
+
+priv fn unsafe_glob(words: [str]) -> bool {
+    if words.is_empty() || is_one(words[0], ["case", "for", "[[", "let", "set"]) { return false }
+    for i in 1..words.len() {
+        let w = words[i]
+        if w.contains("*") && !w.contains("$$") && !w.ends_with(")") && !w.contains("=") { return true }
+    }
+    false
+}
+
+priv fn critical_or_true(code: str) -> bool {
+    let parts = code.split("||")
+    if parts.len() < 2 { return false }
+    for i in 1..parts.len() {
+        let rhs = parts[i].trim()
+        if rhs != "true" && rhs != ":" && !rhs.starts_with("true;") { continue }
+        let lhs = parts[i - 1]
+        for word in ["check", "test", "lint", "build", "verify", "audit", "pytest", "make", "deploy", "migrate", "validate", "gate", "grep", "curl"] {
+            if has_word(lhs, word, true) { return true }
+        }
+    }
+    false
+}
+
+priv fn shell_check(mut out: Report, cfg: Config, path: str, line: u64, raw: str, review: bool) {
+    let (code, why) = code_words(raw, false)
+    if code.is_empty() { return }
+    if (review || enabled(cfg, "fail-open")) && critical_or_true(code) {
+        let id = if review { "SILENT_EXCEPTION" } else { "IGNORED_EXIT" }
+        emit(mut out, cfg, path, line, id, ("HIGH", "Check failure converted to success"), code, why)
+    }
+    if review || !enabled(cfg, "shell-portable") { return }
+    let words: Vec<str> = []
+    for w in code.replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    for i in 0..words.len() {
+        if i + 1 >= words.len() { break }
+        let arg = words[i + 1]
+        if words[i] == "sed" && (arg == "-i" || arg == "-Ei" || arg == "-ri" || arg == "--in-place") && !(i + 2 < words.len() && words[i + 2] == "__") {
+            emit(mut out, cfg, path, line, "SED_IN_PLACE", ("MEDIUM", "Use an explicit backup suffix for sed"), code, why)
+        }
+        if words[i].ends_with("readlink") && arg == "-f" {
+            emit(mut out, cfg, path, line, "READLINK_F", ("MEDIUM", "readlink -f depends on the platform"), code, why)
+        }
+    }
+    if unsafe_glob(words) {
+        emit(mut out, cfg, path, line, "UNQUOTED_GLOB", ("LOW", "Unquoted wildcard expands in the calling shell"), code, why)
+    }
+    if words.len() >= 2 && words[0] == "set" && words[1].starts_with("-") && words[1].contains("e") && !code.contains("pipefail") {
+        emit(mut out, cfg, path, line, "ERREXIT", ("MEDIUM", "set -e alone misses failures inside pipelines"), code, why)
+    }
+}
+
+priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
+    let shell = shell_path(path) || text.starts_with("#!") && (text.starts_with("#!/bin/sh") || text.starts_with("#!/bin/bash") || text.starts_with("#!/usr/bin/env bash"))
+    let python = python_path(path) || text.starts_with("#!/usr/bin/env python")
+    let inspectValues = enabled(cfg, "secrets")
+    if shell || inspectValues {
+        let line: u64 = 0
+        for raw in text.lines() {
+            line += 1
+            if inspectValues { check_secret(mut out, cfg, path, line, raw, false) }
+            if shell { shell_check(mut out, cfg, path, line, raw, false) }
+        }
+    }
+    if !python || !(enabled(cfg, "fail-open") || enabled(cfg, "subprocess")) { return }
+    let py = parse_python(text) catch { Bad { .. } => {
+        emit(mut out, cfg, path, 1, "PARSE_ERROR", ("HIGH", "Cannot analyze Python source"), path, "")
+        return
+    } }
+    scan_calls(text, py, path, cfg, mut out)
+    if !enabled(cfg, "fail-open") { return }
+    for i in py.order {
+        let n = py.t.nodes[i.to_u64()]
+        if swallow(text, py.t, n) {
+            let line = n.line.to_u64()
+            let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
+            let anchor = lossy(std.bytes.of_str(text)[n.a.to_u64()..n.b.to_u64()])
+            emit(mut out, cfg, path, line, "SILENT_EXCEPTION", ("HIGH", "Handler silently discards a failure"), anchor, reason)
+        }
+    }
+}

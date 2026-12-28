@@ -1,0 +1,167 @@
+namespace blint
+
+struct Facts {
+    parsed: bool = true, defs: Vec<Definition> = [], assertions: u64 = 0,
+    silent: Vec<u64> = [], reasons: Map<u64, str> = Map.new(),
+}
+
+priv fn facts_for(path: str, src: str) -> Facts {
+    if js_path(path) { return js_facts(src) }
+    let py = parse_python(src) catch { Bad { .. } => { return fragment(src) } }
+    let facts = Facts { defs: definitions(src, py) }
+    for id in py.order {
+        let n = py.t.nodes[id.to_u64()]
+        if assertion(src, py.t, n) { facts.assertions += 1 }
+        if swallow(src, py.t, n) {
+            let line = n.line.to_u64()
+            facts.silent.push(line)
+            facts.reasons.insert(line, py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? ""))
+        }
+    }
+    facts
+}
+
+// A standalone patch may start inside a suite or end just after a function header.
+priv fn fragment(src: str) -> Facts {
+    let facts = Facts { parsed: false }
+    let line: u64 = 0
+    let handler: u64 = 0
+    for raw in src.lines() {
+        line += 1
+        let s = raw.trim()
+        if s.is_empty() || s.starts_with("#") { continue }
+        if s.starts_with("assert ") || s.starts_with("assert(") || s.starts_with("self.assert") { facts.assertions += 1 }
+        if handler != 0 && (s == "..." || s == "pass" || s == "continue" || s == "return") { facts.silent.push(handler) }
+        handler = 0
+        if s.starts_with("except:") || s.starts_with("except ") {
+            if s.ends_with(":") { handler = line }
+            else if s.contains(": ...") || s.contains(": pass") || s.contains(": return True") { facts.silent.push(line) }
+        }
+        if s.starts_with("def ") || s.starts_with("async def ") {
+            let single = if s.ends_with(":") { "$s pass\n" } else { "$s\n" }
+            let py = parse_python(single) catch { Bad { .. } => continue }
+            let defs = definitions(single, py)
+            if defs.len() > 0 { defs[0].line = line; facts.defs.push(defs.pop() catch { std.NotFound { .. } => continue }) }
+        }
+    }
+    facts
+}
+
+priv fn pairing_key(def: Definition, exact: bool) -> str {
+    let name = "${def.key}:${def.kind}:${def.classScope}"
+    if !exact { return name }
+    "$name:${def.asyncDef}:${def.star}:${def.kwargs}:${std.json.encode(def.params)}"
+}
+
+// Reserve unchanged signatures first. Each queue then pairs the remaining
+// definitions in source order, consuming each candidate at most once.
+priv fn pairs(old: [Definition], fresh: [Definition]) -> Vec<u64> {
+    let matched = Vec.filled<u64>(old.len(), fresh.len())
+    let used = Vec.filled<bool>(fresh.len(), false)
+    for exact in [true, false] {
+        let heads = Map.new<str, u64>()
+        let next = Vec.filled<u64>(fresh.len(), fresh.len())
+        let j = fresh.len()
+        while j > 0 {
+            j -= 1
+            if used[j] { continue }
+            let key = pairing_key(fresh[j], exact)
+            next[j] = heads.get(key) ?? fresh.len()
+            heads.insert(move key, j)
+        }
+        for i in 0..old.len() {
+            if matched[i] != fresh.len() { continue }
+            let key = pairing_key(old[i], exact)
+            let idx = heads.get(key) ?? fresh.len()
+            if idx == fresh.len() { continue }
+            matched[i] = idx
+            used[idx] = true
+            heads.insert(move key, next[idx])
+        }
+    }
+    matched
+}
+
+priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
+                offset: u64, first: u64, mut out: Report) {
+    let removed = false
+    if !after.parsed {
+        emit(mut out, cfg, path, first, "PARSE_ERROR", ("HIGH", "Cannot analyze changed source"), path, "")
+    }
+    let matched = pairs(before.defs, after.defs)
+    for i in 0..before.defs.len() {
+        let prev = before.defs[i]
+        let exists = matched[i] < after.defs.len()
+        if exists {
+            let now = after.defs[matched[i]]
+            let line = offset + now.line
+            if prev.publicApi && !prev.testCase && breaks(prev, now) {
+                emit(mut out, cfg, path, line, "SIGNATURE_BREAK", ("CRITICAL", "Public call contract narrowed"), now.key, "")
+            }
+            if prev.testCase && (prev.assertions > 0 && now.assertions == 0 || before.parsed && after.parsed && prev.work > 0 && now.work == 0) {
+                emit(mut out, cfg, path, line, "GUTTED_TEST", ("HIGH", "Test lost its checks or body"), now.key, "")
+            }
+            if prev.assertions > now.assertions {
+                removed = true
+                emit(mut out, cfg, path, line, "REMOVED_ASSERTION", ("HIGH", "Fewer assertions in function"), now.key, "")
+            }
+        }
+        if !exists && prev.testCase {
+            emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Test definition removed"), prev.key, "")
+        } else if !exists && prev.publicApi && before.parsed && after.parsed {
+            emit(mut out, cfg, path, first, "SIGNATURE_BREAK", ("CRITICAL", "Public definition removed"), prev.key, "")
+        }
+    }
+    if !removed && before.assertions > after.assertions {
+        emit(mut out, cfg, path, first, "REMOVED_ASSERTION", ("HIGH", "Fewer assertions in file"), path, "")
+        if js_path(path) && after.assertions == 0 && (path.contains(".test.") || path.contains(".spec.")) {
+            emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Test file lost all checks"), path, "")
+        }
+    }
+    if after.silent.len() > before.silent.len() {
+        for j in before.silent.len()..after.silent.len() {
+            let line = after.silent[j]
+            emit(mut out, cfg, path, offset + line, "SILENT_EXCEPTION", ("HIGH", "New handler discards failure"), path, after.reasons.get(line) ?? "")
+        }
+    }
+}
+
+priv fn review_file(cfg: Config, path: str, df: DiffFile, full: Option<str>, mut out: Report) {
+    if fenced(path) {
+        if !df.is_deleted { emit(mut out, cfg, path, 1, "SECRET_IN_DIFF", ("CRITICAL", "Fenced file in change"), path, "") }
+        return
+    }
+    if df.is_binary || df.hunks.is_empty() { return }
+    let inspect = selected(cfg, path)
+    let structured = inspect && (python_path(path) || js_path(path))
+    let first = std.num.max(1u64, df.hunks[0].new_start.to_u64())
+    let compared = false
+    if structured && full is .Some(after) {
+        if reconstruct_before_from_after(after, df) is .Some(before) {
+            compare(cfg, path, facts_for(path, before), facts_for(path, after), 0, first, mut out)
+            compared = true
+        }
+    }
+    for h in df.hunks {
+        let line = std.num.max(1u64, h.new_start.to_u64())
+        let old = ""
+        let newText = ""
+        for raw in h.raw_lines {
+            let s = raw[1..raw.len()]
+            let mark = raw.byte(0)
+            if mark == '+' {
+                check_secret(mut out, cfg, path, line, s, true)
+                if inspect && shell_path(path) { shell_check(mut out, cfg, path, line, s, true) }
+            }
+            if structured && !compared {
+                if mark != '+' { old.push(s); old.push("\n") }
+                if mark != '-' { newText.push(s); newText.push("\n") }
+            }
+            if mark != '-' { line += 1 }
+        }
+        if structured && !compared {
+            let start = std.num.max(1u64, h.new_start.to_u64())
+            compare(cfg, path, facts_for(path, old), facts_for(path, newText), start - 1, start, mut out)
+        }
+    }
+}

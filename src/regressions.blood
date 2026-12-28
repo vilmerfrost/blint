@@ -1,0 +1,122 @@
+namespace blint
+
+priv fn repeated_definitions() -> bool fails { NoAnswer } {
+    let get = "class Box:\n    @property\n    def x(self): return 1\n"
+    let prop = get.clone()
+    prop.push("    @x.setter\n    def x(self, value): assert value\n")
+    let first = "@overload\ndef read(x): ...\n"
+    let second = "@overload\ndef read(x, y): ...\n"
+    let py = "$prop$first$second"
+    if !fixture("box.py", py, "$prop$second$first# harmless")?.findings.is_empty() { return false }
+    if !contains_rule(fixture("box.py", prop, get)?, "SIGNATURE_BREAK") { return false }
+    let lost = fixture("box.py", prop, prop.replace("assert value", "pass"))?
+    if !contains_rule(lost, "REMOVED_ASSERTION") || contains_rule(lost, "SIGNATURE_BREAK") { return false }
+    let ts = "function f(x: string): void;\nfunction f(x: string, y: number): void;\n"
+    let nested = "export function a() { function f(x) {} }\nfunction b() { function f(x,y) {} }"
+    let orig = "$ts$nested"
+    if !fixture("api.ts", orig, "$orig\n// harmless")?.findings.is_empty() { return false }
+    if !fixture("api.ts", orig, orig.replace("f(x,y)", "f(x,y,z)"))?.findings.is_empty() { return false }
+    contains_rule(fixture("api.ts", orig, orig.replace("y: number", "y: number, z: boolean"))?, "SIGNATURE_BREAK")
+}
+
+priv fn literal_credentials() -> bool {
+    for s in ["token = get_token()", "password = getpass.getpass()", "secret = config.secret",
+              "token: str", "password: 'Optional[str]'", "token: str = load('API_KEY')",
+              "token = os.getenv('API_KEY')", "token = lookup('hardcoded-name')", "token = 'placeholder'",
+              "password = ''", "api_key = None", "secret = process.env.KEY", "token = other_token", "bearer = get_token()", "token = config.secret"] {
+        if secret_literal(s, "task.py") { return false }
+    }
+    let marker = "demo-value-48271"
+    if !secret_literal("const cfg = {password: '$marker'}", "task.ts") { return false }
+    if secret_literal("const password: 'SomeType' = lookup()", "task.ts") { return false }
+    let prefix = "ghp_"
+    for s in ["token = '$marker'", "password: str = '$marker'", "{'api_key': '$marker'}",
+              "const token = '$marker'", "value = '$prefix$marker'"] {
+        if !secret_literal(s, "task.py") { return false }
+    }
+    true
+}
+
+priv fn fallback_credentials() -> bool fails { NoAnswer } {
+    let marker = "hardcoded_secret"
+    let shell = "$${API_KEY:-$marker}"
+    for (path, line) in [("a.py", "os.getenv('API_KEY') or '$marker'"),
+                         ("a.ts", "process.env.X || '$marker'"), ("a.sh", shell),
+                         ("a.ts", "process.env.X ?? '$marker'"), ("a.py", "os.getenv('API_KEY', '$marker')")] {
+        let r = fixture(path, "", line)?
+        if r.findings.len() != 1 || r.findings[0].rule != "SECRET_IN_DIFF" || r.findings[0].severity != "CRITICAL" { return false }
+        let lint = Report {}
+        check_source(Config {}, path, line, mut lint)
+        if !contains_rule(lint, "HARDCODED_SECRET") { return false }
+        for safe in ["", "localhost", "dev"] {
+            if secret_literal(line.replace(marker, safe), path) { return false }
+        }
+    }
+    true
+}
+
+// Use a temporary Git tree and index so the fixture never needs a commit or an identity.
+priv fn policy_boundary() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+    let tmp = std.r#test.TempDir.with_prefix("blint-policy")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q"])?
+    let src = tmp.join("api.ts")?
+    let settingsPath = tmp.join("blint.toml")?
+    std.sys.Fs.write_atomic(src, "export function f(x) {}\n")?
+    let _ = git(root, ["add", "api.ts"])?
+    let base = git(root, ["write-tree"])?.trim()
+    let exclude = "exclude = ['**']\n"
+    std.sys.Fs.write_atomic(settingsPath, exclude)?
+    let _ = git(root, ["add", "blint.toml"])?
+    let excluded = git(root, ["write-tree"])?.trim()
+    let change = "export function f(x, y) {}\n"
+    for i in 0..5 { change.push("const service${i}_password = 'demo-value-$i';\n") }
+    std.sys.Fs.write_atomic(src, change)?
+    let r = review(Options { repo: root.clone(), base: move base })?
+    if r.findings.len() != 6 || !contains_rule(r, "SIGNATURE_BREAK") { return false }
+    for h in r.findings { if h.severity != "CRITICAL" { return false } }
+    std.sys.Fs.write_atomic(settingsPath, "invalid config")?
+    let limited = review(Options { repo: root.clone(), base: move excluded })?
+    limited.findings.len() == 5 && !contains_rule(limited, "SIGNATURE_BREAK") && contains_rule(limited, "SECRET_IN_DIFF")
+}
+
+priv fn parse_coverage() -> bool fails { NoAnswer } {
+    let r = fixture("a.py", "def public(): pass", "def broken(")?
+    if !contains_rule(r, "PARSE_ERROR") { return false }
+    if !contains_rule(fixture("a.ts", "function f() {}", "function f(")?, "PARSE_ERROR") { return false }
+    let dict = "data = {"
+    for i in 0..400 { dict.push("'key$i': $i,") }
+    dict.push("}\n")
+    let chain = ""
+    for _ in 0..769 { chain.push("-") }
+    (try parse_python("$chain 1")).is_err() && (try parse_python(dict)).is_ok() && fixture("a.py", "", dict)?.findings.is_empty()
+}
+
+priv fn silent_handlers() -> bool fails { NoAnswer } {
+    for s in ["try: go()\nexcept Exception: ...", "with contextlib.suppress(Exception): go()",
+              "with suppress(BaseException): go()", "with suppress(Exception): go()"] {
+        let r = Report {}
+        check_source(Config {}, "a.py", "\n$s\n", mut r)
+        if r.findings.len() != 1 || r.findings[0].line < 2 || !contains_rule(r, "SILENT_EXCEPTION") { return false }
+        if !contains_rule(fixture("a.py", "go()", s)?, "SILENT_EXCEPTION") { return false }
+    }
+    fixture("a.py", "", "with suppress(KeyError): go()\nwith other.suppress(Exception): go()")?.findings.is_empty()
+}
+
+priv fn sarif_paths() -> bool fails { NoAnswer } {
+    let r = packet("--- \"a/a\\nb%0A.ts\"\n+++ \"b/a\\nb%0A.ts\"\n@@ -1 +1 @@\n-function f() {}\n+function f(x) {}\n")?
+    let s = sarif(r)
+    r.findings.len() == 1 && s.contains("a%0Ab%250A.ts") && (valid_sarif(s, r) ?? false) &&
+        render(r, "text").contains("a%0Ab%0A.ts")
+}
+
+priv fn skipped_sources() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+    let tmp = std.r#test.TempDir.with_prefix("blint-walk")?
+    defer std.r#test.TempDir.close(move tmp)?
+    std.sys.Fs.make_dir_all(tmp.join("sources")?)?
+    std.sys.Fs.symlink("sources", tmp.join("alias")?)?
+    std.sys.Fs.write(tmp.join("huge.ts")?, Vec.filled<u8>(MAX_SOURCE_BYTES + 1, 'a'))?
+    let report = check_repo(Options { repo: tmp.path() }, Config {}, "")?
+    report.findings.is_empty() && report.warnings.len() == 1 && report.warnings[0].contains("huge.ts")
+}

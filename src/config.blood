@@ -1,0 +1,88 @@
+namespace blint
+
+const PACKS: [str; 4] = ["subprocess", "secrets", "shell-portable", "fail-open"]
+struct Config {
+    packs: Vec<str> = ["all"],
+    include: Vec<regex.Matcher> = [],
+    exclude: Vec<regex.Matcher> = [],
+    severity: Map<str, str> = Map.new(),
+}
+
+priv fn invalid() -> NoAnswer { NoAnswer { why: "invalid blint.toml or unsupported pattern" } }
+
+priv fn matcher(pattern: str) -> regex.Matcher fails { NoAnswer } {
+    regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { regex.Refused { .. } => fail invalid() }
+}
+
+// Translate globs one UTF-8 byte at a time. Only ** can cross a slash.
+priv fn glob(pattern: str) -> regex.Matcher fails { NoAnswer } {
+    if pattern.is_empty() || pattern.len() > 512 { fail invalid() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("^(?:")
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if starts_at(pattern, i, "**/") {
+            out.push_str("(?:.*/)?")
+            i += 3
+        } else if starts_at(pattern, i, "**") {
+            out.push_str(".*")
+            i += 2
+        } else {
+            if c == '*' { out.push_str("[^/]*") }
+            else if c == '?' { out.push_str("[^/]") }
+            else {
+                if is_one_byte(c, r#".^$+()[]{}|\"#) { out.push_byte('\\') }
+                out.push_byte(c)
+            }
+            i += 1
+        }
+    }
+    out.push_str(")$$")
+    matcher(lossy(out))?
+}
+
+priv fn is_one_byte(c: u8, allowed: [u8]) -> bool {
+    for x in allowed { if x == c { return true } }
+    false
+}
+
+priv fn valid_pack(name: str) -> bool { name == "all" || is_one(name, PACKS) }
+priv fn enabled(cfg: Config, name: str) -> bool { cfg.packs.contains("all") || cfg.packs.contains(name) }
+
+priv fn selected(cfg: Config, path: str) -> bool {
+    for m in cfg.exclude { if m.is_match_bytes_at(path, 0) { return false } }
+    for m in cfg.include { if m.is_match_bytes_at(path, 0) { return true } }
+    cfg.include.is_empty()
+}
+
+priv fn config(text: str) -> Config fails { NoAnswer } {
+    let cfg = Config {}
+    let doc = toml.parse(text) catch { toml.Error { .. } => fail invalid() }
+    let .Table { entries } = doc else { fail invalid() }
+    for e in entries {
+        if e.key == "severity" {
+            let .Table { entries: rules } = e.value else { fail invalid() }
+            for rule in rules {
+                let .Str { v } = rule.value else { fail invalid() }
+                if !is_one(rule.key, ["SIGNATURE_BREAK", "GUTTED_TEST", "REMOVED_ASSERTION", "SILENT_EXCEPTION", "SECRET_IN_DIFF",
+                    "MISSING_TIMEOUT", "SHELL_TRUE", "FORMATTED_COMMAND", "IGNORED_EXIT", "SECRET_FILE", "SECRET_REFERENCE",
+                    "HARDCODED_SECRET", "UNQUOTED_GLOB", "SED_IN_PLACE", "READLINK_F", "ERREXIT", "PARSE_ERROR", "UNSAFE_INPUT"]) { fail invalid() }
+                if !is_one(v, ["CRITICAL", "HIGH", "MEDIUM", "LOW"]) { fail invalid() }
+                cfg.severity.insert(rule.key.clone(), v.clone())
+            }
+            continue
+        }
+        if !is_one(e.key, ["packs", "include", "exclude"]) { fail invalid() }
+        let .Array { items } = e.value else { fail invalid() }
+        if e.key == "packs" { cfg.packs.clear() }
+        for item in items {
+            let .Str { v } = item else { fail invalid() }
+            if e.key == "include" { cfg.include.push(glob(v)?) }
+            else if e.key == "exclude" { cfg.exclude.push(glob(v)?) }
+            else if valid_pack(v) { cfg.packs.push(v.clone()) }
+            else { fail invalid() }
+        }
+    }
+    cfg
+}

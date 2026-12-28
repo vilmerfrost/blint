@@ -1,0 +1,122 @@
+namespace blint
+
+test "single AST handles aliases, interpolation, timeout and shell keywords" {
+    let r = Report {}
+    let s = "from subprocess import run as invoke\ninvoke(f'echo {value}', shell=True, check=False)\n"
+    check_source(Config {}, "task.py", s, mut r)
+    for name in ["FORMATTED_COMMAND", "SHELL_TRUE", "MISSING_TIMEOUT", "IGNORED_EXIT"] {
+        assert contains_rule(r, name)
+    }
+}
+
+test "configuration includes root and nested paths and rejects unknown packs" {
+    let cfg = config("include=['**/*.py']\nexclude=['vendor/**']\npacks=['fail-open']\n[severity]\nSILENT_EXCEPTION='LOW'")?
+    assert selected(cfg, "a.py") && selected(cfg, "src/x.py") && !selected(cfg, "vendor/a.py") && !selected(cfg, "a.sh")
+    assert !enabled(cfg, "subprocess") && enabled(cfg, "fail-open")
+    let r = Report {}
+    check_source(cfg, "a.py", "try: go()\nexcept: pass\n", mut r)
+    assert r.findings.len() == 1 && r.findings[0].severity == "LOW"
+    assert (try config("packs=['typo']")).is_err()
+    assert (try config("include=[")).is_err()
+}
+
+test "suppression uses a real comment and respects severity elevation" {
+    let s = "subprocess.run(['# blint-ok: quoted text'])\nsubprocess.run(['x']) # blint-ok: approved exception"
+    let r = Report {}
+    check_source(Config {}, "a.py", s, mut r)
+    assert r.findings.len() == 1 && r.suppressed.len() == 1
+    let elevated = config("[severity]\nMISSING_TIMEOUT='CRITICAL'")?
+    let strict = Report {}
+    check_source(elevated, "a.py", s, mut strict)
+    assert strict.findings.len() == 2 && strict.suppressed.is_empty()
+    assert stable()
+}
+
+test "diff reads both before and after without executing code" {
+    let old = "def f(x, *, mode=None):\n    return x"
+    assert contains_rule(fixture("lib.py", old, "def f(x, *, mode):\n    return x")?, "SIGNATURE_BREAK")
+    assert !contains_rule(fixture("lib.py", old, "def f(x, *, mode=None, fast=True):\n    return x")?, "SIGNATURE_BREAK")
+    assert contains_rule(fixture("a.ts", "export function f(x: number) {}", "export function f(x: number, y: number) {}")?, "SIGNATURE_BREAK")
+    assert contains_rule(fixture("a.py", "go()", "try: go()\nexcept Exception: pass")?, "SILENT_EXCEPTION")
+    assert contains_rule(fixture("a.js", "go()", "try { go() } catch (e) {}")?, "SILENT_EXCEPTION")
+    assert gutted()? && patches()?
+}
+
+test "reverse hunks reject a mismatched working tree" {
+    let files = parse_unified_diff("--- a/a.py\n+++ b/a.py\n@@ -2 +2 @@\n-assert a\n+pass\n")?
+    assert (reconstruct_before_from_after("x\npass\n", files[0]) ?? "") == "x\nassert a\n"
+    assert reconstruct_before_from_after("x\nchanged\n", files[0]).is_none()
+}
+
+test "shell traps, exit handling and quoted text" {
+    let out = Report {}
+    check_source(Config {}, "ci.sh", "set -e\nsed -i 's/a/b/' file\ncat *.txt\nreadlink -f x\nmake check || true", mut out)
+    for name in ["ERREXIT", "SED_IN_PLACE", "UNQUOTED_GLOB", "READLINK_F", "IGNORED_EXIT"] { assert contains_rule(out, name) }
+    assert contains_rule(fixture("ci.sh", "make test", "make test || true")?, "SILENT_EXCEPTION")
+    assert clean()?
+}
+
+test "secret names, field access and safe outputs" {
+    assert redaction()?
+    let cleanReport = Report {}
+    check_source(Config {}, "a.py", "if obj.key == other.key: print('ok')\n", mut cleanReport)
+    assert cleanReport.findings.is_empty()
+    let keyPath = "example."
+    let name = "${keyPath}pem"
+    assert contains_rule(fixture(name, "", "content")?, "SECRET_IN_DIFF")
+    assert secret_reference("open('$name')", false)
+    assert deterministic()?
+}
+
+test "parser corpus and bounded hostile inputs" {
+    assert parity() && regex_stress()?
+    let src = ""
+    for _ in 0..1024 { src.push("(") }
+    assert (try parse_python(src)).is_err()
+    assert (try parse_python("invoke(")).is_err()
+}
+
+test "usage errors fail closed" {
+    assert (try options(["review", "--base", "--help"])).is_err()
+    assert (try options(["check", "--pack", "everything"])).is_err()
+    assert (try options(["review", "--diff", "x", "--base", "HEAD"])).is_err()
+}
+
+test "status inspection is different from discarding a nonzero result" {
+    let r = Report {}
+    check_source(config("packs=['fail-open']")?, "ci.py", "import subprocess as sp\np = sp.run(['t'], check=False)\nif p.returncode: raise RuntimeError()\nsp.call(['t'])", mut r)
+    assert r.findings.len() == 1 && r.findings[0].line == 4 && r.findings[0].rule == "IGNORED_EXIT"
+}
+
+test "file refusal and cache rebuild use actual descriptors" {
+    provide { std.sys.Host } {
+        assert traps()?
+        assert cache_recovery()?
+    }
+}
+
+test "tautology and nested helper cannot replace a test oracle" {
+    let old = "def test_math():\n    assert f() == 2"
+    let revised = "def test_math():\n    def helper(): assert f() == 2\n    assert True"
+    let r = fixture("test_math.py", old, revised)?
+    assert contains_rule(r, "GUTTED_TEST") && contains_rule(r, "REMOVED_ASSERTION")
+}
+
+test "review regressions for repeated definitions and malformed inputs" {
+    assert repeated_definitions()?
+    assert parse_coverage()?
+    assert silent_handlers()?
+    assert sarif_paths()?
+}
+
+test "credential regressions for references and fallback literals" {
+    assert literal_credentials()
+    assert fallback_credentials()?
+}
+
+test "filesystem regressions for base policy and directory links" {
+    provide { std.sys.Host } {
+        assert policy_boundary()?
+        assert skipped_sources()?
+    }
+}
