@@ -80,11 +80,61 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     if report.findings.is_empty() { 0 } else { 1 }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        try { run(std.os.args())? } catch {
+// Count completed stdout writes at the CLI boundary. Forward every other
+// operation to the original host, including bounded reads and stderr.
+priv layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        let _ = total.fetch_add(bytes.len(), .Relaxed)
+    }
+    ..
+}
+
+// Never use a caller-supplied label, even for an unknown lowercase command.
+priv fn telemetry_command(args: Vec<str>) -> str {
+    if args.is_empty() { return "" }
+    match args[0] {
+        "--help" | "-h" => "help",
+        "--version" => "version",
+        "check" => "check",
+        "review" => "review",
+        "torture-check" => "torture-check",
+        _ => "",
+    }
+}
+
+priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    provide { CountStdout(total) } {
+        try { run(args)? } catch {
             NoAnswer { why } => { std.sys.Stdio.eprintln("blint: $why"); 2 },
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("blint: I/O failed"); 2 },
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+        let args = std.os.args()
+        let span = btelemetry.begin("blint", telemetry_command(args))
+        let total = std.sync.Atomic.new(0u64)
+        let code = run_counted(args, total)
+        btelemetry.finish_with_bytes(span, total.load(.Relaxed), code)
+        code
+    }
+}
+
+test "telemetry counts stdout bytes and only labels known commands" {
+    assert telemetry_command(["privateword"]) == ""
+    assert telemetry_command(["--version"]) == "version"
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let total = std.sync.Atomic.new(0u64)
+            assert run_counted(["--version"], total) == 0
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.starts_with("blint ") && total.load(.Relaxed) == output.len()
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
         }
     }
 }
