@@ -114,7 +114,7 @@ priv fn checked_file(cfg: Config, path: str, text: str, storage: (str, str)) -> 
         return resolved
     }
     let file = "${short_hash(path)}.json"
-    let key = "v3/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
+    let key = "v4/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
     if !cache.is_empty() {
         let data = pinned(cache, file, 8388608) ?? ""
         let parts = data.split("\n")

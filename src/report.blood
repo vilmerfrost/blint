@@ -12,6 +12,23 @@ priv fn display_path(path: str) -> str {
     path.replace("\n", "%0A").replace("\r", "%0D").replace("\t", "%09")
 }
 
+priv fn fix_hint(rule: str) -> str {
+    match rule {
+        "GUTTED_TEST" | "REMOVED_ASSERTION" => "Restore the checks or verify equivalent replacement coverage.",
+        "SIGNATURE_BREAK" => "Preserve the previous call signature or update callers.",
+        "SILENT_EXCEPTION" | "IGNORED_EXIT" => "Propagate the failure or handle it explicitly.",
+        "UNQUOTED_GLOB" => "Quote a literal wildcard or expand it deliberately into an array.",
+        "SED_IN_PLACE" => "Give sed an explicit backup suffix.",
+        "READLINK_F" => "Use a portable path resolver.",
+        "ERREXIT" => "Check pipeline status explicitly or enable pipefail where supported.",
+        "SHELL_TRUE" | "FORMATTED_COMMAND" => "Pass an argument array without a shell.",
+        "MISSING_TIMEOUT" => "Set a finite timeout and handle expiry.",
+        "SECRET_FILE" | "SECRET_IN_DIFF" | "HARDCODED_SECRET" | "SECRET_REFERENCE" => "Remove sensitive material and use a managed reference.",
+        "PARSE_ERROR" => "Check syntax and supply the complete source.",
+        _ => "Verify that the input is a readable regular file inside the checkout.",
+    }
+}
+
 // Never include source literals, even when a redactor cannot classify a new credential format.
 priv fn emit(mut report: Report, cfg: Config, path: str, line: u64, rule: str,
              detail: (str, str), anchor: str, reason: str) {
@@ -21,7 +38,7 @@ priv fn emit(mut report: Report, cfg: Config, path: str, line: u64, rule: str,
     let safe = bsafe.redact.redact(path)
     let hit = Finding {
         rule: rule.clone(), severity: move severity, path: move safe, line: std.num.max(1u64, line),
-        evidence: bsafe.redact.redact(message),
+        evidence: bsafe.redact.redact("$message Fix: ${fix_hint(rule)}"),
         fingerprint: digest([path, rule, anchor]),
         reasonHash: if hidden { short_hash(reason.trim()) } else { "" },
     }
@@ -43,7 +60,7 @@ priv fn uri(path: [u8]) -> str {
 }
 
 priv fn sarif(report: Report) -> str {
-    let s = r#"{"version":"2.1.0","$schema":"https://json.schemastore.org/sarif-2.1.0.json","runs":[{"tool":{"driver":{"name":"blint","semanticVersion":"2.0.0"}},"results":["#
+    let s = r#"{"version":"2.1.0","$schema":"https://json.schemastore.org/sarif-2.1.0.json","runs":[{"tool":{"driver":{"name":"blint","semanticVersion":"2.5.0"}},"results":["#
     let first = true
     for hit in report.findings {
         if !first { s.push(",") }
@@ -65,7 +82,18 @@ priv fn render(report: Report, format: str) -> str {
     if format == "sarif" { return sarif(report) }
     let s = ""
     for warning in report.warnings { s.push("WARNING $warning\n") }
-    for h in report.findings { s.push("${h.severity} ${h.rule} ${display_path(h.path)}:${h.line} ${h.evidence}\n") }
+    let order: Vec<str> = []
+    let counts = Map.new<str,u64>()
+    for h in report.findings {
+        if !counts.contains(h.rule) { order.push(h.rule.clone()) }
+        counts.insert(h.rule.clone(), (counts.get(h.rule) ?? 0) + 1)
+    }
+    for rule in order {
+        s.push("$rule (${counts.get(rule) ?? 0})\n")
+        for h in report.findings {
+            if h.rule == rule { s.push("  ${h.severity} ${display_path(h.path)}:${h.line} ${h.evidence}\n") }
+        }
+    }
     for h in report.suppressed { s.push("SUPPRESSED ${h.rule} ${display_path(h.path)}:${h.line} reason=${h.reasonHash}\n") }
     s.push("${report.findings.len()} findings, ${report.suppressed.len()} suppressed")
     s

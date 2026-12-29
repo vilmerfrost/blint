@@ -34,7 +34,7 @@ priv fn check_secret(mut out: Report, cfg: Config, path: str, line: u64, raw: st
 
 // Blank quoted words and escapes without changing offsets. Only a shell comment can authorize suppression.
 priv fn code_words(line: str, slashes: bool) -> (str, str) {
-    let code = std.bytes.Bytes.new()
+    let code = std.bytes.Bytes.with_capacity(line.len())
     let quote: u8 = 0
     let escaped = false
     let reason = ""
@@ -55,16 +55,38 @@ priv fn code_words(line: str, slashes: bool) -> (str, str) {
     (lossy(code).trim(), move reason)
 }
 
+// Quoted bytes are already blank. Stars in tests, case labels and parameter
+// expansion patterns are not pathname expansion. Continue after each construct.
+priv fn wildcard_in_argument(w: str, mut conditional: bool, mut braces: u64) -> bool {
+    let candidate = false
+    let i: u64 = 0
+    while i < w.len() {
+        if starts_at(w, i, "[[") { conditional = true; i += 2; continue }
+        if starts_at(w, i, "]]") { conditional = false; i += 2; continue }
+        if starts_at(w, i, r#"${"#) { braces += 1; i += 2; continue }
+        let c = w.byte(i)
+        if c == '}' && braces > 0 { braces -= 1 }
+        if c == '*' && !conditional && braces == 0 { candidate = true }
+        i += 1
+    }
+    candidate && !w.ends_with(")") && !w.contains("=")
+}
+
 priv fn unsafe_glob(words: [str]) -> bool {
-    if words.is_empty() || is_one(words[0], ["case", "for", "[[", "let", "set"]) { return false }
-    for i in 1..words.len() {
-        let w = words[i]
-        if w.contains("*") && !w.contains("$$") && !w.ends_with(")") && !w.contains("=") { return true }
+    if words.is_empty() || is_one(words[0], ["for", "let", "set"]) { return false }
+    let conditional = false
+    let braces: u64 = 0
+    for i in 0..words.len() {
+        if wildcard_in_argument(words[i], mut conditional, mut braces) && i > 0 {
+            if i + 1 < words.len() && (words[i + 1] == "|" || words[i + 1] == ")") && words[0] == "case" { continue }
+            return true
+        }
     }
     false
 }
 
 priv fn critical_or_true(code: str) -> bool {
+    if !code.contains("||") { return false }
     let parts = code.split("||")
     if parts.len() < 2 { return false }
     for i in 1..parts.len() {
@@ -79,15 +101,22 @@ priv fn critical_or_true(code: str) -> bool {
 }
 
 priv fn shell_check(mut out: Report, cfg: Config, path: str, line: u64, raw: str, review: bool) {
+    // Blanking quotes and escapes cannot introduce a literal operator or command.
+    let fail_open = (review || enabled(cfg, "fail-open")) && raw.contains("||")
+    let portable = !review && enabled(cfg, "shell-portable") &&
+        (raw.contains("*") || raw.contains("sed") || raw.contains("readlink") || raw.contains("set"))
+    if !fail_open && !portable { return }
     let (code, why) = code_words(raw, false)
     if code.is_empty() { return }
-    if (review || enabled(cfg, "fail-open")) && critical_or_true(code) {
+    if fail_open && critical_or_true(code) {
         let id = if review { "SILENT_EXCEPTION" } else { "IGNORED_EXIT" }
         emit(mut out, cfg, path, line, id, ("HIGH", "Check failure converted to success"), code, why)
     }
-    if review || !enabled(cfg, "shell-portable") { return }
+    if !portable { return }
+    // Keep the original delimiter set. Move tokens instead of copying each one.
+    let parts = if code.contains("\t") { code.replace("\t", " ").split(" ") } else { code.split(" ") }
     let words: Vec<str> = []
-    for w in code.replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    for w in move parts { if !w.is_empty() { words.push(move w) } }
     for i in 0..words.len() {
         if i + 1 >= words.len() { break }
         let arg = words[i + 1]
@@ -106,13 +135,37 @@ priv fn shell_check(mut out: Report, cfg: Config, path: str, line: u64, raw: str
     }
 }
 
+test "glob excludes shell patterns but catches a later real glob" {
+    for s in [r#"if [[ $x =~ ^a.*b$ ]]; then echo ok; fi"#, "case x in a*|b*) echo yes ;; esac",
+              "   foo*) echo ok ;;", "awk '{print a*b}' file", "sed 's/a.*/b/' file",
+              r#"echo ${var%%.*} ${var##*/}"#] {
+        let r = Report {}
+        check_source(Config { packs: ["shell-portable"] }, "a.sh", s, mut r)
+        assert r.findings.is_empty()
+    }
+    let r = Report {}
+    check_source(Config {}, "a.sh", r#"[[ $x =~ a.* ]] && cat *.txt"#, mut r)
+    assert contains_rule(r, "UNQUOTED_GLOB")
+}
+
+test "shell lint keeps tabs, blank lines, CRLF and an unterminated final command" {
+    let report = Report {}
+    check_source(Config {}, "checks.sh", "\r\nreadlink\t-f file\r\nmake test || true", mut report)
+    assert report.findings.len() == 2
+    assert report.findings[0].line == 2 && report.findings[1].line == 3
+}
+
 priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
     let shell = shell_path(path) || text.starts_with("#!") && (text.starts_with("#!/bin/sh") || text.starts_with("#!/bin/bash") || text.starts_with("#!/usr/bin/env bash"))
     let python = python_path(path) || text.starts_with("#!/usr/bin/env python")
     let inspectValues = enabled(cfg, "secrets")
     if shell || inspectValues {
         let line: u64 = 0
-        for raw in text.lines() {
+        let at: u64 = 0
+        while at < text.len() {
+            let start = at
+            let end = std.bytes.next_line(text, mut at)
+            let raw: view str = text[start..end]
             line += 1
             if inspectValues { check_secret(mut out, cfg, path, line, raw, false) }
             if shell { shell_check(mut out, cfg, path, line, raw, false) }

@@ -1,12 +1,22 @@
-# blint v2
+# blint v2.5.0
+
+## Quick start for agents
+
+Start with `blint check --repo . --pack all --format json`. Use `blint --version` to check the installed build and `blint check --help` for syntax. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
+
+Use `blint review --base HEAD --format json` for working changes. Exit 0 means clean, 1 means active findings or failed checks, and 2 means invalid input or options.
+
+Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
+
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, quoted scripts and parameter patterns. Review names removed tests and summarizes replacements in each comparison. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v4 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 Review a Git change before running CI, or lint a checkout with four portable
-rule packs. The implementation and tests use Blood 0.0.25 throughout, with
+rule packs. The implementation and tests use Blood 0.0.26 throughout, with
 0% Python. Source under review is treated as data.
 
 ## Build
 
-Install Blood 0.0.25. `package.lock` pins [`bsafe`](https://github.com/vilmerfrost/bsafe) and Blood supplies the `regex` and `toml` packages:
+Install Blood 0.0.26. `package.lock` pins [`bsafe`](https://github.com/vilmerfrost/bsafe) and Blood supplies the `regex` and `toml` packages:
 
 ```sh
 blood check
@@ -165,3 +175,14 @@ the fields the driver writes. The full schema is available at
 [SchemaStore](https://json.schemastore.org/sarif-2.1.0.json).
 
 MIT licensed. See LICENSE.
+
+## Release measurements
+
+Run `check --pack shell-portable --format json` on 12,000 simple `printf` lines in one shell file. Both builds used Blood 0.0.26. Each cell gives the median of seven runs from 2.0.0 to 2.5.0. Wall time includes process launch and the timing utility. Peak RSS comes from `/usr/bin/time -l` on macOS and GNU time on Linux.
+
+| Host | Wall time (ms) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| macOS arm64 | 6.642 → 4.325 | 4816 → 4064 |
+| Linux x86_64 | 6.690 → 2.938 | 5248 → 4608 |
+
+Blood allocation profiling reported 108.1K allocations before and 108 after. This workload exercises the skip path. Timings depend on host load.

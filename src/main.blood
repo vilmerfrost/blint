@@ -1,6 +1,19 @@
 namespace blint
 
-const HELP: str = "blint v2\n  review [--repo DIR] [--base REF | --diff PATCH|-] [--config FILE] [--format text|json|sarif]\n  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open] [--config FILE] [--format text|json|sarif] [--cache-dir DIR]\n  torture-check --all\n"
+const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.5.0).
+Review checks changes against a base or patch. Check scans the checkout with rule packs.
+  blint review --base HEAD --format json
+  blint check --repo . --pack all --format json
+  git diff | blint review --diff - --format sarif
+
+Usage: blint COMMAND [OPTIONS]
+  review [--repo DIR] [--base REF | --diff PATCH|-] [--config FILE] [--format text|json|sarif]
+  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open] [--config FILE] [--format text|json|sarif] [--cache-dir DIR]
+  torture-check --all
+Suppress eligible findings with a trailing # blint-ok: GNU host required (8+ characters of reason).
+CRITICAL findings cannot be suppressed.
+Exit 0 clean, 1 active findings or failed torture check, 2 usage, config, diff or input error.
+"#
 struct Options {
     repo: str = ".", base: str = "HEAD", diff: str = "", patch_text: str = "", settings: str = "",
     format: str = "text", cache: str = "", packName: str = "",
@@ -11,7 +24,14 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
     let seen: Set<str> = Set.new()
     let i: u64 = 1
     while i < args.len() {
-        if i + 1 >= args.len() || args[i + 1].is_empty() || !seen.insert(args[i].clone()) { fail usage() }
+        let flag = args[i]
+        if !is_one(flag, ["--repo","--format","--config","--base","--diff","--pack","--cache-dir"]) {
+            fail NoAnswer { why: "unknown flag $flag\n$HELP" }
+        }
+        if !seen.insert(flag.clone()) { fail NoAnswer { why: "repeated flag $flag\n$HELP" } }
+        if i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("--") {
+            fail NoAnswer { why: "missing value for $flag\n$HELP" }
+        }
         let v = args[i + 1]
         match args[i] {
             "--repo" => { opt.repo = v.clone() },
@@ -29,13 +49,18 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
 }
 
 priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { NoAnswer, std.sys.IoError } {
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h"
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.5.0\n")?; return 0 }
+    if args.is_empty() { fail usage() }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h")
         || (args.len() == 2 && is_one(args[0], ["check", "review", "torture-check"]) && (args[1] == "--help" || args[1] == "-h")) {
         std.sys.Stdio.write_out(HELP)?
         return 0
     }
     if args.len() == 2 && args[0] == "torture-check" && args[1] == "--all" { return torture()? }
-    if !is_one(args[0], ["check", "review"]) { fail usage() }
+    if !is_one(args[0], ["check", "review"]) {
+        let bad = if args[0] == "torture-check" && args.len() > 1 { args[1] } else { args[0] }
+        fail NoAnswer { why: "unknown command or flag $bad\n$HELP" }
+    }
     let opt = options(args)?
     let report = if args[0] == "check" {
         let raw = settings(opt)?

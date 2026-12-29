@@ -89,17 +89,25 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
         emit(mut out, cfg, path, first, "PARSE_ERROR", ("HIGH", "Cannot analyze changed source"), path, "")
     }
     let matched = pairs(before.defs, after.defs)
+    let added: u64 = 0
+    for def in after.defs { if def.testCase { added += 1 } }
+    let lost: Vec<str> = []
+    let seen = Set.new<str>()
+    let gutted = Set.new<str>()
     for i in 0..before.defs.len() {
         let prev = before.defs[i]
         let exists = matched[i] < after.defs.len()
         if exists {
             let now = after.defs[matched[i]]
+            if now.testCase && added > 0 { added -= 1 }
             let line = offset + now.line
             if prev.publicApi && !prev.testCase && breaks(prev, now) {
                 emit(mut out, cfg, path, line, "SIGNATURE_BREAK", ("CRITICAL", "Public call contract narrowed"), now.key, "")
             }
             if prev.testCase && (prev.assertions > 0 && now.assertions == 0 || before.parsed && after.parsed && prev.work > 0 && now.work == 0) {
-                emit(mut out, cfg, path, line, "GUTTED_TEST", ("HIGH", "Test lost its checks or body"), now.key, "")
+                if gutted.insert("$line:${now.key}") {
+                    emit(mut out, cfg, path, line, "GUTTED_TEST", ("HIGH", "Test ${now.key} lost its checks or body"), now.key, "")
+                }
             }
             if prev.assertions > now.assertions {
                 removed = true
@@ -107,14 +115,20 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
             }
         }
         if !exists && prev.testCase {
-            emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Test definition removed"), prev.key, "")
+            if seen.insert(prev.key.clone()) { lost.push(prev.key.clone()) }
         } else if !exists && prev.publicApi && before.parsed && after.parsed {
             emit(mut out, cfg, path, first, "SIGNATURE_BREAK", ("CRITICAL", "Public definition removed"), prev.key, "")
         }
     }
+    // Removed definitions all map to the first changed line in the new file.
+    // Keep every distinct test name in one finding at that location.
+    if !lost.is_empty() {
+        let names = std.text.join(lost, ", ")
+        emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Tests ${lost.len()} removed, $added added. Removed $names"), names, "")
+    }
     if !removed && before.assertions > after.assertions {
         emit(mut out, cfg, path, first, "REMOVED_ASSERTION", ("HIGH", "Fewer assertions in file"), path, "")
-        if js_path(path) && after.assertions == 0 && (path.contains(".test.") || path.contains(".spec.")) {
+        if lost.is_empty() && gutted.is_empty() && js_path(path) && after.assertions == 0 && (path.contains(".test.") || path.contains(".spec.")) {
             emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Test file lost all checks"), path, "")
         }
     }
@@ -124,6 +138,20 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
             emit(mut out, cfg, path, offset + line, "SILENT_EXCEPTION", ("HIGH", "New handler discards failure"), path, after.reasons.get(line) ?? "")
         }
     }
+}
+
+test "removed tests share one finding with names and replacement counts" {
+    let a = "class Suite:\n    def test_one(self): assert 1\n    def test_two(self): assert 2\n"
+    let b = "class Suite:\n    def test_other(self): assert 3\n"
+    let r = Report {}
+    compare(Config {}, "checks.py", facts_for("checks.py", a), facts_for("checks.py", b), 0, 1, mut r)
+    let n: u64 = 0
+    for f in r.findings {
+        if f.rule != "GUTTED_TEST" { continue }
+        n += 1
+        assert f.evidence.contains("Suite.test_one") && f.evidence.contains("Suite.test_two") && f.evidence.contains("2 removed, 1 added")
+    }
+    assert n == 1
 }
 
 priv fn review_file(cfg: Config, path: str, df: DiffFile, full: Option<str>, mut out: Report) {
