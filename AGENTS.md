@@ -7,10 +7,11 @@ Check token and filename filters against the pinned bsafe tables on upgrades.
 Keep literal credentials active under exclusions. Match silent handlers
 through unchanged diff lines and read suppression reasons on their own lines.
 
-Git review scopes paths and base policy to the requested directory. A clean
-feature branch uses a merge base. Keep explicit --base HEAD for working
-changes. Report base and files_reviewed in JSON and text. Accept help anywhere
-and decode patch stdin like patch files. Only prune recursive excludes.
+Git review scopes paths, working edits and base policy to the requested
+directory. A clean directory on a feature branch uses a merge base.
+Keep explicit --base HEAD for working changes. Report base and files_reviewed
+in JSON and text. Accept help anywhere and decode patch stdin like patch
+files. Only prune recursive excludes.
 
 Torture case 21 checks Python and JS/TS test replacements. Count only
 unmatched tests in each comparison. Each new test must have a real check.

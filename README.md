@@ -57,7 +57,8 @@ flag and the expected input on stderr. Patch files and `--diff -` both
 replace invalid UTF-8 bytes with the replacement character.
 
 With no patch or explicit base, review uses HEAD for staged or unstaged
-edits and on the default branch. On a clean feature branch it takes the
+edits under `--repo` and on the default branch. Edits outside that directory
+do not affect the choice. On a feature branch with a clean directory, review takes the
 first available merge base with a different upstream, `origin/HEAD`,
 `main` or `master`, falling back to HEAD. Use `--base HEAD` to check only
 working changes. New untracked files need `check`. A subdirectory
@@ -162,8 +163,11 @@ directories proven to be inside the repository.
 
 Credential checks inspect one line at a time. They use bsafe key and token
 recognition after screening for possible matches. They check quoted
-values of JS/TS object keys on their own lines and environment defaults (`or`, `||`,
-`??`, `:-` and a second `getenv` argument), and ignore ordinary references,
+values of JS/TS object keys on their own lines, including values before
+`||` or `&&`. They skip TypeScript literal types in properties, unions and
+intersections. Bare YAML, INI and shell keys can start with digits,
+as in `2fa_secret` and `1password`. Checks include environment defaults (`or`, `||`,
+`??`, `:-` and a second `getenv` argument) and ignore ordinary references,
 calls, annotations and common placeholders. The heuristic can still flag
 test credentials or opaque data. Broad `contextlib.suppress` and `suppress`
 contexts for Exception or BaseException count as silent handlers, as does

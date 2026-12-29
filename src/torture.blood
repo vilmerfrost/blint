@@ -282,7 +282,7 @@ priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sy
         "overloads and scopes", "credential values", "credential fallbacks", "base policy",
         "parse coverage", "broad handlers", "SARIF path encoding", "walk skips", "Vue multiline attributes",
         "test renames and splits", "50000 elif and ternary branches", "Python CRLF and BOM",
-        "handler attribution", "credential candidates", "multiline object credentials", "typed arrows",
+        "handler attribution", "credential candidates", "object credentials, literal types and digit-prefixed keys", "typed arrows",
         "frontend bindings", "command arguments", "automatic base", "subdirectory review",
         "CLI diagnostics", "lossy stdin and recursive exclusions"]
     let passed: u64 = 0
@@ -294,7 +294,7 @@ priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sy
             14 => policy_boundary()?, 15 => parse_coverage()?, 16 => silent_handlers()?,
             17 => sarif_paths()?, 18 => skipped_sources()?, 19 => vue_attributes()?, 20 => replacement_tests()?,
             21 => long_chains(50000), 22 => encoded_review()?, 23 => handler_locations()?,
-            24 => credential_candidates(), 25 => object_credentials()?, 26 => typed_arrows()?,
+            24 => credential_candidates(), 25 => object_credentials()? && typed_properties()? && digit_credentials()?, 26 => typed_arrows()?,
             27 => frontend_bindings()?, 28 => command_arguments(), 29 => branch_review()?,
             30 => subdir_review()?, 31 => cli_diagnostics()?, _ => lossy_patch_and_walk()?,
         }

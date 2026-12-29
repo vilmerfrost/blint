@@ -71,6 +71,41 @@ priv fn object_credentials() -> bool fails { NoAnswer } {
     !secret_literal("  $key: 'SomeType' = lookup()", "cfg.ts")
 }
 
+priv fn critical_literal(path: str, src: str) -> bool fails { NoAnswer } {
+    let lint = Report {}
+    check_source(Config {}, path, src, mut lint)
+    let diff = fixture(path, "", src)?
+    lint.findings.len() == 1 && lint.findings[0].rule == "HARDCODED_SECRET" && lint.findings[0].severity == "CRITICAL" &&
+        diff.findings.len() == 1 && diff.findings[0].rule == "SECRET_IN_DIFF" && diff.findings[0].severity == "CRITICAL"
+}
+
+priv fn typed_properties() -> bool fails { NoAnswer } {
+    let key = "password"
+    let src = "interface Config {\n  $key: 'encrypted-v1' | 'encrypted-v2';\n  secret: 'ModeAlpha';\n}\n"
+    src.push("type Options = {\n  $key: 'encrypted-v1' & Brand;\n};\nclass Settings {\n  secret: 'ModeAlpha' | 'ModeBeta' = lookup();\n}")
+    let lint = Report {}
+    check_source(Config {}, "cfg.ts", src, mut lint)
+    if !lint.findings.is_empty() || !fixture("cfg.ts", "", src)?.findings.is_empty() { return false }
+    let marker = "super-secret-prod-99"
+    for path in ["cfg.ts", "cfg.js"] {
+        for tail in [",", " || fallback", " && fallback"] {
+            if !critical_literal(path, "const cfg = {\n  $key: '$marker'$tail\n};")? { return false }
+        }
+        if !critical_literal(path, "const cfg = { $key: '$marker' };")? { return false }
+    }
+    critical_literal("cfg.ts", "class Settings {\n  $key: 'ModeAlpha' | 'ModeBeta' = '$marker';\n}")?
+}
+
+priv fn digit_credentials() -> bool fails { NoAnswer } {
+    for key in ["2fa_secret", "1password"] {
+        for path in ["cfg.yaml", "cfg.yml", "cfg.ini", "cfg.sh"] {
+            let sep = if path.ends_with(".ini") || path.ends_with(".sh") { "=" } else { ": " }
+            if !critical_literal(path, "$key${sep}super-secret-prod-99")? { return false }
+        }
+    }
+    true
+}
+
 priv fn typed_arrows() -> bool fails { NoAnswer } {
     let api = "export const fetchUser = (id: number): Promise<Map<string, User[]>> => get(id);"
     if !contains_rule(fixture("api.ts", api, api.replace("id: number", "id: number, force: boolean"))?, "SIGNATURE_BREAK") { return false }
@@ -135,23 +170,31 @@ priv fn subdir_review() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let tmp = std.r#test.TempDir.with_prefix("blint-sub")?
     defer std.r#test.TempDir.close(move tmp)?
     let root = tmp.path()
-    let _ = git(root, ["init", "-q"])?
-    let sub = tmp.join("lib")?
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let sub = tmp.join("sub")?
     std.sys.Fs.make_dir_all(sub)?
     let src = "\u{feff}def f(x):\r\n    a = 1\r\n    b = 2\r\n    c = 3\r\n    d = 4\r\n    return x\r\n"
-    let path = tmp.join("lib/mod.py")?
-    let other = tmp.join("other.ts")?
+    let path = tmp.join("sub/mod.py")?
+    let other = tmp.join("root.ts")?
     std.sys.Fs.write_atomic(path, src)?
     std.sys.Fs.write_atomic(other, "export function g() {}\n")?
     let base = commit_fixture(root)?
     std.sys.Fs.write_atomic(other, "export function g(x) {}\n")?
     std.sys.Fs.write_atomic(path, src.replace("return x", "return 2"))?
-    let opt = Options { repo: move sub, base: move base }
+    let opt = Options { repo: sub.clone(), base: move base }
     let clean = review(opt)?
     if !clean.findings.is_empty() || clean.files_reviewed != 1 { return false }
     std.sys.Fs.write_atomic(path, src.replace("f(x)", "f(x,y)"))?
     let changed = review(opt)?
-    changed.findings.len() == 1 && changed.findings[0].path == "mod.py" && contains_rule(changed, "SIGNATURE_BREAK")
+    if changed.findings.len() != 1 || changed.findings[0].path != "mod.py" || !contains_rule(changed, "SIGNATURE_BREAK") { return false }
+    // Commit only sub/mod.py. The root still has an unstaged edit in root.ts.
+    let _ = git(root, ["checkout", "-qb", "feature"])?
+    let tip = commit_fixture(sub)?
+    if review_base(root, "")? != tip || changed.files_reviewed != 1 { return false }
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", sub.clone(), "--format", "json"])? != 1 { return false }
+        (std.sys.Stdio.Capture.stdout_text() ?? "").trim() == render(changed, "json")
+    }
 }
 
 priv fn cli_diagnostics() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
@@ -205,6 +248,14 @@ test "review normalizes source after matching and attributes silent handlers" {
 test "token candidates retain bsafe coverage and multiline key checks" {
     assert credential_candidates()
     assert object_credentials()?
+}
+
+test "literal types stay clean and object values remain critical" {
+    assert typed_properties()?
+}
+
+test "digit-prefixed bare credential keys remain critical" {
+    assert digit_credentials()?
 }
 
 test "typed callbacks, frontend delimiters and command arguments" {

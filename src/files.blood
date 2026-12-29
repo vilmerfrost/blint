@@ -45,7 +45,7 @@ priv fn review_base(root: str, requested: str) -> str needs { std.sys.Process } 
     let current = branch.trim()
     let defaultRef = git(root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) ?? ""
     if is_one(current, ["main", "master"]) || defaultRef.trim() == "origin/$current" { return commit }
-    let dirty = git(root, ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", commit.clone(), "--"])?
+    let dirty = git(root, ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", commit.clone(), "--", "."])?
     if !dirty.is_empty() { return commit }
     let upstream = git(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]) ?? ""
     for target in [upstream.trim(), "origin/HEAD", "main", "master"] {

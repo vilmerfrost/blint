@@ -1,7 +1,7 @@
 namespace blint
 
 const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.5.3).
-Review auto-selects a merge base on clean branches. Use --base HEAD for working changes.
+Review auto-selects a merge base on feature branches when DIR is clean. Use --base HEAD for working changes.
 Check scans the checkout with rule packs. Use COMMAND --help for details.
 Review accepts same-file test renames and splits that preserve test and assertion counts.
   blint review --base HEAD --format json
@@ -28,8 +28,8 @@ Use an existing trusted cache directory outside the checkout.
   blint review --format json
   git diff | blint review --diff -
   review [--repo DIR] [--base REF | --diff PATCH|-] [--config FILE] [--format text|json|sarif]
-Git review stays under DIR. A clean branch uses the merge base with a different
-upstream, origin/HEAD, main or master. Working edits and default branches use HEAD.
+Git review stays under DIR. When DIR is clean, feature branches use the merge base
+with a different upstream, origin/HEAD, main or master. Edits under DIR and default branches use HEAD.
 Text and JSON report the base and files reviewed. Patch files and stdin accept lossy UTF-8.
 "#,
         "torture-check" => "Use this instead of individual fixtures to run all regression cases.\n  blint torture-check --all\n",
