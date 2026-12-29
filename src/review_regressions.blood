@@ -1,0 +1,228 @@
+namespace blint
+
+priv fn long_chains(count: u64) -> bool {
+    let dispatch = "if a:\n    pass\n"
+    let ternary = "x = "
+    for _ in 0..count {
+        dispatch.push("elif a:\n    pass\n")
+        ternary.push("1 if a else ")
+    }
+    dispatch.push("else:\n    pass\n")
+    ternary.push("0\n")
+    (try parse_python(dispatch)).is_ok() && (try parse_python(ternary)).is_ok()
+}
+
+priv fn encoded_review() -> bool fails { NoAnswer } {
+    let clean = "--- a/app.py\r\n+++ b/app.py\r\n@@ -1,2 +1,2 @@\r\n def f(x):\r\n-    return 1\r\n+    return 2\r\n"
+    if !packet(clean)?.findings.is_empty() { return false }
+    let old = "\u{feff}def f(x):\r\n    return x\r\n"
+    let r = fixture("app.py", old, old.replace("f(x)", "f(x, y)"))?
+    r.findings.len() == 1 && contains_rule(r, "SIGNATURE_BREAK")
+}
+
+priv fn handler_locations() -> bool fails { NoAnswer } {
+    let change = "--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,5 @@\n def a():\n-    go()\n+    try:\n+        go()\n+    except Exception:\n+        pass\n"
+    let df = parse_unified_diff(change)?
+    for reason in ["", "  # blint-ok: legacy compatibility"] {
+        let fresh = "def a():\n    try:\n        go()\n    except Exception:\n        pass\n\ndef b():\n    try:\n        go()\n    except Exception:$reason\n        pass\n"
+        let r = Report {}
+        review_file(Config {}, "a.py", df[0], .Some(fresh), mut r)
+        if r.findings.len() != 1 || r.findings[0].line != 4 || !r.suppressed.is_empty() { return false }
+    }
+    let body = packet("--- a/a.py\n+++ b/a.py\n@@ -8,3 +8,3 @@\n try: go()\n except Exception:\n-    raise\n+    pass\n")?
+    if body.findings.len() != 1 || body.findings[0].line != 9 { return false }
+    for path in ["a.ts", "a.js", "a.vue"] {
+        let line = "try { go() } catch (e) {} // # blint-ok: optional cleanup"
+        let src = if path == "a.vue" { "<script>\n$line\n</script>" } else { line.clone() }
+        let r = fixture(path, "", src)?
+        if !r.findings.is_empty() || r.suppressed.len() != 1 || r.suppressed[0].rule != "SILENT_EXCEPTION" { return false }
+    }
+    true
+}
+
+priv fn credential_candidates() -> bool {
+    let part = "Demo0123Sample4567"
+    let payload = "$part$part"
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-", "sk_live_", "sk_test_",
+                   "rk_live_", "rk_test_", "whsec_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxc-", "xoxd-",
+                   "xoxe-", "xoxe.", "xapp-", "AIza", "npm_", "hf_", "pypi-", "eyJ", "bEaReR "] {
+        let line = "$prefix$payload"
+        if !possible_shape(line) || !credential_shape(line) { return false }
+    }
+    let aws = "AKIA"
+    let addr = "scheme://user"
+    let pem = "-----BEGIN"
+    for sample in ["${aws}0123456789ABCDEF", "$addr:demo@example.invalid", "$pem PRIVATE KEY-----"] {
+        if !credential_shape(sample) { return false }
+    }
+    !possible_shape("alpha beta gamma delta epsilon zeta eta theta") && !credential_shape("ghp_short")
+}
+
+priv fn object_credentials() -> bool fails { NoAnswer } {
+    let key = "password"
+    for path in ["cfg.ts", "cfg.js", "cfg.vue"] {
+        let src = "const cfg = {\n  $key: 'demo-value-48271',\n};"
+        let r = Report {}
+        check_source(Config {}, path, src, mut r)
+        let diff = fixture(path, "", src)?
+        if !contains_rule(r, "HARDCODED_SECRET") || r.findings[0].line != 2 ||
+           !contains_rule(diff, "SECRET_IN_DIFF") || diff.findings[0].line != 2 { return false }
+    }
+    !secret_literal("  $key: 'SomeType' = lookup()", "cfg.ts")
+}
+
+priv fn typed_arrows() -> bool fails { NoAnswer } {
+    let api = "export const fetchUser = (id: number): Promise<Map<string, User[]>> => get(id);"
+    if !contains_rule(fixture("api.ts", api, api.replace("id: number", "id: number, force: boolean"))?, "SIGNATURE_BREAK") { return false }
+    for old in ["it('case', async (): Promise<void> => { assert(x) });", "function testValue(): void { assert(x) }",
+                "test('case', function (): void { assert(x) });", "const testPair = (): { a: number } => { assert(x) }"] {
+        let src = "$old\ntest('other', () => assert(y));"
+        if !contains_rule(fixture("case.spec.ts", src, src.replace("assert(x)", ""))?, "GUTTED_TEST") { return false }
+    }
+    true
+}
+
+priv fn frontend_bindings() -> bool fails { NoAnswer } {
+    for (path, src) in [
+        ("App.tsx", "export function App({ ok }) { return <div>{ok && <span>hi</span>}</div>; }"),
+        ("a.ts", r#"const x = `${s.replace(/'/g, "")} ${s.replace(/[}'/]/g, "")}`;"#),
+        ("a.js", "const result = x < /['}]/.test(s);"),
+        ("a.vue", "<template><div>{{ fn({ a: { b: 1 }}, '}}') }}</div></template>"),
+    ] {
+        if !fixture(path, "", src)?.findings.is_empty() { return false }
+    }
+    !vue_facts("<template>{{ a({ b: 1 }}</template>").parsed
+}
+
+priv fn command_arguments() -> bool {
+    let src = "import subprocess as sp\np.communicate(f'hello {name}', timeout=5)\nsp.run(['git'] + extra, timeout=5)\nsp.run(extra + ('status',), timeout=1)\nraise sp.SubprocessError(f'failed: {name}')\n"
+    let r = Report {}
+    check_source(Config {}, "task.py", src, mut r)
+    if !r.findings.is_empty() { return false }
+    check_source(Config {}, "task.py", "import subprocess as sp\np.communicate(f'{x}')\nsp.run('git ' + extra, timeout=2, shell=True)\n", mut r)
+    r.findings.len() == 3 && contains_rule(r, "MISSING_TIMEOUT") && contains_rule(r, "FORMATTED_COMMAND") && contains_rule(r, "SHELL_TRUE")
+}
+
+priv fn commit_fixture(root: str) -> str needs { std.sys.Process } fails { NoAnswer } {
+    let _ = git(root, ["add", "."])?
+    let _ = git(root, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "snapshot"])?
+    git(root, ["rev-parse", "HEAD"])?.trim()
+}
+
+priv fn branch_review() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+    let tmp = std.r#test.TempDir.with_prefix("blint-branch")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let path = tmp.join("api.ts")?
+    std.sys.Fs.write_atomic(path, "export function f() {}\n")?
+    let base = commit_fixture(root)?
+    if review_base(root, "")? != base { return false }
+    let _ = git(root, ["checkout", "-qb", "feature"])?
+    std.sys.Fs.write_atomic(path, "export function f(x) {}\n")?
+    let tip = commit_fixture(root)?
+    let inferred = review_base(root, "")?
+    if inferred != base || review_base(root, "HEAD")? != tip { return false }
+    let r = review(Options { repo: root.clone(), base: inferred.clone() })?
+    if r.files_reviewed != 1 || r.base != base || !contains_rule(r, "SIGNATURE_BREAK") ||
+       !render(r, "json").contains("files_reviewed") || !render(r, "text").contains(base) { return false }
+    std.sys.Fs.write_atomic(path, "export function f(x,y) {}\n")?
+    review_base(root, "")? == tip && review_base(root, "main")? == base
+}
+
+priv fn subdir_review() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+    let tmp = std.r#test.TempDir.with_prefix("blint-sub")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q"])?
+    let sub = tmp.join("lib")?
+    std.sys.Fs.make_dir_all(sub)?
+    let src = "\u{feff}def f(x):\r\n    a = 1\r\n    b = 2\r\n    c = 3\r\n    d = 4\r\n    return x\r\n"
+    let path = tmp.join("lib/mod.py")?
+    let other = tmp.join("other.ts")?
+    std.sys.Fs.write_atomic(path, src)?
+    std.sys.Fs.write_atomic(other, "export function g() {}\n")?
+    let base = commit_fixture(root)?
+    std.sys.Fs.write_atomic(other, "export function g(x) {}\n")?
+    std.sys.Fs.write_atomic(path, src.replace("return x", "return 2"))?
+    let opt = Options { repo: move sub, base: move base }
+    let clean = review(opt)?
+    if !clean.findings.is_empty() || clean.files_reviewed != 1 { return false }
+    std.sys.Fs.write_atomic(path, src.replace("f(x)", "f(x,y)"))?
+    let changed = review(opt)?
+    changed.findings.len() == 1 && changed.findings[0].path == "mod.py" && contains_rule(changed, "SIGNATURE_BREAK")
+}
+
+priv fn cli_diagnostics() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+    for (command, flag) in [("check", "--pack"), ("check", "--format"), ("review", "--cache-dir"), ("check", "--diff")] {
+        let result = try options([command.clone(), flag.clone(), "typo"])
+        let .Err(NoAnswer { why }) = result else { return false }
+        if !why.contains(flag) || why.contains("\n") { return false }
+    }
+    for (command, help) in [("review", "-h"), ("check", "--help")] {
+        provide { std.sys.Stdio.Capture } {
+            if run([command.clone(), "--repo", ".", help.clone()])? != 0 { return false }
+            let output = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if !output.contains("blint $command") { return false }
+        }
+    }
+    true
+}
+
+priv fn lossy_patch_and_walk() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+    let tmp = std.r#test.TempDir.with_prefix("blint-input")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let patch = b"--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1 @@\n+text\xff\n"
+    std.sys.Fs.write_atomic(tmp.join("a.patch")?, patch)?
+    let file = review(Options { repo: tmp.path(), diff: "a.patch" })?
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(patch)
+        if run(["review", "--repo", tmp.path(), "--diff", "-", "--format", "json"])? != 0 { return false }
+        if (std.sys.Stdio.Capture.stdout_text() ?? "").trim() != render(file, "json") { return false }
+    }
+    let cfg = config("exclude = ['vendor/**', '**/target/**', 'docs/*']")?
+    if !excluded_tree(cfg, "vendor") || !excluded_tree(cfg, "src/target") || excluded_tree(cfg, "docs") { return false }
+    std.sys.Fs.make_dir_all(tmp.join("vendor/sub")?)?
+    std.sys.Fs.make_dir_all(tmp.join("docs/sub")?)?
+    std.sys.Fs.write_atomic(tmp.join("vendor/sub/x.ts")?, "")?
+    std.sys.Fs.write_atomic(tmp.join("docs/sub/x.ts")?, "")?
+    let paths = sources(tmp.path(), cfg)?
+    paths.len() == 2 && paths.contains("docs/sub/x.ts")
+}
+
+test "Python dispatch and conditional chains use bounded stack" {
+    assert long_chains(50000)
+    assert (try parse_python("x = a if b else lambda: c if d else e")).is_ok()
+    assert (try parse_python("x = a if b else")).is_err()
+}
+
+test "review normalizes source after matching and attributes silent handlers" {
+    assert encoded_review()?
+    assert handler_locations()?
+}
+
+test "token candidates retain bsafe coverage and multiline key checks" {
+    assert credential_candidates()
+    assert object_credentials()?
+}
+
+test "typed callbacks, frontend delimiters and command arguments" {
+    assert typed_arrows()?
+    assert frontend_bindings()?
+    assert command_arguments()
+}
+
+test "review resolves branches and scopes paths to the requested directory" {
+    provide { std.sys.Host } {
+        assert branch_review()?
+        assert subdir_review()?
+    }
+}
+
+test "flag errors, help, lossy patches and recursive exclusions" {
+    provide { std.sys.Host } {
+        assert cli_diagnostics()?
+        assert lossy_patch_and_walk()?
+    }
+}

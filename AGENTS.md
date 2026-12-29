@@ -1,4 +1,16 @@
-# blint v2.5.2
+# blint v2.5.3
+
+Torture cases 22–33 cover iterative Python chains, CRLF and BOM review,
+handler line matching, credential filters and multiline fields, typed
+callbacks, JSX and Vue delimiters, command arguments and CLI behavior.
+Check token and filename filters against the pinned bsafe tables on upgrades.
+Keep literal credentials active under exclusions. Match silent handlers
+through unchanged diff lines and read suppression reasons on their own lines.
+
+Git review scopes paths and base policy to the requested directory. A clean
+feature branch uses a merge base. Keep explicit --base HEAD for working
+changes. Report base and files_reviewed in JSON and text. Accept help anywhere
+and decode patch stdin like patch files. Only prune recursive excludes.
 
 Torture case 21 checks Python and JS/TS test replacements. Count only
 unmatched tests in each comparison. Each new test must have a real check.
@@ -14,7 +26,7 @@ Build with Blood 0.0.26. Check `blint --version`, `blint check --help` and `blin
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v5 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v6 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 ## Rule 1
 
@@ -42,6 +54,6 @@ check the function sizes. Run the following in this checkout before committing.
     ./blint torture-check --all
     bsynth scan --repo . --json
 
-Require zero lint findings, 21/21 torture passes and zero hazards. Review must
+Require zero lint findings, 33/33 torture passes and zero hazards. Review must
 read policy from the base and always scan changed lines for credentials,
 including excluded paths.

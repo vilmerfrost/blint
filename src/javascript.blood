@@ -66,10 +66,28 @@ priv fn prev_allows_regex(tokens: [JsTok]) -> bool {
     !(t == ")" || t == "]" || t == "}" || t == "++" || t == "--")
 }
 
-// A brace in a string inside ${...} cannot close the substitution. Use
+priv fn regex_end(raw: [u8], pos: u64) -> u64 {
+    let i = pos + 1
+    let in_class = false
+    while i < raw.len() && raw[i] != '\n' && raw[i] != '\r' {
+        let c = raw[i]
+        if c == '\\' { i += 2; continue }
+        if c == '[' { in_class = true }
+        else if c == ']' { in_class = false }
+        else if c == '/' && !in_class {
+            i += 1
+            while i < raw.len() && is_ascii_alpha(raw[i]) { i += 1 }
+            return i
+        }
+        i += 1
+    }
+    pos
+}
+
+// A brace in a string inside a template or Vue binding cannot close it. Use
 // an explicit stack so nested templates never recurse on the host stack.
-priv fn js_template_end(raw: [u8], start: u64, mut line: u32) -> u64 {
-    let stack: Vec<u8> = ['`']
+priv fn js_binding_end(raw: [u8], start: u64, delimiter: u8, mut line: u32) -> u64 {
+    let stack: Vec<u8> = [delimiter]
     let pos = start
     while pos < raw.len() {
         let b = raw[pos]
@@ -79,7 +97,10 @@ priv fn js_template_end(raw: [u8], start: u64, mut line: u32) -> u64 {
             pos += 1
             if raw[pos] == '\n' { line += 1 }
         } else if b == top {
-            if stack.len() == 1 { return pos }
+            if stack.len() == 1 {
+                if delimiter == '}' && !starts_at(raw, pos, "}}") { return raw.len() }
+                return pos
+            }
             let _ = stack.pop() ?? 0
         } else if top == '`' && starts_at(raw, pos, b"${") {
             stack.push('}')
@@ -98,6 +119,13 @@ priv fn js_template_end(raw: [u8], start: u64, mut line: u32) -> u64 {
                     pos += 1
                 }
                 pos += 1
+            } else if b == '/' {
+                let prev = pos
+                while prev > start && is_one_byte(raw[prev - 1], " \r\n\t") { prev -= 1 }
+                if prev == start || is_one_byte(raw[prev - 1], "({[,=:?!&|;") {
+                    let end = regex_end(raw, pos)
+                    if end > pos { pos = end; continue }
+                }
             }
         }
         pos += 1
@@ -165,30 +193,11 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
         }
 
         // Regex literal /.../flags (only when syntactically allowed; never crosses unescaped newline!)
-        if b == '/' && prev_allows_regex(tokens) {
-            let rline = line
-            let scan = pos + 1u64
-            let in_class = false
-            let closed = false
-            while scan < n && raw[scan] != '\n' && raw[scan] != '\r' {
-                let c = raw[scan]
-                if c == '\\' {
-                    scan = scan + 2u64
-                    continue
-                }
-                if c == '[' { in_class = true }
-                else if c == ']' { in_class = false }
-                else if c == '/' && !in_class {
-                    closed = true
-                    scan = scan + 1u64
-                    while scan < n && is_ascii_alpha(raw[scan]) { scan = scan + 1u64 }
-                    break
-                }
-                scan = scan + 1u64
-            }
-            if closed {
-                tokens.push(JsTok { kind: JTK_REGEX, text: "/re/", line: rline })
-                pos = scan
+        if b == '/' && (pos == 0 || raw[pos - 1] != '<') && prev_allows_regex(tokens) {
+            let end = regex_end(raw, pos)
+            if end > pos {
+                tokens.push(JsTok { kind: JTK_REGEX, text: "/re/", line })
+                pos = end
                 continue
             }
         }
@@ -230,7 +239,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
         if b == '`' {
             let tline = line
             let tstart = pos + 1u64
-            let tend = js_template_end(raw, tstart, mut line)
+            let tend = js_binding_end(raw, tstart, '`', mut line)
             if tend == n { return (tokens, comments, line, false) }
             pos = tend + 1
             tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, tstart, tend), line: tline })
@@ -429,6 +438,27 @@ priv fn js_facts(source: str) -> Facts {
     facts
 }
 
+// A type literal can itself begin with a brace. Skip balanced type
+// components without crossing a callback boundary or another declaration.
+priv fn skip_ts_return_type(ts: [JsTok], ends: [u64], start: u64, limit: u64) -> u64 {
+    if start >= limit || ts[start].text != ":" { return start }
+    let j = start + 1
+    let depth: u64 = 0
+    while j < limit {
+        let t = ts[j].text
+        if ts[j].kind == JTK_PUNCT && is_one(t, ["(", "[", "{"]) {
+            if t == "{" && depth == 0 && !is_one(ts[j - 1].text, [":", "|", "&"]) { break }
+            j = ends[j]
+        } else if ts[j].kind != JTK_STR {
+            if t == "<" { depth += 1 }
+            else if t == ">" && depth > 0 { depth -= 1 }
+            else if depth == 0 && is_one(t, ["=>", ";", ",", "=", ")", "}"]) { break }
+        }
+        j += 1
+    }
+    j
+}
+
 // A callback ends at its closing brace or the end of its expression.
 priv fn js_body(ts: [JsTok], ends: [u64], start: u64, limit: u64) -> Option<(u64, u64)> {
     let j = start
@@ -442,6 +472,7 @@ priv fn js_body(ts: [JsTok], ends: [u64], start: u64, limit: u64) -> Option<(u64
     if j < limit && ts[j].text == "(" { j = ends[j] + 1 }
     else if !arrow || j >= limit || ts[j].kind != JTK_IDENT { return .None }
     else { j += 1 }
+    j = skip_ts_return_type(ts, ends, j, limit)
     if arrow {
         if j >= limit || ts[j].text != "=>" { return .None }
         j += 1
@@ -500,7 +531,11 @@ priv fn js_helper_end(ts: [JsTok], ends: [u64], i: u64, limit: u64) -> u64 {
 
 // Each Vue expression or script has independent delimiters and shares the file budget.
 priv fn collect_js(source: [u8], line: u32, inline_expr: bool, mut budget: u64, mut facts: Facts) {
-    let (ts, _, _, ok) = lex_js(source, line, budget)
+    let (ts, comments, _, ok) = lex_js(source, line, budget)
+    for c in comments {
+        let reason = reason_of(c.text)
+        if !reason.is_empty() { facts.reasons.insert(c.line.to_u64(), move reason) }
+    }
     budget -= ts.len()
     if !ok { facts.parsed = false }
     let ends = js_delimiters(ts, mut facts)
@@ -546,11 +581,13 @@ priv fn collect_js(source: [u8], line: u32, inline_expr: bool, mut budget: u64, 
         let open = skip_ts_generics(ts, idx)
         if open >= ts.len() || ts[open].text != "(" { continue }
         let close = ends[open]
-        if close >= ts.len() || arrow && (close + 1 >= ts.len() || ts[close + 1].text != "=>") { continue }
+        if close >= ts.len() { continue }
+        let tail = skip_ts_return_type(ts, ends, close + 1, ts.len())
+        if arrow && (tail >= ts.len() || ts[tail].text != "=>") { continue }
         let name = ts[i + 1].text
         let def = Definition { key: name.clone(), line: t.line.to_u64(), asyncDef: false,
             publicApi: exported || !name.starts_with("_"), testCase: name.starts_with("test") }
-        let start_body = close + (if arrow { 2u64 } else { 1u64 })
+        let start_body = tail + (if arrow { 1u64 } else { 0u64 })
         if def.testCase && i >= end && start_body < ts.len() && ts[start_body].text == "{" {
             active = facts.defs.len()
             body = start_body + 1

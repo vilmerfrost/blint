@@ -34,6 +34,28 @@ priv fn git(root: str, move args: Vec<str>) -> str needs { std.sys.Process } fai
     move result.stdout
 }
 
+priv fn review_base(root: str, requested: str) -> str needs { std.sys.Process } fails { NoAnswer } {
+    let name = if requested.is_empty() { "HEAD" } else { requested.clone() }
+    let head = git(root, ["rev-parse", "--verify", "--end-of-options", "${name}^{commit}"]) catch {
+        _ => fail bad_value("--base", name, "a commit in this repository"),
+    }
+    let commit = head.trim()
+    if !requested.is_empty() { return commit }
+    let branch = git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? ""
+    let current = branch.trim()
+    let defaultRef = git(root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) ?? ""
+    if is_one(current, ["main", "master"]) || defaultRef.trim() == "origin/$current" { return commit }
+    let dirty = git(root, ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", commit.clone(), "--"])?
+    if !dirty.is_empty() { return commit }
+    let upstream = git(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]) ?? ""
+    for target in [upstream.trim(), "origin/HEAD", "main", "master"] {
+        if target.is_empty() || target.ends_with("/$current") { continue }
+        let base = git(root, ["merge-base", commit.clone(), target.clone()]) ?? ""
+        if !base.is_empty() { return base.trim() }
+    }
+    commit
+}
+
 // Use a single resolved commit for policy and diff. A missing default on
 // that commit is different from a failed Git read or a missing named policy.
 priv fn review_settings(opt: Options) -> str needs { std.sys.Fs, std.sys.Process } fails { NoAnswer } {
@@ -56,12 +78,16 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
     let cfg = config(review_settings(opt)?)?
     let patch = if opt.diff.is_empty() {
         git(opt.repo, ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-            "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", opt.base.clone(), "--"])?
+            "--relative", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", opt.base.clone(), "--", "."])?
     } else if opt.diff == "-" {
         opt.patch_text.clone()
-    } else { operand(opt.repo, opt.diff, 33554432)? }
+    } else {
+        operand(opt.repo, opt.diff, 33554432) catch {
+            _ => fail bad_value("--diff", opt.diff, "a readable patch up to 32 MiB or -"),
+        }
+    }
     let files = parse_unified_diff(patch)?
-    let out = Report {}
+    let out = Report { base: if opt.diff.is_empty() { opt.base.clone() } else { "patch" }, files_reviewed: files.len() }
     for df in files {
         let path = if df.is_deleted { df.old_path.clone() } else { df.new_path.clone() }
         if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { fail refuse() }
@@ -88,6 +114,7 @@ priv fn sources(root: str, cfg: Config) -> Vec<str> needs { std.sys.Fs } fails {
             let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
             if fenced(path) { continue }
             if e.kind is .Dir {
+                if excluded_tree(cfg, path) { continue }
                 if path.len() > 4096 { fail refuse() }
                 dirs.push(move path)
             } else if selected(cfg, path) {
@@ -114,7 +141,7 @@ priv fn checked_file(cfg: Config, path: str, text: str, storage: (str, str)) -> 
         return resolved
     }
     let file = "${short_hash(path)}.json"
-    let key = "v5/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
+    let key = "v6/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
     if !cache.is_empty() {
         let data = pinned(cache, file, 8388608) ?? ""
         let parts = data.split("\n")

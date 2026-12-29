@@ -126,7 +126,8 @@ priv fn vue_facts(raw: [u8]) -> Facts {
         vue_advance(raw, mut c, at)
         if at == raw.len() { break }
         if starts_at(raw, at, "{{") {
-            let end = std.bytes.find(raw, at + 2, raw.len(), "}}")
+            let line = c.line
+            let end = js_binding_end(raw, at + 2, '}', mut line)
             if end == raw.len() { facts.parsed = false; break }
             collect_js(raw[at + 2..end], c.line, true, mut c.budget, mut facts)
             vue_advance(raw, mut c, end + 2)

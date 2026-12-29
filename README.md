@@ -1,4 +1,4 @@
-# blint v2.5.2
+# blint v2.5.3
 
 ## Quick start for agents
 
@@ -8,7 +8,7 @@ Use `blint review --base HEAD --format json` for working changes. Exit 0 means c
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v5 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v6 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 Review a Git change before running CI, or lint a checkout with four portable
 rule packs. The implementation and tests use Blood 0.0.26 throughout, with
@@ -52,8 +52,18 @@ Git supplies working-tree diffs and index names. The torture suite also uses the
 Both commands default to the current directory and text output. Relative
 patch and configuration paths resolve under `--repo`. Absolute operands
 select an explicit input directory. Use either `--diff` or `--base`.
-Without a patch, review compares the named Git ref (default HEAD) to the
-working tree, including staged edits. New untracked files need `check`.
+Use `-h` or `--help` anywhere after a command. Invalid options name the
+flag and the expected input on stderr. Patch files and `--diff -` both
+replace invalid UTF-8 bytes with the replacement character.
+
+With no patch or explicit base, review uses HEAD for staged or unstaged
+edits and on the default branch. On a clean feature branch it takes the
+first available merge base with a different upstream, `origin/HEAD`,
+`main` or `master`, falling back to HEAD. Use `--base HEAD` to check only
+working changes. New untracked files need `check`. A subdirectory
+`--repo` scopes Git review to that directory. Paths are relative to it.
+Text and JSON report the resolved commit (`base`, or `patch` for detached
+input) and the number of diff entries (`files_reviewed`), including skips.
 Git review reads `blint.toml` and relative `--config` paths from the same
 resolved base commit. If the default file is absent there, or you supply a
 detached `--diff`, the built-in defaults apply. An explicit absolute config
@@ -92,12 +102,17 @@ test cannot make up the difference. Review still checks matched tests
 individually. These counts cannot prove that the same behavior is covered.
 
 For JS/TS, review recognizes direct `it` and `test` calls with literal labels
-and inline arrow or function callbacks. It hashes labels in findings.
+and inline arrow or function callbacks, including TypeScript return types.
+It hashes labels in findings. The scanner distinguishes JSX closing tags,
+regular expressions inside template substitutions and nested object
+literals in Vue bindings.
 Empty callbacks, `assert(true)` and `expect(true).toBe(true)` do not supply
 replacement checks.
 
 The shared Python 3.12 lexer and AST handle scopes, annotations, defaults,
 positional and keyword-only arguments, and asynchronous definitions.
+Python review strips a leading UTF-8 BOM and normalizes CRLF after hunk
+matching. Long `elif` and conditional expression chains parse iteratively.
 The operator budget covers unary operators, power, `not` and `lambda`.
 Dictionary separators do not consume it. Review pairs repeated definitions
 by scope and decorator kind, matching identical signatures first and then
@@ -133,6 +148,7 @@ UNQUOTED_GLOB = "LOW"
 
 Globs match whole repo-relative paths. A single star or question mark
 stays within a segment. A double star crosses directories. Exclusion wins.
+Recursive exclusions such as `vendor/**` prune whole directories during check.
 The walker skips Git metadata, Blood build files, virtual environments,
 node_modules, bytecode directories, .blint-cache and symbolic links to
 directories proven to be inside the repository.
@@ -145,7 +161,8 @@ directories proven to be inside the repository.
 | fail-open | SILENT_EXCEPTION for discarded exceptions and IGNORED_EXIT for discarded subprocess status or critical checks followed by `\|\| true` |
 
 Credential checks inspect one line at a time. They use bsafe key and token
-recognition, check literal values and environment defaults (`or`, `||`,
+recognition after screening for possible matches. They check quoted
+values of JS/TS object keys on their own lines and environment defaults (`or`, `||`,
 `??`, `:-` and a second `getenv` argument), and ignore ordinary references,
 calls, annotations and common placeholders. The heuristic can still flag
 test credentials or opaque data. Broad `contextlib.suppress` and `suppress`
@@ -153,7 +170,10 @@ contexts for Exception or BaseException count as silent handlers, as does
 an exception handler with only an ellipsis.
 
 Shell rules inspect one line at a time. Dynamic command checks identify
-interpolation and concatenation without tracing data flow. PARSE_ERROR
+interpolation and concatenation in command-launching calls. An argv list
+or tuple joined with `+`, stdin for `communicate` and exception messages
+do not count as formatted commands. Timeout checks still cover `communicate`.
+PARSE_ERROR
 signals unsupported or malformed Python during check. Source files are
 limited to 8 MiB, explicit patches to 32 MiB and config to 256 KiB.
 Pinned reads reject escaping links, nonregular files, multiple hard links
@@ -166,7 +186,9 @@ Use a real trailing comment with at least eight trimmed characters of
 reason on an eligible call, exception handler, shell command or file
 reference. For example, `readlink -f tool # blint-ok: GNU host required`.
 In sources with slash comments, use `// # blint-ok: reason here` for file
-references. Keep the reason in source for reviewers. Reports include
+references and silent catches. Review tracks unchanged handler headers
+across line shifts so a later suppression cannot hide a new handler.
+Keep the reason in source for reviewers. Reports include
 the rule, path, line and a reason hash under `suppressed` or SARIF run
 properties. CRITICAL findings cannot be suppressed or downgraded.
 Other severities are HIGH, MEDIUM and LOW.
@@ -195,7 +217,10 @@ blood build --release -o ./blint
 bsynth scan --repo . --json
 ```
 
-Expect 21/21 torture passes. The suite covers test renames and splits,
+Expect 33/33 torture passes. The suite covers 50,000-branch chains, source
+encoding, handler attribution, credential shapes, multiline properties,
+typed callbacks, frontend delimiters, argv handling, automatic bases,
+subdirectory review, CLI diagnostics, stdin, exclusions, test renames and splits,
 Vue attribute and script locations, parser parity, 10,000
 deterministic fuzz inputs, hostile regex matching, cache recovery, patch
 boundaries, pinned reads, redaction, gutted tests, 24 clean change pairs,

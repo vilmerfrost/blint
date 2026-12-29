@@ -389,26 +389,35 @@ priv fn yield_or_exprs(d: [u8], mut p: Parser) -> u32 fails { Bad } {
 
 /// A ternary, a lambda or anything tighter.
 priv fn expr(d: [u8], mut p: Parser) -> u32 fails { Bad } {
-    let s = p.i
-    if eat_kw(mut p, K_LAMBDA) {
-        let ps = params(d, mut p, false)?
-        want_op(mut p, O_COLON)?
-        let body = expr(d, mut p)?
-        let n = node(mut p, N_LAMBDA, s)
-        link(mut p, n, ps, R_NONE)
-        link(mut p, n, body, R_NONE)
-        return n
+    // Defer right-associative tails so all parents end at the last operand.
+    let pending: Vec<(u64, u32, u32)> = []
+    let x = NIL
+    loop {
+        let s = p.i
+        if eat_kw(mut p, K_LAMBDA) {
+            let ps = params(d, mut p, false)?
+            want_op(mut p, O_COLON)?
+            let body = expr(d, mut p)?
+            x = node(mut p, N_LAMBDA, s)
+            link(mut p, x, ps, R_NONE)
+            link(mut p, x, body, R_NONE)
+            break
+        }
+        x = boolean(d, mut p, true)?
+        if !eat_kw(mut p, K_IF) { break }
+        let cond = boolean(d, mut p, true)?
+        want_kw(mut p, K_ELSE)?
+        pending.push((s, cond, x))
     }
-    let x = boolean(d, mut p, true)?
-    if !eat_kw(mut p, K_IF) { return x }
-    let cond = boolean(d, mut p, true)?
-    want_kw(mut p, K_ELSE)?
-    let other = expr(d, mut p)?
-    let n = node(mut p, N_IFEXP, s)
-    link(mut p, n, cond, R_NONE)
-    link(mut p, n, x, R_NONE)
-    link(mut p, n, other, R_NONE)
-    n
+    while !pending.is_empty() {
+        let (s, cond, then) = pending.pop() ?? break
+        let n = node(mut p, N_IFEXP, s)
+        link(mut p, n, cond, R_NONE)
+        link(mut p, n, then, R_NONE)
+        link(mut p, n, x, R_NONE)
+        x = n
+    }
+    x
 }
 
 /// `or` when `any`, else `and`.
@@ -1265,15 +1274,25 @@ priv fn conditional(d: [u8], mut p: Parser, n: u32) -> u32 fails { Bad } {
     let cond = named(d, mut p)?
     link(mut p, n, cond, R_TEST)
     let head = block(d, mut p, n, R_BODY)?
-    if is_kw(p, K_ELIF) {
+    let cur = n
+    let pending: Vec<(u32, u64, u32)> = []
+    while is_kw(p, K_ELIF) {
         let s = p.i
         p.i += 1
         let inner = add(mut p, Node { kind: N_STMT, op: S_IF })
-        let first = conditional(d, mut p, inner)?
+        link(mut p, cur, inner, R_ORELSE)
+        cur = inner
+        let test_expr = named(d, mut p)?
+        link(mut p, cur, test_expr, R_TEST)
+        let first = block(d, mut p, cur, R_BODY)?
+        pending.push((cur, s, first))
+    }
+    if eat_kw(mut p, K_ELSE) {
+        let _ = block(d, mut p, cur, R_ORELSE)?
+    }
+    while !pending.is_empty() {
+        let (inner, s, first) = pending.pop() ?? break
         finish(mut p, inner, s, std.u32.MAX, first)
-        link(mut p, n, inner, R_ORELSE)
-    } else if eat_kw(mut p, K_ELSE) {
-        let _ = block(d, mut p, n, R_ORELSE)?
     }
     head
 }

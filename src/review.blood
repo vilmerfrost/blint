@@ -8,6 +8,13 @@ struct Facts {
 priv fn facts_for(path: str, src: str) -> Facts {
     if path.ends_with(".vue") { return vue_facts(src) }
     if js_path(path) { return js_facts(src) }
+    // Reconstruct against original hunk bytes before changing source offsets.
+    let start: u64 = if src.starts_with("\u{feff}") { 3 } else { 0 }
+    if src.contains("\r") { return python_facts(src[start..src.len()].clone().replace("\r\n", "\n").replace("\r", "\n")) }
+    python_facts(src[start..src.len()])
+}
+
+priv fn python_facts(src: str) -> Facts {
     let py = parse_python(src) catch { Bad { .. } => { return fragment(src) } }
     let facts = Facts { defs: definitions(src, py) }
     for id in py.order {
@@ -83,8 +90,46 @@ priv fn pairs(old: [Definition], fresh: [Definition]) -> (Vec<u64>, Vec<bool>) {
     (move matched, move used)
 }
 
-priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
-                offset: u64, first: u64, mut out: Report) {
+// Match only unchanged handler headers. A body-only edit can make an
+// existing handler silent even when its header is outside the hunk.
+priv fn retained_handlers(before: Facts, hunks: [DiffHunk], fragmentOnly: bool) -> Map<u64, u64> {
+    let lines = before.silent.clone()
+    lines.sort()
+    let retained = Map.new<u64, u64>()
+    let index: u64 = 0
+    let old: u64 = 1
+    let fresh: u64 = 1
+    for h in hunks {
+        if !fragmentOnly {
+            let start = h.old_start.to_u64() + (if h.old_count == 0 { 1u64 } else { 0u64 })
+            if start < old { continue }
+            while index < lines.len() && lines[index] < start {
+                retained.insert(fresh + lines[index] - old, lines[index])
+                index += 1
+            }
+            fresh += start - old
+            old = start
+        }
+        for raw in h.raw_lines {
+            if raw.byte(0) != '+' {
+                while index < lines.len() && lines[index] == old {
+                    if raw.byte(0) != '-' { retained.insert(fresh, old) }
+                    index += 1
+                }
+                old += 1
+            }
+            if raw.byte(0) != '-' { fresh += 1 }
+        }
+    }
+    while index < lines.len() {
+        retained.insert(fresh + lines[index] - old, lines[index])
+        index += 1
+    }
+    retained
+}
+
+priv fn compare(cfg: Config, path: str, before: Facts, after: Facts, hunks: [DiffHunk],
+                offset: u64, first: u64, fragmentOnly: bool, mut out: Report) {
     let removed = false
     if !after.parsed {
         emit(mut out, cfg, path, first, "PARSE_ERROR", ("HIGH", "Cannot analyze changed source"), path, "")
@@ -146,11 +191,16 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
             emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Test file lost all checks"), path, "")
         }
     }
-    if after.silent.len() > before.silent.len() {
-        for j in before.silent.len()..after.silent.len() {
-            let line = after.silent[j]
-            emit(mut out, cfg, path, offset + line, "SILENT_EXCEPTION", ("HIGH", "New handler discards failure"), path, after.reasons.get(line) ?? "")
+    if after.silent.is_empty() { return }
+    let retained = retained_handlers(before, hunks, fragmentOnly)
+    for line in after.silent {
+        let reason = after.reasons.get(line) ?? ""
+        let old = retained.get(line) ?? 0
+        if old != 0 {
+            let prior = before.reasons.get(old) ?? ""
+            if char_count(prior) < 8 || char_count(reason) >= 8 { continue }
         }
+        emit(mut out, cfg, path, offset + line, "SILENT_EXCEPTION", ("HIGH", "New handler discards failure"), path, reason)
     }
 }
 
@@ -158,7 +208,7 @@ test "removed tests share one finding with names and replacement counts" {
     let a = "class Suite:\n    def test_one(self): assert 1\n    def test_two(self): assert 2\n"
     let b = "class Suite:\n    def test_other(self): assert 3\n"
     let r = Report {}
-    compare(Config {}, "checks.py", facts_for("checks.py", a), facts_for("checks.py", b), 0, 1, mut r)
+    compare(Config {}, "checks.py", facts_for("checks.py", a), facts_for("checks.py", b), [], 0, 1, false, mut r)
     let n: u64 = 0
     for f in r.findings {
         if f.rule != "GUTTED_TEST" { continue }
@@ -174,17 +224,19 @@ priv fn review_file(cfg: Config, path: str, df: DiffFile, full: Option<str>, mut
         return
     }
     if df.is_binary || df.hunks.is_empty() { return }
+    let syntax = secret_syntax(path)
     let inspect = selected(cfg, path)
     let structured = inspect && (python_path(path) || js_path(path))
     let first = std.num.max(1u64, df.hunks[0].new_start.to_u64())
     let compared = false
     if structured && full is .Some(after) {
         if reconstruct_before_from_after(after, df) is .Some(before) {
-            compare(cfg, path, facts_for(path, before), facts_for(path, after), 0, first, mut out)
+            compare(cfg, path, facts_for(path, before), facts_for(path, after), df.hunks, 0, first, false, mut out)
             compared = true
         }
     }
-    for h in df.hunks {
+    for idx in 0..df.hunks.len() {
+        let h = df.hunks[idx]
         let line = std.num.max(1u64, h.new_start.to_u64())
         let old = ""
         let newText = ""
@@ -192,8 +244,8 @@ priv fn review_file(cfg: Config, path: str, df: DiffFile, full: Option<str>, mut
             let s = raw[1..raw.len()]
             let mark = raw.byte(0)
             if mark == '+' {
-                check_secret(mut out, cfg, path, line, s, true)
-                if inspect && shell_path(path) { shell_check(mut out, cfg, path, line, s, true, false) }
+                check_secret(mut out, cfg, path, line, s, true, syntax)
+                if inspect && syntax.shell { shell_check(mut out, cfg, path, line, s, true, false) }
             }
             if structured && !compared {
                 if mark != '+' { old.push(s); old.push("\n") }
@@ -203,7 +255,7 @@ priv fn review_file(cfg: Config, path: str, df: DiffFile, full: Option<str>, mut
         }
         if structured && !compared {
             let start = std.num.max(1u64, h.new_start.to_u64())
-            compare(cfg, path, facts_for(path, old), facts_for(path, newText), start - 1, start, mut out)
+            compare(cfg, path, facts_for(path, old), facts_for(path, newText), df.hunks[idx..idx + 1], start - 1, start, true, mut out)
         }
     }
 }

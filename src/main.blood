@@ -1,7 +1,8 @@
 namespace blint
 
-const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.5.2).
-Review checks changes against a base or patch. Check scans the checkout with rule packs.
+const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.5.3).
+Review auto-selects a merge base on clean branches. Use --base HEAD for working changes.
+Check scans the checkout with rule packs. Use COMMAND --help for details.
 Review accepts same-file test renames and splits that preserve test and assertion counts.
   blint review --base HEAD --format json
   blint check --repo . --pack all --format json
@@ -15,11 +16,37 @@ Suppress eligible findings with a trailing # blint-ok: GNU host required (8+ cha
 CRITICAL findings cannot be suppressed.
 Exit 0 clean, 1 active findings or failed torture check, 2 usage, config, diff or input error.
 "#
+priv fn help_for(command: str) -> str {
+    match command {
+        "check" => r#"Use this instead of a full CI run for a local lint pass.
+  blint check --repo . --pack all --format json
+  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open]
+        [--config FILE] [--format text|json|sarif] [--cache-dir DIR]
+Use an existing trusted cache directory outside the checkout.
+"#,
+        "review" => r#"Use this instead of reading a whole diff to find broken contracts and lost tests.
+  blint review --format json
+  git diff | blint review --diff -
+  review [--repo DIR] [--base REF | --diff PATCH|-] [--config FILE] [--format text|json|sarif]
+Git review stays under DIR. A clean branch uses the merge base with a different
+upstream, origin/HEAD, main or master. Working edits and default branches use HEAD.
+Text and JSON report the base and files reviewed. Patch files and stdin accept lossy UTF-8.
+"#,
+        "torture-check" => "Use this instead of individual fixtures to run all regression cases.\n  blint torture-check --all\n",
+        _ => HELP,
+    }
+}
+
 struct Options {
-    repo: str = ".", base: str = "HEAD", diff: str = "", patch_text: str = "", settings: str = "",
+    repo: str = ".", base: str = "", diff: str = "", patch_text: str = "", settings: str = "",
     format: str = "text", cache: str = "", packName: str = "",
 }
 priv fn usage() -> NoAnswer { NoAnswer { why: HELP } }
+priv fn bad_value(flag: str, value: str, expected: str) -> NoAnswer {
+    let safe = display_path(bsafe.redact.redact(value))
+    NoAnswer { why: "invalid $flag '$safe' (expected $expected)" }
+}
+
 priv fn options(args: [str]) -> Options fails { NoAnswer } {
     let opt = Options {}
     let seen: Set<str> = Set.new()
@@ -27,21 +54,33 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
     while i < args.len() {
         let flag = args[i]
         if !is_one(flag, ["--repo","--format","--config","--base","--diff","--pack","--cache-dir"]) {
-            fail NoAnswer { why: "unknown flag $flag\n$HELP" }
+            fail NoAnswer { why: "unknown flag $flag (try blint ${args[0]} --help)" }
         }
-        if !seen.insert(flag.clone()) { fail NoAnswer { why: "repeated flag $flag\n$HELP" } }
+        if !seen.insert(flag.clone()) { fail NoAnswer { why: "repeated flag $flag (specify it once)" } }
         if i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("--") {
-            fail NoAnswer { why: "missing value for $flag\n$HELP" }
+            fail NoAnswer { why: "missing value for $flag (try blint ${args[0]} --help)" }
         }
         let v = args[i + 1]
+        if is_one(flag, ["--base", "--diff"]) {
+            if args[0] != "review" { fail NoAnswer { why: "$flag requires blint review" } }
+            if seen.contains("--base") && seen.contains("--diff") {
+                fail NoAnswer { why: "choose either --base REF or --diff PATCH, not both" }
+            }
+        }
+        if is_one(flag, ["--pack", "--cache-dir"]) && args[0] != "check" {
+            fail NoAnswer { why: "$flag requires blint check" }
+        }
         match args[i] {
             "--repo" => { opt.repo = v.clone() },
-            "--format" => { if !is_one(v, ["text", "json", "sarif"]) { fail usage() }; opt.format = v.clone() },
+            "--format" => { if !is_one(v, ["text", "json", "sarif"]) { fail bad_value(flag, v, "text, json or sarif") }; opt.format = v.clone() },
             "--config" => { opt.settings = v.clone() },
-            "--base" => { if args[0] != "review" || v.starts_with("-") || seen.contains("--diff") { fail usage() }; opt.base = v.clone() },
-            "--diff" => { if args[0] != "review" || seen.contains("--base") { fail usage() }; opt.diff = v.clone() },
-            "--pack" => { if args[0] != "check" || !valid_pack(v) { fail usage() }; opt.packName = v.clone() },
-            "--cache-dir" => { if args[0] != "check" { fail usage() }; opt.cache = v.clone() },
+            "--base" => { if v.starts_with("-") { fail bad_value(flag, v, "a Git ref such as HEAD") }; opt.base = v.clone() },
+            "--diff" => { opt.diff = v.clone() },
+            "--pack" => {
+                if !valid_pack(v) { fail bad_value(flag, v, "all, subprocess, secrets, shell-portable or fail-open") }
+                opt.packName = v.clone()
+            },
+            "--cache-dir" => { opt.cache = v.clone() },
             _ => fail usage(),
         }
         i += 2
@@ -50,11 +89,10 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
 }
 
 priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { NoAnswer, std.sys.IoError } {
-    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.5.2\n")?; return 0 }
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.5.3\n")?; return 0 }
     if args.is_empty() { fail usage() }
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h")
-        || (args.len() == 2 && is_one(args[0], ["check", "review", "torture-check"]) && (args[1] == "--help" || args[1] == "-h")) {
-        std.sys.Stdio.write_out(HELP)?
+    if is_one("--help", args) || is_one("-h", args) {
+        std.sys.Stdio.write_out(help_for(args[0]))?
         return 0
     }
     if args.len() == 2 && args[0] == "torture-check" && args[1] == "--all" { return torture()? }
@@ -64,16 +102,22 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     }
     let opt = options(args)?
     let report = if args[0] == "check" {
+        if !opt.cache.is_empty() {
+            let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(opt.cache)) catch {
+                _ => fail bad_value("--cache-dir", opt.cache, "an existing directory"),
+            }
+            if !(stat.kind is .Dir) { fail bad_value("--cache-dir", opt.cache, "an existing directory") }
+        }
         let raw = settings(opt)?
         let cfg = config(raw)?
         if !opt.packName.is_empty() { cfg.packs = [opt.packName.clone()] }
         check_repo(opt, cfg, "$raw\n${opt.packName}")?
     } else {
         if opt.diff.is_empty() {
-            opt.base = git(opt.repo, ["rev-parse", "--verify", "--end-of-options", "${opt.base}^{commit}"])?.trim()
+            opt.base = review_base(opt.repo, opt.base)?
         } else if opt.diff == "-" {
             let raw = std.sys.Stdio.read_all_bytes(33554432) catch { _ => fail refuse() }
-            opt.patch_text = std.text.from_utf8(raw.into_vec()) catch { _ => fail refuse() }
+            opt.patch_text = std.text.from_utf8_lossy(raw)
         }
         review(opt)?
     }

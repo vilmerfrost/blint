@@ -192,6 +192,18 @@ priv fn swallow(d: [u8], t: Ast, n: Node) -> bool {
     body
 }
 
+// A plus chain containing an argv literal builds a sequence, not a command string.
+priv fn argv_concat(t: Ast, value: Node) -> bool {
+    let v = value
+    while v.kind == N_BINARY && v.key == O_PLUS {
+        let left = t.nodes[v.first.to_u64()]
+        let right = t.nodes[left.next.to_u64()]
+        if right.kind == N_LIST || right.kind == N_TUPLE || left.kind == N_LIST || left.kind == N_TUPLE { return true }
+        v = left
+    }
+    false
+}
+
 priv fn scan_calls(d: [u8], py: Python, path: str, cfg: Config, mut report: Report) {
     let discarded: Set<u32> = Set.new()
     for id in py.order {
@@ -251,13 +263,14 @@ priv fn scan_calls(d: [u8], py: Python, path: str, cfg: Config, mut report: Repo
         if blocking && (timeout == NIL || py.t.nodes[timeout.to_u64()].key == K_NONE) {
             emit(mut report, cfg, path, line, "MISSING_TIMEOUT", ("MEDIUM", "Set a finite subprocess timeout"), anchor, reason)
         }
+        if !is_one(name, ["run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput"]) { continue }
         let shell = py.t.nodes[keyword(d, py.t, i, "shell").to_u64()]
         if shell.kind == N_CONST && shell.key == K_TRUE {
             emit(mut report, cfg, path, line, "SHELL_TRUE", ("HIGH", "Pass an argument list without shell=True"), anchor, reason)
         }
         let arg = if func.next != NIL && py.t.nodes[func.next.to_u64()].role == R_ARG { func.next } else { keyword(d, py.t, i, "args") }
         let v = py.t.nodes[arg.to_u64()]
-        if v.kind == N_FSTR || v.kind == N_BINARY || v.kind == N_CALL && same(text_of(d, py.t.nodes[v.first.to_u64()]), "format") {
+        if v.kind == N_FSTR || v.kind == N_BINARY && !argv_concat(py.t, v) || v.kind == N_CALL && same(text_of(d, py.t.nodes[v.first.to_u64()]), "format") {
             emit(mut report, cfg, path, line, "FORMATTED_COMMAND", ("HIGH", "Keep dynamic command arguments separate"), anchor, reason)
         }
     }

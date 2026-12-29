@@ -5,6 +5,7 @@ struct Config {
     packs: Vec<str> = ["all"],
     include: Vec<regex.Matcher> = [],
     exclude: Vec<regex.Matcher> = [],
+    recursiveExcludes: Vec<u64> = [],
     severity: Map<str, str> = Map.new(),
 }
 
@@ -50,6 +51,17 @@ priv fn is_one_byte(c: u8, allowed: [u8]) -> bool {
 priv fn valid_pack(name: str) -> bool { name == "all" || is_one(name, PACKS) }
 priv fn enabled(cfg: Config, name: str) -> bool { cfg.packs.contains("all") || cfg.packs.contains(name) }
 
+// A trailing single star can match the empty suffix of "dir/" but
+// still permits files in deeper subdirectories. Only prune recursive globs.
+priv fn excluded_tree(cfg: Config, path: str) -> bool {
+    if cfg.recursiveExcludes.is_empty() { return false }
+    let dir = "$path/"
+    for index in cfg.recursiveExcludes {
+        if cfg.exclude[index].is_match_bytes_at(dir, 0) { return true }
+    }
+    false
+}
+
 priv fn selected(cfg: Config, path: str) -> bool {
     for m in cfg.exclude { if m.is_match_bytes_at(path, 0) { return false } }
     for m in cfg.include { if m.is_match_bytes_at(path, 0) { return true } }
@@ -79,7 +91,10 @@ priv fn config(text: str) -> Config fails { NoAnswer } {
         for item in items {
             let .Str { v } = item else { fail invalid() }
             if e.key == "include" { cfg.include.push(glob(v)?) }
-            else if e.key == "exclude" { cfg.exclude.push(glob(v)?) }
+            else if e.key == "exclude" {
+                if v.ends_with("**") { cfg.recursiveExcludes.push(cfg.exclude.len()) }
+                cfg.exclude.push(glob(v)?)
+            }
             else if valid_pack(v) { cfg.packs.push(v.clone()) }
             else { fail invalid() }
         }
