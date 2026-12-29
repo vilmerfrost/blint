@@ -46,6 +46,7 @@ priv fn fuzz() -> bool {
         if (try parse_python(src)).is_err() { rejected += 1 }
         if (try parse_unified_diff(src)).is_ok() && !src.trim().is_empty() { return false }
         let _ = js_facts(src)
+        let _ = facts_for("Fuzz.vue", src)
 
     }
     rejected > 0 && rejected < 10000
@@ -190,11 +191,65 @@ priv fn deterministic() -> bool fails { NoAnswer } {
     contains_rule(a, "SIGNATURE_BREAK") && (valid_sarif(sarif(a), a) ?? false)
 }
 
+priv fn vue_attributes() -> bool fails { NoAnswer } {
+    let source = r#"<template>
+  <Component
+    title="It's > fine
+      even with </template> and ["
+    :class="[
+      'foo',
+      bar ? `big-${size}` : ''
+    ]"
+    :style="{
+      width: x
+    }"
+    v-if="
+      a &&
+      b > 0
+    "
+    @click="
+      handleClick(
+        arg1,
+        arg2
+      )
+    "
+  />
+  <button @click="
+    try { save() }
+    catch (err) {}
+  ">Save</button>
+</template>
+<script setup lang="ts">
+export function save(id: number) {
+  try { send(id) }
+  catch (err) {}
+}
+</script>"#
+    for eol in ["\n", "\r\n"] {
+        let src = source.replace("\n", eol)
+        let old = "<script>export function save() {}</script>"
+        let r = fixture("Card.vue", old, src)?
+        if r.findings.len() != 3 { return false }
+        let signature = false
+        let handler = false
+        let script = false
+        for f in r.findings {
+            if f.rule == "SIGNATURE_BREAK" && f.line == 29 { signature = true }
+            if f.rule == "SILENT_EXCEPTION" && f.line == 25 { handler = true }
+            if f.rule == "SILENT_EXCEPTION" && f.line == 31 { script = true }
+        }
+        if !signature || !handler || !script { return false }
+        let clean_src = src.replace("catch (err) {}", "catch (err) { throw err }")
+        if !fixture("Card.vue", "", clean_src)?.findings.is_empty() { return false }
+    }
+    true
+}
+
 priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, NoAnswer } {
     let names = ["parser parity", "10000 fuzz inputs", "hostile regex", "cache recovery", "git diffs",
         "pinned reads", "redaction", "gutted tests", "24 clean pairs", "line shifts", "repeatability and SARIF",
         "overloads and scopes", "credential values", "credential fallbacks", "base policy",
-        "parse coverage", "broad handlers", "SARIF path encoding", "walk skips"]
+        "parse coverage", "broad handlers", "SARIF path encoding", "walk skips", "Vue multiline attributes"]
     let passed: u64 = 0
     for i in 0..names.len() {
         let ok = match i {
@@ -202,7 +257,7 @@ priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sy
             5 => traps()?, 6 => redaction()?, 7 => gutted()?, 8 => clean()?, 9 => stable(), 10 => deterministic()?,
             11 => repeated_definitions()?, 12 => literal_credentials(), 13 => fallback_credentials()?,
             14 => policy_boundary()?, 15 => parse_coverage()?, 16 => silent_handlers()?,
-            17 => sarif_paths()?, _ => skipped_sources()?,
+            17 => sarif_paths()?, 18 => skipped_sources()?, _ => vue_attributes()?,
         }
         if ok { passed += 1 }
         let status = if ok { "PASS" } else { "FAIL" }

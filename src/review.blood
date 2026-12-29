@@ -6,6 +6,7 @@ struct Facts {
 }
 
 priv fn facts_for(path: str, src: str) -> Facts {
+    if path.ends_with(".vue") { return vue_facts(src) }
     if js_path(path) { return js_facts(src) }
     let py = parse_python(src) catch { Bad { .. } => { return fragment(src) } }
     let facts = Facts { defs: definitions(src, py) }

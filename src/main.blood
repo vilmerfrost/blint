@@ -1,6 +1,6 @@
 namespace blint
 
-const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.5.0).
+const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.5.1).
 Review checks changes against a base or patch. Check scans the checkout with rule packs.
   blint review --base HEAD --format json
   blint check --repo . --pack all --format json
@@ -49,7 +49,7 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
 }
 
 priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { NoAnswer, std.sys.IoError } {
-    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.5.0\n")?; return 0 }
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.5.1\n")?; return 0 }
     if args.is_empty() { fail usage() }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h")
         || (args.len() == 2 && is_one(args[0], ["check", "review", "torture-check"]) && (args[1] == "--help" || args[1] == "-h")) {

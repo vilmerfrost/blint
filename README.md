@@ -1,4 +1,4 @@
-# blint v2.5.0
+# blint v2.5.1
 
 ## Quick start for agents
 
@@ -92,6 +92,9 @@ by scope and decorator kind, matching identical signatures first and then
 pairing the rest in order. It reads common top-level and exported JavaScript
 and TypeScript functions and arrows, assertions and empty catches. The JS/TS
 scanner checks delimiters and literals but does not validate the full grammar.
+For Vue single-file components, review scans script blocks and directive
+expressions separately. Static attributes and bindings can wrap across lines.
+Findings use the original file's line numbers for both LF and CRLF.
 It compares declarations without resolving every caller. It reverses
 matching hunks against a pinned working file when possible.
 A detached patch falls back to hunk context. Short
@@ -180,7 +183,8 @@ blood build --release -o ./blint
 bsynth scan --repo . --json
 ```
 
-Expect 19/19 torture passes. The suite covers parser parity, 10,000
+Expect 20/20 torture passes. The suite covers Vue attribute and script
+locations, parser parity, 10,000
 deterministic fuzz inputs, hostile regex matching, cache recovery, patch
 boundaries, pinned reads, redaction, gutted tests, 24 clean change pairs,
 line shifts, overloads, credential references and defaults, base policy,

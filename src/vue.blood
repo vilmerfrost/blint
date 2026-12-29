@@ -1,0 +1,151 @@
+namespace blint
+
+// Positions refer to the original SFC. Count only LF so CRLF advances once.
+@derive(Copy)
+priv struct VueCursor {
+    pos: u64 = 0,
+    line: u32 = 1,
+    budget: u64 = MAX_TOKENS,
+}
+
+priv fn vue_advance(raw: [u8], mut c: VueCursor, end: u64) {
+    while c.pos < end {
+        if raw[c.pos] == '\n' { c.line += 1 }
+        c.pos += 1
+    }
+}
+
+priv fn vue_space(raw: [u8], mut c: VueCursor) {
+    while c.pos < raw.len() && std.bytes.is_space(raw[c.pos]) {
+        if raw[c.pos] == '\n' { c.line += 1 }
+        c.pos += 1
+    }
+}
+
+priv fn vue_binding(name: [u8]) -> bool {
+    name.len() > 0 && (name[0] == ':' || name[0] == '@' || name[0] == '#' || name[0] == '.' || starts_at(name, 0, "v-"))
+}
+
+// HTML quotes delimit the value, even around JS operators, nested literals
+// and tag-shaped strings. Only the contents of a directive are JavaScript.
+priv fn vue_open_tag(raw: [u8], mut c: VueCursor, mut facts: Facts) -> bool {
+    let n = raw.len()
+    while c.pos < n {
+        vue_space(raw, mut c)
+        if c.pos == n { break }
+        if raw[c.pos] == '>' { c.pos += 1; return true }
+        if starts_at(raw, c.pos, "/>") { c.pos += 2; return false }
+        let start = c.pos
+        while c.pos < n && !std.bytes.is_space(raw[c.pos]) && raw[c.pos] != '=' &&
+              raw[c.pos] != '>' && !starts_at(raw, c.pos, "/>") { c.pos += 1 }
+        let bound = vue_binding(raw[start..c.pos])
+        vue_space(raw, mut c)
+        if c.pos == n || raw[c.pos] != '=' { continue }
+        c.pos += 1
+        vue_space(raw, mut c)
+        if c.pos == n { facts.parsed = false; break }
+        let q = raw[c.pos]
+        let quoted = q == '"' || q == '\'' || q == '`'
+        if quoted { c.pos += 1 }
+        let value = c.pos
+        let line = c.line
+        if quoted {
+            let end = std.bytes.find_byte(raw, value, n, q)
+            vue_advance(raw, mut c, end)
+            if end == n { facts.parsed = false; break }
+        } else {
+            while c.pos < n && !std.bytes.is_space(raw[c.pos]) && raw[c.pos] != '>' &&
+                  !starts_at(raw, c.pos, "/>") { c.pos += 1 }
+        }
+        if bound {
+            let expr = raw[value..c.pos]
+            if has(expr, "&q") || has(expr, "&#") || has(expr, "&a") || has(expr, "&lt;") || has(expr, "&gt;") {
+                // Decode quote entities only after the HTML boundary is known.
+                let decoded = slice_to_str(expr, 0, expr.len()).replace("&quot;", "\"").replace("&#34;", "\"")
+                    .replace("&apos;", "'").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+                collect_js(decoded, line, true, mut c.budget, mut facts)
+            } else {
+                collect_js(expr, line, true, mut c.budget, mut facts)
+            }
+        }
+        if quoted { c.pos += 1 }
+    }
+    false
+}
+
+priv fn vue_tag_end(raw: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < raw.len() && !std.bytes.is_space(raw[i]) && raw[i] != '/' && raw[i] != '>' { i += 1 }
+    i
+}
+
+// Raw text ends at the matching HTML end tag, not a component with a
+// longer name. A detached diff may end partway through a script.
+priv fn vue_raw_block(raw: [u8], name: [u8], mut c: VueCursor, mut facts: Facts) {
+    let body = c.pos
+    let line = c.line
+    let end = body
+    while end < raw.len() {
+        end = std.bytes.find_byte(raw, end, raw.len(), '<')
+        if end == raw.len() { break }
+        let next = end + 2 + name.len()
+        if starts_at(raw, end, "</") && starts_at(raw, end + 2, name) &&
+           (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+        end += 1
+    }
+    if starts_at(name, 0, "script") {
+        collect_js(raw[body..end], line, false, mut c.budget, mut facts)
+    }
+    vue_advance(raw, mut c, end)
+}
+
+priv fn vue_facts(raw: [u8]) -> Facts {
+    let facts = Facts {}
+    if raw.len() > MAX_SOURCE_BYTES { return Facts { parsed: false } }
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    vue_space(raw, mut c)
+    // Detached hunks can begin inside a start tag or contain just JS.
+    if c.pos < raw.len() && raw[c.pos] != '<' {
+        let i = c.pos
+        while i < raw.len() && !std.bytes.is_space(raw[i]) && raw[i] != '=' { i += 1 }
+        if vue_binding(raw[c.pos..i]) || starts_at(raw, i, "=\"") || starts_at(raw, i, "='") {
+            let _ = vue_open_tag(raw, mut c, mut facts)
+        } else {
+            let end = c.pos
+            while end < raw.len() && !starts_at(raw, end, "</script") && !starts_at(raw, end, "<template") &&
+                  !starts_at(raw, end, "<script") { end += 1 }
+            collect_js(raw[0..end], 1, false, mut c.budget, mut facts)
+            vue_advance(raw, mut c, end)
+        }
+    }
+    while c.pos < raw.len() {
+        // A comparison or a tag-shaped string inside {{ ... }} is still JS.
+        let at = c.pos
+        while at < raw.len() && raw[at] != '<' && !starts_at(raw, at, "{{") { at += 1 }
+        vue_advance(raw, mut c, at)
+        if at == raw.len() { break }
+        if starts_at(raw, at, "{{") {
+            let end = std.bytes.find(raw, at + 2, raw.len(), "}}")
+            if end == raw.len() { facts.parsed = false; break }
+            collect_js(raw[at + 2..end], c.line, true, mut c.budget, mut facts)
+            vue_advance(raw, mut c, end + 2)
+            continue
+        }
+        if starts_at(raw, at, "<!--") {
+            let end = at + 4
+            while end < raw.len() && !starts_at(raw, end, "-->") { end += 1 }
+            vue_advance(raw, mut c, std.num.min(end + 3, raw.len()))
+            continue
+        }
+        c.pos += 1
+        if c.pos == raw.len() || !is_alpha(raw[c.pos]) { continue }
+        let start = c.pos
+        c.pos = vue_tag_end(raw, start)
+        let name = raw[start..c.pos]
+        if vue_open_tag(raw, mut c, mut facts) && is_one(name, ["script", "style", "textarea"]) {
+            vue_raw_block(raw, name, mut c, mut facts)
+        }
+    }
+    facts
+}

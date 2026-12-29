@@ -1,4 +1,8 @@
-# blint v2.5.0
+# blint v2.5.1
+
+For Vue review, keep HTML quoting in `src/vue.blood`. Scan each binding and
+script separately. Count LF once in both LF and CRLF files. Keep ordinary
+JavaScript strings strict. Torture case 20 checks the exact finding lines.
 
 Build with Blood 0.0.26. Check `blint --version`, `blint check --help` and `blint check --repo . --pack all --format json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -32,6 +36,6 @@ check the function sizes. Run the following in this checkout before committing.
     ./blint torture-check --all
     bsynth scan --repo . --json
 
-Require zero lint findings, 19/19 torture passes and zero hazards. Review must
+Require zero lint findings, 20/20 torture passes and zero hazards. Review must
 read policy from the base and always scan changed lines for credentials,
 including excluded paths.

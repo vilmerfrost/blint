@@ -1,6 +1,6 @@
 Package {
     name: "blint"
-    version: "2.5.0"
+    version: "2.5.1"
     toolchain: "0.0.26"
     entry: "blint.main"
     ffi: Ffi {}

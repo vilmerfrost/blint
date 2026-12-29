@@ -1,5 +1,70 @@
 namespace blint
 
+test "Vue multiline attributes keep review findings on physical lines" {
+    assert vue_attributes()?
+}
+
+test "Vue ignores markup and counts both scripts after nested bindings" {
+    let src = r#"<!-- <script>catch (e) {}</script> -->
+<template>
+  <Box title='a
+    "quoted" > string' :prop =
+    'a
+      + fn(["}", { key: `row-${active ? ">" : "<"}` }])'
+    :label="`one
+      ${format(']')}`">
+    Don't count catch (e) {} here
+  </Box>
+</template>
+<style>.a::before { content: "catch (e) {}" }</style>
+<script>export function first() {}</script>
+<script
+ setup lang="ts">
+try { run() } catch (e) {}
+</script>"#
+    for eol in ["\n", "\r\n"] {
+        let f = facts_for("Box.vue", src.replace("\n", eol))
+        assert f.parsed && f.defs.len() == 1 && f.defs[0].line == 13
+        assert f.silent.len() == 1 && f.silent[0] == 16
+    }
+}
+
+test "Vue keeps malformed bindings and script strings red" {
+    for src in ["<div title=\"open\n/>", "<div :class=\"[\n  broken)\" />",
+                "<div @click=\"go(\n\" :title=\")\" />", "<script>let s = 'x\ny'</script>"] {
+        assert contains_rule(fixture("Bad.vue", "", src)?, "PARSE_ERROR")
+    }
+    assert !facts_for("plain.js", "let s = \"x\ny\"").parsed
+}
+
+test "Vue bindings isolate HTML entities and nested template substitutions" {
+    let src = r#"<template>
+<span :title="[
+  &quot;it's fine )&quot;,
+  `row-${format('{', `nested-${id}`)}`
+].join(' ')"
+ :class="ok ? 'a' : 'b'"/>
+</template>
+<script>try { run() } catch (e) {}</script>"#
+    let f = facts_for("Row.vue", src)
+    assert f.parsed && f.silent.len() == 1 && f.silent[0] == 8
+}
+
+test "Vue detached hunks retain offsets for markup and script fragments" {
+    let h = "--- a/F.vue\n+++ b/F.vue\n@@ -30,0 +31,4 @@\n+<button title=\"wrap\n+ here\" @click=\"\n+ try { go() } catch (e) {}\n+\" />\n"
+    let r = packet(h)?
+    assert r.findings.len() == 1 && r.findings[0].rule == "SILENT_EXCEPTION" && r.findings[0].line == 33
+    assert contains_rule(fixture("F.vue", "", "try { go() } catch (e) {}")?, "SILENT_EXCEPTION")
+}
+
+test "Vue comparisons, line continuations and interpolations keep their boundaries" {
+    let src = "<template>\n<x :label=\"'one\\\ntwo'\">\n{{ a<b ? assert(ok) : '<script>' }}\n</x>\n</template>\n<script>try {} catch {}</script>"
+    for eol in ["\n", "\r\n"] {
+        let f = facts_for("X.vue", src.replace("\n", eol))
+        assert f.parsed && f.assertions == 1 && f.silent.len() == 1 && f.silent[0] == 7
+    }
+}
+
 test "single AST handles aliases, interpolation, timeout and shell keywords" {
     let r = Report {}
     let s = "from subprocess import run as invoke\ninvoke(f'echo {value}', shell=True, check=False)\n"
