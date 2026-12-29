@@ -222,8 +222,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 pos = pos + 1u64
             }
             if send == n { return (tokens, comments, line, false) }
-            let cap_end = if send > sstart && send - sstart > 64u64 { sstart + 64u64 } else { send }
-            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, sstart, cap_end), line: sline })
+            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, sstart, send), line: sline })
             continue
         }
 
@@ -234,8 +233,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
             let tend = js_template_end(raw, tstart, mut line)
             if tend == n { return (tokens, comments, line, false) }
             pos = tend + 1
-            let cap_end = if tend > tstart && tend - tstart > 64u64 { tstart + 64u64 } else { tend }
-            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, tstart, cap_end), line: tline })
+            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, tstart, tend), line: tline })
             continue
         }
 
@@ -309,22 +307,24 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
 
 // ---------- JS/TS Helper Utilities ----------
 
-// Is token `at` the literal `true` as a whole operand of `||`? Not in `x === true || y` or `x === 'true' || y`.
-priv fn find_matching_delim(tokens: [JsTok], open_idx: u64, open_ch: str, close_ch: str) -> u64 {
-    let n = tokens.len()
-    if open_idx >= n || tokens[open_idx].text != open_ch { return open_idx }
-    let d: i32 = 1
-    let i = open_idx + 1u64
-    while i < n && d > 0 {
-        let t = tokens[i].text
-        if t == open_ch { d = d + 1 }
-        else if t == close_ch {
-            d = d - 1
-            if d == 0 { return i }
+// Index matching delimiters once. Nested calls must not repeatedly scan
+// the same body, and punctuation inside a label is just text.
+priv fn js_delimiters(ts: [JsTok], mut facts: Facts) -> Vec<u64> {
+    let ends = Vec.filled<u64>(ts.len(), ts.len())
+    let stack: Vec<u64> = []
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if t.kind != JTK_PUNCT { continue }
+        if is_one(t.text, ["(", "[", "{"]) { stack.push(i) }
+        else if is_one(t.text, [")", "]", "}"]) {
+            let open = stack.pop() ?? ts.len()
+            let expected = if t.text == ")" { "(" } else if t.text == "]" { "[" } else { "{" }
+            if open == ts.len() || ts[open].text != expected { facts.parsed = false }
+            else { ends[open] = i }
         }
-        i = i + 1u64
     }
-    n
+    if !stack.is_empty() { facts.parsed = false }
+    ends
 }
 
 priv fn skip_ts_generics(tokens: [JsTok], idx: u64) -> u64 {
@@ -429,48 +429,138 @@ priv fn js_facts(source: str) -> Facts {
     facts
 }
 
+// A callback ends at its closing brace or the end of its expression.
+priv fn js_body(ts: [JsTok], ends: [u64], start: u64, limit: u64) -> Option<(u64, u64)> {
+    let j = start
+    if j < limit && ts[j].text == "async" { j += 1 }
+    if j >= limit { return .None }
+    let arrow = ts[j].text != "function"
+    if !arrow {
+        j += 1
+        if j < limit && ts[j].kind == JTK_IDENT { j += 1 }
+    }
+    if j < limit && ts[j].text == "(" { j = ends[j] + 1 }
+    else if !arrow || j >= limit || ts[j].kind != JTK_IDENT { return .None }
+    else { j += 1 }
+    if arrow {
+        if j >= limit || ts[j].text != "=>" { return .None }
+        j += 1
+    }
+    if j >= limit { return .None }
+    if ts[j].text == "{" && ends[j] < limit { return .Some((j + 1, ends[j])) }
+    if !arrow { return .None }
+    let first = j
+    while j < limit && !is_one(ts[j].text, [";", ","]) && ts[j].line == ts[first].line {
+        if ts[j].kind == JTK_PUNCT && is_one(ts[j].text, ["(", "[", "{"]) { j = ends[j] }
+        j += 1
+    }
+    .Some((first, std.num.min(j, limit)))
+}
+
+priv fn js_callback(ts: [JsTok], ends: [u64], i: u64) -> Option<(u64, u64)> {
+    if i + 4 >= ts.len() || (i > 0 && is_one(ts[i - 1].text, [".", "?."])) ||
+        ts[i + 1].text != "(" || ts[i + 2].kind != JTK_STR || ts[i + 3].text != "," || ends[i + 1] == ts.len() { return .None }
+    js_body(ts, ends, i + 4, ends[i + 1])
+}
+
+priv fn js_assertion(ts: [JsTok], ends: [u64], i: u64) -> bool {
+    if !is_one(ts[i].text, ["assert", "expect", "requireThat"]) { return false }
+    let open = i + 1
+    if ts[open].text == "." {
+        if ts[i].text == "expect" || open + 2 >= ts.len() { return false }
+        open += 2
+    }
+    if ts[open].text != "(" || ends[open] >= ts.len() || ends[open] == open + 1 { return false }
+    if ts[i].text == "expect" {
+        let close = ends[open]
+        if close + 3 >= ts.len() || ts[close + 1].text != "." || !is_one(ts[close + 3].text, ["(", "."]) { return false }
+        if close == open + 2 && ts[open + 1].text == "true" && ts[open + 1].kind == JTK_IDENT {
+            if ts[close + 2].text == "toBeTruthy" { return false }
+            if close + 5 < ts.len() && is_one(ts[close + 2].text, ["toBe", "toEqual", "toStrictEqual"]) &&
+                ts[close + 4].kind == JTK_IDENT && ts[close + 4].text == "true" && ts[close + 5].text == ")" { return false }
+        }
+    } else if open + 2 < ts.len() && (open == i + 1 || ts[open - 1].text == "ok") &&
+        ts[open + 1].kind == JTK_IDENT && ts[open + 1].text == "true" && is_one(ts[open + 2].text, [")", ","]) { return false }
+    true
+}
+
+// A declared helper can go uncalled. Its assertions belong to the file
+// total but do not establish that the enclosing test checks anything.
+priv fn js_helper_end(ts: [JsTok], ends: [u64], i: u64, limit: u64) -> u64 {
+    if i + 2 >= limit || ts[i + 1].kind != JTK_IDENT { return i }
+    let start = i
+    if is_one(ts[i].text, ["const", "let", "var"]) && ts[i + 2].text == "=" { start += 3 }
+    else if ts[i].text != "function" { return i }
+    if js_body(ts, ends, start, limit) is .Some(bounds) {
+        let (_, last) = bounds
+        return last
+    }
+    i
+}
+
 // Each Vue expression or script has independent delimiters and shares the file budget.
 priv fn collect_js(source: [u8], line: u32, inline_expr: bool, mut budget: u64, mut facts: Facts) {
     let (ts, _, _, ok) = lex_js(source, line, budget)
     budget -= ts.len()
     if !ok { facts.parsed = false }
-    let stack: Vec<str> = []
+    let ends = js_delimiters(ts, mut facts)
+    let outer: u64 = 0
+    let body: u64 = 0
+    let end: u64 = 0
+    let active: u64 = 0
     for i in 0..ts.len() {
         let t = ts[i]
-        if t.kind == JTK_PUNCT {
-            if t.text == "{" { stack.push("}") }
-            else if t.text == "(" { stack.push(")") }
-            else if t.text == "[" { stack.push("]") }
-            else if is_one(t.text, ["}", ")", "]"]) && (stack.pop() ?? "") != t.text { facts.parsed = false }
+        if t.kind == JTK_PUNCT && is_one(t.text, ["(", "{", "["]) {
+            outer = std.num.max(outer, ends[i])
         }
         if t.kind != JTK_IDENT || i + 1 >= ts.len() { continue }
         if t.text == "catch" {
             let at = i + 1
-            if ts[at].text == "(" { at = find_matching_delim(ts, at, "(", ")") + 1 }
+            if ts[at].text == "(" { at = ends[at] + 1 }
             if at + 1 < ts.len() && ts[at].text == "{" && ts[at + 1].text == "}" { facts.silent.push(t.line.to_u64()) }
         }
-        if is_one(t.text, ["assert", "expect", "requireThat"]) && is_one(ts[i + 1].text, ["(", "."]) { facts.assertions += 1 }
+        if i >= body && i < end { body = js_helper_end(ts, ends, i, end) }
+        if js_assertion(ts, ends, i) {
+            facts.assertions += 1
+            if i >= body && i < end { facts.defs[active].assertions += 1 }
+        }
         if inline_expr { continue }
+        if i >= end && is_one(t.text, ["it", "test"]) && js_callback(ts, ends, i) is .Some(bounds) {
+            let (first, last) = bounds
+            body = first
+            end = last
+            active = facts.defs.len()
+            // Evidence must never expose the original string literal.
+            facts.defs.push(Definition { key: "case#${short_hash(ts[i + 2].text)}", line: t.line.to_u64(),
+                asyncDef: false, publicApi: false, testCase: true, work: end - body })
+            continue
+        }
         let arrow = is_one(t.text, ["const", "let", "var"]) && i + 3 < ts.len() && ts[i + 2].text == "="
         if t.text != "function" && !arrow || ts[i + 1].kind != JTK_IDENT { continue }
         let start = i
         while start > 0 && is_one(ts[start - 1].text, ["async", "default", "declare"]) { start -= 1 }
         let exported = start > 0 && ts[start - 1].text == "export"
-        if !exported && !stack.is_empty() { continue }
+        if !exported && i < outer { continue }
         let idx = if arrow { i + 3 } else { i + 2 }
         if idx < ts.len() && ts[idx].text == "async" { idx += 1 }
         let open = skip_ts_generics(ts, idx)
         if open >= ts.len() || ts[open].text != "(" { continue }
-        let close = find_matching_delim(ts, open, "(", ")")
+        let close = ends[open]
         if close >= ts.len() || arrow && (close + 1 >= ts.len() || ts[close + 1].text != "=>") { continue }
         let name = ts[i + 1].text
         let def = Definition { key: name.clone(), line: t.line.to_u64(), asyncDef: false,
             publicApi: exported || !name.starts_with("_"), testCase: name.starts_with("test") }
+        let start_body = close + (if arrow { 2u64 } else { 1u64 })
+        if def.testCase && i >= end && start_body < ts.len() && ts[start_body].text == "{" {
+            active = facts.defs.len()
+            body = start_body + 1
+            end = ends[start_body]
+            def.work = end - body
+        }
         for p in parse_js_params(ts, open, close) {
             if p.kind == PARAM_VAR_POS { def.star = true }
             else { def.params.push(Parameter { name: p.name.clone(), optional: p.has_default, named: false, positional: true }) }
         }
         facts.defs.push(move def)
     }
-    if !stack.is_empty() { facts.parsed = false }
 }

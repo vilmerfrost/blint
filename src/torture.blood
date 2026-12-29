@@ -133,6 +133,37 @@ priv fn gutted() -> bool fails { NoAnswer } {
     contains_rule(reduced, "REMOVED_ASSERTION") && !contains_rule(reduced, "GUTTED_TEST")
 }
 
+// Exercise the patch reader as well as comparison. The last three cases
+// keep the file total high enough to catch file-only accounting.
+priv fn replacement_tests() -> bool fails { NoAnswer } {
+    for path in ["test_case.py", "case.test.js", "case.spec.ts"] {
+        let py = python_path(path)
+        let two = if py { "    assert a\n    assert b\n" } else { "expect(a).toBe(1); assert(b);" }
+        let one = if py { "    assert c\n" } else { "expect(c).toBeTruthy();" }
+        let old = if py { "def test_old_behavior():\n$two" } else { "it('old', () => { $two });\n" }
+        let three = if py { "$old$one" } else { "it('old', () => { $two$one });\n" }
+        let four = if py { "$old$two" } else { "it('old', () => { $two$two });\n" }
+        let expanded = if py { "def test_new_expanded_behavior():\n$two$two" } else { "test('expanded', async () => { $two$two });\n" }
+        let split = if py { "def test_a():\n${two}def test_b():\n$two" }
+            else { "it('a', () => { $two });\ntest('b', function () { $two });\n" }
+        let weak = if py { "def test_new():\n$one" } else { "test('new', () => { $one });\n" }
+        let empty = if py { "def test_empty():\n    pass\n" } else { "test('empty', () => {});\n" }
+        let trivial = if py { "def test_stub():\n    assert True\n" } else { "it('stub', () => { expect(true).toBe(true); });\n" }
+        if !fixture(path, old, expanded)?.findings.is_empty() || !fixture(path, three, split)?.findings.is_empty() { return false }
+        for stub in [empty.clone(), trivial.clone()] {
+            if !contains_rule(fixture(path, three, stub)?, "GUTTED_TEST") { return false }
+        }
+        let reduced = fixture(path, four, weak)?
+        if !contains_rule(reduced, "REMOVED_ASSERTION") || !contains_rule(reduced, "GUTTED_TEST") { return false }
+        if !contains_rule(fixture(path, split, expanded)?, "GUTTED_TEST") { return false }
+        if !contains_rule(fixture(path, old, "$expanded$trivial")?, "GUTTED_TEST") { return false }
+        let kept = old.replace("old", "kept")
+        let stronger = four.replace("old", "kept")
+        if !contains_rule(fixture(path, "$three$kept", "$weak$stronger")?, "GUTTED_TEST") { return false }
+    }
+    true
+}
+
 priv fn clean() -> bool fails { NoAnswer } {
     let cases = [
         "return x", "return str(x)", "assert x", "return [x]", "return x + 1", "return {'k': x}",
@@ -249,7 +280,8 @@ priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sy
     let names = ["parser parity", "10000 fuzz inputs", "hostile regex", "cache recovery", "git diffs",
         "pinned reads", "redaction", "gutted tests", "24 clean pairs", "line shifts", "repeatability and SARIF",
         "overloads and scopes", "credential values", "credential fallbacks", "base policy",
-        "parse coverage", "broad handlers", "SARIF path encoding", "walk skips", "Vue multiline attributes"]
+        "parse coverage", "broad handlers", "SARIF path encoding", "walk skips", "Vue multiline attributes",
+        "test renames and splits"]
     let passed: u64 = 0
     for i in 0..names.len() {
         let ok = match i {
@@ -257,7 +289,7 @@ priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sy
             5 => traps()?, 6 => redaction()?, 7 => gutted()?, 8 => clean()?, 9 => stable(), 10 => deterministic()?,
             11 => repeated_definitions()?, 12 => literal_credentials(), 13 => fallback_credentials()?,
             14 => policy_boundary()?, 15 => parse_coverage()?, 16 => silent_handlers()?,
-            17 => sarif_paths()?, 18 => skipped_sources()?, _ => vue_attributes()?,
+            17 => sarif_paths()?, 18 => skipped_sources()?, 19 => vue_attributes()?, _ => replacement_tests()?,
         }
         if ok { passed += 1 }
         let status = if ok { "PASS" } else { "FAIL" }

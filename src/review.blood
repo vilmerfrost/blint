@@ -56,7 +56,7 @@ priv fn pairing_key(def: Definition, exact: bool) -> str {
 
 // Reserve unchanged signatures first. Each queue then pairs the remaining
 // definitions in source order, consuming each candidate at most once.
-priv fn pairs(old: [Definition], fresh: [Definition]) -> Vec<u64> {
+priv fn pairs(old: [Definition], fresh: [Definition]) -> (Vec<u64>, Vec<bool>) {
     let matched = Vec.filled<u64>(old.len(), fresh.len())
     let used = Vec.filled<bool>(fresh.len(), false)
     for exact in [true, false] {
@@ -80,7 +80,7 @@ priv fn pairs(old: [Definition], fresh: [Definition]) -> Vec<u64> {
             heads.insert(move key, next[idx])
         }
     }
-    matched
+    (move matched, move used)
 }
 
 priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
@@ -89,9 +89,9 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
     if !after.parsed {
         emit(mut out, cfg, path, first, "PARSE_ERROR", ("HIGH", "Cannot analyze changed source"), path, "")
     }
-    let matched = pairs(before.defs, after.defs)
-    let added: u64 = 0
-    for def in after.defs { if def.testCase { added += 1 } }
+    let (matched, used) = pairs(before.defs, after.defs)
+    let lostCount: u64 = 0
+    let lostChecks: u64 = 0
     let lost: Vec<str> = []
     let seen = Set.new<str>()
     let gutted = Set.new<str>()
@@ -100,7 +100,6 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
         let exists = matched[i] < after.defs.len()
         if exists {
             let now = after.defs[matched[i]]
-            if now.testCase && added > 0 { added -= 1 }
             let line = offset + now.line
             if prev.publicApi && !prev.testCase && breaks(prev, now) {
                 emit(mut out, cfg, path, line, "SIGNATURE_BREAK", ("CRITICAL", "Public call contract narrowed"), now.key, "")
@@ -116,16 +115,30 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts,
             }
         }
         if !exists && prev.testCase {
+            lostCount += 1
+            lostChecks += prev.assertions
             if seen.insert(prev.key.clone()) { lost.push(prev.key.clone()) }
         } else if !exists && prev.publicApi && before.parsed && after.parsed {
             emit(mut out, cfg, path, first, "SIGNATURE_BREAK", ("CRITICAL", "Public definition removed"), prev.key, "")
         }
     }
-    // Removed definitions all map to the first changed line in the new file.
-    // Keep every distinct test name in one finding at that location.
-    if !lost.is_empty() {
-        let names = std.text.join(lost, ", ")
-        emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Tests ${lost.len()} removed, $added added. Removed $names"), names, "")
+    // Count definitions, even when names repeat. Only unmatched tests can
+    // replace lost checks. A stronger existing test cannot supply the balance.
+    if lostCount > 0 {
+        let added: u64 = 0
+        let addedChecks: u64 = 0
+        let checked = true
+        for j in 0..after.defs.len() {
+            let def = after.defs[j]
+            if used[j] || !def.testCase { continue }
+            added += 1
+            addedChecks += def.assertions
+            if def.assertions == 0 { checked = false }
+        }
+        if added < lostCount || !checked || addedChecks < lostChecks || after.assertions < before.assertions {
+            let names = std.text.join(lost, ", ")
+            emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Tests $lostCount removed, $added added. Removed $names"), names, "")
+        }
     }
     if !removed && before.assertions > after.assertions {
         emit(mut out, cfg, path, first, "REMOVED_ASSERTION", ("HIGH", "Fewer assertions in file"), path, "")

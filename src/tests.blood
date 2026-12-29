@@ -169,6 +169,39 @@ test "tautology and nested helper cannot replace a test oracle" {
     assert contains_rule(r, "GUTTED_TEST") && contains_rule(r, "REMOVED_ASSERTION")
 }
 
+test "test renames and splits preserve checks in Python and JS or TS" {
+    assert replacement_tests()?
+}
+
+test "only new tests can replace lost checks" {
+    let a = "def test_old():\n    assert a\n    assert b\ndef test_kept():\n    assert c\n"
+    let b = "def test_new():\n    assert a\ndef test_kept():\n    assert b\n    assert c\n"
+    assert contains_rule(fixture("test_case.py", a, b)?, "GUTTED_TEST")
+    let js = "it('old', () => { assert(a); assert(b); });\ntest('kept', () => assert(c));"
+    let moved = "it('new', () => assert(a));\ntest('kept', () => { assert(b); assert(c); });"
+    assert contains_rule(fixture("case.spec.ts", js, moved)?, "GUTTED_TEST")
+    let same = "it('old', () => {});\ntest('kept', () => { assert(a); assert(b); assert(c); });"
+    let r = fixture("case.spec.ts", js, same)?
+    assert contains_rule(r, "REMOVED_ASSERTION") && contains_rule(r, "GUTTED_TEST")
+}
+
+test "equal replacements require stable file totals and distinct test counts" {
+    let old = "def test_old():\n    assert value\n"
+    let fresh = old.replace("old", "new")
+    assert fixture("test_case.py", old, fresh)?.findings.is_empty()
+    let drop = fixture("test_case.py", "$old$old", "def test_new():\n    assert value\n    assert other\n")?
+    assert contains_rule(drop, "GUTTED_TEST")
+    let a = "it('old label', () => expect(x).toBe(1));"
+    let b = "test('new label', () => expect(x).toBe(1));"
+    assert fixture("case.test.js", a, b)?.findings.is_empty()
+    let r = fixture("case.test.js", "$a\nassert(y);", b)?
+    assert contains_rule(r, "REMOVED_ASSERTION") && contains_rule(r, "GUTTED_TEST")
+    assert !render(r, "json").contains("old label")
+    for stub in ["assert(true)", "expect(x)", "expect(true).toBeTruthy()", "function helper() { assert(x); }", "const check = () => assert(x);"] {
+        assert contains_rule(fixture("case.test.js", a, "test('new', () => { $stub });")?, "GUTTED_TEST")
+    }
+}
+
 test "review regressions for repeated definitions and malformed inputs" {
     assert repeated_definitions()?
     assert parse_coverage()?

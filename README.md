@@ -1,4 +1,4 @@
-# blint v2.5.1
+# blint v2.5.2
 
 ## Quick start for agents
 
@@ -8,7 +8,7 @@ Use `blint review --base HEAD --format json` for working changes. Exit 0 means c
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review names removed tests and summarizes replacements in each comparison. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v5 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v5 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 Review a Git change before running CI, or lint a checkout with four portable
 rule packs. The implementation and tests use Blood 0.0.26 throughout, with
@@ -78,11 +78,23 @@ JSON retains redacted paths with standard JSON escaping.
 | Rule | Signal |
 | --- | --- |
 | SIGNATURE_BREAK | A public definition disappears or accepts fewer call shapes, such as a new required keyword |
-| GUTTED_TEST | A test disappears, loses its checks or becomes empty |
+| GUTTED_TEST | A test disappears without adequate replacement, loses its checks or becomes empty |
 | REMOVED_ASSERTION | A function or file has fewer assertions |
 | SILENT_EXCEPTION | A new silent handler or ignored critical shell check |
 | PARSE_ERROR | The changed Python source cannot be parsed or the JS/TS scanner rejects it |
 | SECRET_IN_DIFF | A credential in an added line or a fenced file in a change |
+
+Review accepts a rename or split within a file when there are at least as
+many new tests as removed tests and each new test has a real assertion.
+The new tests together must retain at least as many assertions as the
+removed tests. The file total must also hold. Extra checks in an existing
+test cannot make up the difference. Review still checks matched tests
+individually. These counts cannot prove that the same behavior is covered.
+
+For JS/TS, review recognizes direct `it` and `test` calls with literal labels
+and inline arrow or function callbacks. It hashes labels in findings.
+Empty callbacks, `assert(true)` and `expect(true).toBe(true)` do not supply
+replacement checks.
 
 The shared Python 3.12 lexer and AST handle scopes, annotations, defaults,
 positional and keyword-only arguments, and asynchronous definitions.
@@ -183,8 +195,8 @@ blood build --release -o ./blint
 bsynth scan --repo . --json
 ```
 
-Expect 20/20 torture passes. The suite covers Vue attribute and script
-locations, parser parity, 10,000
+Expect 21/21 torture passes. The suite covers test renames and splits,
+Vue attribute and script locations, parser parity, 10,000
 deterministic fuzz inputs, hostile regex matching, cache recovery, patch
 boundaries, pinned reads, redaction, gutted tests, 24 clean change pairs,
 line shifts, overloads, credential references and defaults, base policy,
