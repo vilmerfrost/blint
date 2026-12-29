@@ -8,7 +8,7 @@ Use `blint review --base HEAD --format json` for working changes. Exit 0 means c
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, quoted scripts and parameter patterns. Review names removed tests and summarizes replacements in each comparison. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v4 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review names removed tests and summarizes replacements in each comparison. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v5 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 Review a Git change before running CI, or lint a checkout with four portable
 rule packs. The implementation and tests use Blood 0.0.26 throughout, with

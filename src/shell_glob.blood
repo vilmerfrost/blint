@@ -1,0 +1,175 @@
+namespace blint
+
+// Quotes, `$(` inside double quotes and heredoc bodies stay open across lines.
+// `open` holds the enclosing contexts: a quote byte, 'e' for $'...' or '('.
+priv struct ShellScan { open: Vec<u8> = [], docs: Vec<(str, bool)> = [] }
+
+// The heredoc tag after the first '<' of `<<TAG`, and whether `<<-` strips tabs.
+priv fn heredoc_tag(line: str, at: u64) -> Option<(str, bool)> {
+    if !starts_at(line, at, "<") || starts_at(line, at, "<<") || (at >= 2 && line.byte(at - 2) == '<') { return .None }
+    if line[0..at].contains("((") { return .None }
+    let i = at + 1
+    let tabs = i < line.len() && line.byte(i) == '-'
+    if tabs { i += 1 }
+    while i < line.len() && is_one_byte(line.byte(i), " \t") { i += 1 }
+    let start = i
+    while i < line.len() && !is_one_byte(line.byte(i), " \t;|&<>()") { i += 1 }
+    let tag = line[start..i].clone().replace("'", "").replace("\"", "").replace("\\", "")
+    if tag.is_empty() || is_one_byte(tag.byte(0), "0123456789$-") { return .None }
+    .Some((tag, tabs))
+}
+
+// Blank quoted bytes, comments and heredoc bodies on the next line of a script.
+priv fn ShellScan.mask(mut st: ShellScan, line: str) -> str {
+    if !st.docs.is_empty() {
+        let skip: u64 = 0
+        if st.docs[0].1 { while skip < line.len() && line.byte(skip) == '\t' { skip += 1 } }
+        if line[skip..line.len()] == st.docs[0].0 { let _ = st.docs.remove(0) ?? ("", false) }
+        return ""
+    }
+    if st.open.is_empty() && !line.contains("*") && !line.contains("'") && !line.contains("\"") && !line.contains("<<") { return "" }
+    let code = std.bytes.Bytes.with_capacity(line.len())
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        let top: u8 = if st.open.is_empty() { 0 } else { st.open[st.open.len() - 1] }
+        i += 1
+        if escaped { escaped = false; code.push_byte('_'); continue }
+        if c == '\\' && top != 39 { escaped = true; code.push_byte('_'); continue }
+        if top == 39 || top == 'e' {
+            if c == 39 { let _ = st.open.pop() ?? 0 }
+            code.push_byte('_')
+            continue
+        }
+        if top == '"' {
+            if c == '"' { let _ = st.open.pop() ?? 0 }
+            else if c == '$' && starts_at(line, i, "(") { st.open.push('('); i += 1; code.push_byte('_') }
+            code.push_byte('_')
+            continue
+        }
+        if c == '#' && (i == 1 || is_one_byte(line.byte(i - 2), " \t;|&(")) { break }
+        if c == 39 || c == '"' {
+            st.open.push(if c == 39 && i >= 2 && line.byte(i - 2) == '$' { 'e' } else { c })
+            code.push_byte('_')
+            continue
+        }
+        if c == '<' { if heredoc_tag(line, i) is .Some(doc) { st.docs.push((doc.0.clone(), doc.1)) } }
+        if top == '(' {
+            if c == '(' { st.open.push('(') }
+            if c == ')' { let _ = st.open.pop() ?? 0 }
+            code.push_byte('_')
+            continue
+        }
+        code.push_byte(c)
+    }
+    lossy(code)
+}
+
+@derive(Copy)
+priv struct GlobState { conditional: bool = false, braces: u64 = 0, arithmetic: bool = false }
+
+// Stars in tests, arithmetic, case labels and parameter expansion patterns are
+// not pathname expansion. Continue after each construct.
+priv fn wildcard_in_argument(w: str, mut s: GlobState) -> bool {
+    if w.ends_with("[[") { s.conditional = true; return false }
+    if s.conditional {
+        // `[[:space:]]` is a character class. Only a separate word closes the test.
+        if w.starts_with("]]") { s.conditional = false }
+        return false
+    }
+    let candidate = false
+    let i: u64 = 0
+    while i < w.len() {
+        if starts_at(w, i, r#"${"#) { s.braces += 1; i += 2; continue }
+        if starts_at(w, i, "((") { s.arithmetic = true; i += 2; continue }
+        if s.arithmetic && starts_at(w, i, "))") { s.arithmetic = false; i += 2; continue }
+        let c = w.byte(i)
+        if c == '}' && s.braces > 0 { s.braces -= 1 }
+        if c == '*' && s.braces == 0 && !s.arithmetic { candidate = true }
+        i += 1
+    }
+    candidate && !w.ends_with(")") && !w.contains("=")
+}
+
+// The index after a `pat | pat)` case label, or `from` when there is none.
+priv fn label_end(words: [str], from: u64) -> u64 {
+    let i = from
+    while i < words.len() {
+        if words[i].ends_with(")") && !words[i].contains("(") { return i + 1 }
+        if i + 1 >= words.len() || words[i + 1] != "|" { return from }
+        i += 2
+    }
+    from
+}
+
+priv fn unsafe_glob(words: [str]) -> bool {
+    if words.is_empty() || is_one(words[0], ["for", "let", "set"]) { return false }
+    let s = GlobState {}
+    let i = label_end(words, 0)
+    while i < words.len() {
+        let w = words[i]
+        // A loop list expands on purpose.
+        if (w == "for" || w == "select") && i > 0 && (words[i - 1].ends_with(";") || is_one(words[i - 1], ["do", "then", "else", "{", "&&", "||"])) {
+            while i < words.len() && words[i] != "do" && !words[i].ends_with(";") { i += 1 }
+            i += 1
+            continue
+        }
+        if wildcard_in_argument(w, mut s) && i > 0 { return true }
+        i += 1
+        if w.ends_with(";;") || w == "in" && words[0] == "case" { i = label_end(words, i) }
+    }
+    false
+}
+
+// Lines with an unquoted wildcard. A script that ends inside a quote or heredoc
+// was misread, so judge each of its lines alone instead of hiding the rest.
+priv fn glob_lines(text: str) -> Vec<u64> {
+    if !text.contains("*") { return [] }
+    for carry in [true, false] {
+        let hits: Vec<u64> = []
+        let st = ShellScan {}
+        let line: u64 = 0
+        let at: u64 = 0
+        while at < text.len() {
+            let start = at
+            let end = std.bytes.next_line(text, mut at)
+            line += 1
+            if !carry { st = ShellScan {} }
+            let code = st.mask(text[start..end])
+            if !code.contains("*") { continue }
+            let words: Vec<str> = []
+            for w in code.replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+            if unsafe_glob(words) { hits.push(line) }
+        }
+        if !carry || (st.open.is_empty() && st.docs.is_empty()) { return hits }
+    }
+    []
+}
+
+test "glob ignores quoted programs and heredocs that span lines" {
+    let awk = "awk '\n  /^[ ]*#/ { next }\n  { gsub(/ * /, \"\") }\n' file\nls *.txt\n"
+    assert glob_lines(awk) == [5]
+    let py = "python3 - <<'PY'\ndef f(self, *args): it's = 2 * 3\nPY\nrm -f \"$$d\"/*.json\n"
+    assert glob_lines(py) == [4]
+    assert glob_lines("cat <<-EOF\n\ta * b\n\tEOF\ncat *.md\n") == [4]
+    assert glob_lines("x=\"$$(python3 -c '\nprint(2 * 3)\n' \"a\")\"\ncat *.md\n") == [4]
+    assert glob_lines("printf $$'it\\'s'\ncat *.md\n") == [2]
+}
+
+test "glob reads character classes, spaced labels, inline loops and arithmetic" {
+    for s in [r#"if [[ $x =~ \"id\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then y=1; fi"#,
+              "  *'*'* | *'?'* | *'['*) ;;", "case x in a* | b*) echo yes ;; c* | d*) echo no ;; esac",
+              r#"bad=(); for h in "$d"/*.sh; do bash -n "$h"; done"#, r#"echo $((a * b)) $(( a * b ))"#] {
+        assert glob_lines(s).is_empty()
+    }
+    for s in [r#"[[ $x == [[:alpha:]]* ]] && cat *.txt"#, "a* | b*) cat *.md ;;", "grep for *.txt",
+              "for_all; for f in a*; do cat *.md; done", "echo $$((1 << n)); cat *.txt"] {
+        assert glob_lines(s) == [1]
+    }
+}
+
+test "an unterminated quote cannot hide later globs" {
+    assert glob_lines("echo it's\ncat *.txt\n") == [2]
+    assert glob_lines("cat <<EOF\nnever closed\ncat *.txt\n") == [3]
+}

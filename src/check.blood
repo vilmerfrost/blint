@@ -55,36 +55,6 @@ priv fn code_words(line: str, slashes: bool) -> (str, str) {
     (lossy(code).trim(), move reason)
 }
 
-// Quoted bytes are already blank. Stars in tests, case labels and parameter
-// expansion patterns are not pathname expansion. Continue after each construct.
-priv fn wildcard_in_argument(w: str, mut conditional: bool, mut braces: u64) -> bool {
-    let candidate = false
-    let i: u64 = 0
-    while i < w.len() {
-        if starts_at(w, i, "[[") { conditional = true; i += 2; continue }
-        if starts_at(w, i, "]]") { conditional = false; i += 2; continue }
-        if starts_at(w, i, r#"${"#) { braces += 1; i += 2; continue }
-        let c = w.byte(i)
-        if c == '}' && braces > 0 { braces -= 1 }
-        if c == '*' && !conditional && braces == 0 { candidate = true }
-        i += 1
-    }
-    candidate && !w.ends_with(")") && !w.contains("=")
-}
-
-priv fn unsafe_glob(words: [str]) -> bool {
-    if words.is_empty() || is_one(words[0], ["for", "let", "set"]) { return false }
-    let conditional = false
-    let braces: u64 = 0
-    for i in 0..words.len() {
-        if wildcard_in_argument(words[i], mut conditional, mut braces) && i > 0 {
-            if i + 1 < words.len() && (words[i + 1] == "|" || words[i + 1] == ")") && words[0] == "case" { continue }
-            return true
-        }
-    }
-    false
-}
-
 priv fn critical_or_true(code: str) -> bool {
     if !code.contains("||") { return false }
     let parts = code.split("||")
@@ -100,7 +70,7 @@ priv fn critical_or_true(code: str) -> bool {
     false
 }
 
-priv fn shell_check(mut out: Report, cfg: Config, path: str, line: u64, raw: str, review: bool) {
+priv fn shell_check(mut out: Report, cfg: Config, path: str, line: u64, raw: str, review: bool, glob: bool) {
     // Blanking quotes and escapes cannot introduce a literal operator or command.
     let fail_open = (review || enabled(cfg, "fail-open")) && raw.contains("||")
     let portable = !review && enabled(cfg, "shell-portable") &&
@@ -127,7 +97,7 @@ priv fn shell_check(mut out: Report, cfg: Config, path: str, line: u64, raw: str
             emit(mut out, cfg, path, line, "READLINK_F", ("MEDIUM", "readlink -f depends on the platform"), code, why)
         }
     }
-    if unsafe_glob(words) {
+    if glob {
         emit(mut out, cfg, path, line, "UNQUOTED_GLOB", ("LOW", "Unquoted wildcard expands in the calling shell"), code, why)
     }
     if words.len() >= 2 && words[0] == "set" && words[1].starts_with("-") && words[1].contains("e") && !code.contains("pipefail") {
@@ -160,6 +130,7 @@ priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
     let python = python_path(path) || text.starts_with("#!/usr/bin/env python")
     let inspectValues = enabled(cfg, "secrets")
     if shell || inspectValues {
+        let globs = if shell && enabled(cfg, "shell-portable") { glob_lines(text) } else { [] }
         let line: u64 = 0
         let at: u64 = 0
         while at < text.len() {
@@ -168,7 +139,7 @@ priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
             let raw: view str = text[start..end]
             line += 1
             if inspectValues { check_secret(mut out, cfg, path, line, raw, false) }
-            if shell { shell_check(mut out, cfg, path, line, raw, false) }
+            if shell { shell_check(mut out, cfg, path, line, raw, false, globs.contains(line)) }
         }
     }
     if !python || !(enabled(cfg, "fail-open") || enabled(cfg, "subprocess")) { return }
