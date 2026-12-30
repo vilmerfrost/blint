@@ -1,0 +1,84 @@
+namespace blint
+
+priv fn added_lines(df: DiffFile) -> Set<u64> {
+    let added = Set.new<u64>()
+    for h in df.hunks {
+        let n = h.new_start.to_u64()
+        for row in h.raw_lines {
+            if row.starts_with("+") { added.insert(n) }
+            if !row.starts_with("-") { n += 1 }
+        }
+    }
+    added
+}
+
+// Use the checked-out text only when the hunk context matches. Detached
+// patches retain their own line numbers and never inspect unrelated text.
+priv fn review_pack(opt: Options, cfg: Config, facts: DocFacts, df: DiffFile, path: str, mut out: Report)
+    needs { std.sys.Fs }
+{
+    let docs = markdown(path) && enabled(cfg, "docs")
+    let blood = path.ends_with(".blood") && enabled(cfg, "blood")
+    if !docs && !blood { return }
+    let added = added_lines(df)
+    let fresh = Report {}
+    let prior = Report {}
+    let compared = false
+    if (try pinned(opt.repo, path, MAX_SOURCE_BYTES)) is .Ok(src) {
+        if reconstruct_before_from_after(src, df) is .Some(before) {
+            if docs { docs_scan(opt.repo, facts, cfg, path, src, 0, mut fresh) }
+            if blood {
+                let _ = blood_scan(cfg, path, before, mut prior)
+                let _ = blood_scan(cfg, path, src, mut fresh)
+            }
+            compared = true
+        }
+    }
+    if !compared {
+        for h in df.hunks {
+            let fragment = ""
+            for row in h.raw_lines {
+                if !row.starts_with("-") { fragment.push(row[1..row.len()]); fragment.push("\n") }
+            }
+            let offset = std.num.max(1u64, h.new_start.to_u64()) - 1
+            if docs { docs_scan(opt.repo, facts, cfg, path, fragment, offset, mut fresh) }
+            if blood {
+                let start = fresh.findings.len()
+                let _ = blood_scan(cfg, path, fragment, mut fresh)
+                for j in start..fresh.findings.len() {
+                    fresh.findings[j].line += offset
+                }
+            }
+        }
+    }
+    // Consume each old occurrence once. An inserted duplicate stays new.
+    let old = Map.new<str,u64>()
+    for h in prior.findings { old.insert(h.fingerprint.clone(), (old.get(h.fingerprint) ?? 0) + 1) }
+    for hit in move fresh.findings {
+        if (docs || !compared) && !added.contains(hit.line) { continue }
+        let count = old.get(hit.fingerprint) ?? 0
+        if count > 0 {
+            hit.state = if added.contains(hit.line) { "pre_existing" } else { "unchanged" }
+            old.insert(hit.fingerprint.clone(), count - 1)
+        }
+        out.findings.push(move hit)
+    }
+    mark_rules(mut out, if docs { "docs" } else { "blood" })
+}
+
+priv fn review_compiler(opt: Options, cfg: Config, files: [DiffFile], mut out: Report)
+    needs { std.sys.Fs, std.sys.Process } fails { NoAnswer }
+{
+    let start = out.findings.len()
+    compiler_lint(opt, cfg, mut out)?
+    if start == out.findings.len() { return }
+    let changes = Map.new<str,Set<u64>>()
+    for df in files { changes.insert(df.new_path.clone(), added_lines(df)) }
+    for i in start..out.findings.len() {
+        let h = out.findings[i]
+        let state = if changes.get_view(h.path) is .Some(lines) {
+            if lines.contains(h.line) { "new" } else { "pre_existing" }
+        } else { "unchanged" }
+        out.findings[i].state = state
+    }
+}

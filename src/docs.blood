@@ -1,0 +1,134 @@
+namespace blint
+
+priv fn markdown(path: str) -> bool { path.ends_with(".md") || path.ends_with(".markdown") }
+
+struct DocFacts {
+    tests: Option<u64> = .None, torture: Option<u64> = .None,
+    command: str = "", flags: Vec<str> = [],
+}
+
+// Only treat a declared, nonempty command flag list as exhaustive.
+priv fn doc_facts(root: str) -> DocFacts needs { std.sys.Fs } {
+    for name in ["blint-docs.json", "manifest.json", "package.json"] {
+        let .Ok(raw) = try pinned(root, name, 262144) else { continue }
+        let .Ok(doc) = try std.json.decode<std.json.Value>(raw) else { continue }
+        let facts = DocFacts {}
+        for key in ["test_count","tests","torture_count","torture"] {
+            let .Ok(field) = try doc.get(key) else { continue }
+            let .Some(n) = field.as_u64() else { continue }
+            if key.starts_with("test") { facts.tests = .Some(n) } else { facts.torture = .Some(n) }
+        }
+        let cmd = doc.get("command") ?? (doc.get("name") ?? std.json.Value.Null)
+        facts.command = cmd.as_str() ?? ""
+        if (doc.get("flags") ?? std.json.Value.Null) is .List { items } {
+            for j in 0..items.len() {
+                let item = items[j]
+                let .Some(flag) = item.as_str() else { facts.flags.clear(); break }
+                if !flag.starts_with("--") { facts.flags.clear(); break }
+                facts.flags.push(move flag)
+            }
+        }
+        if facts.tests.is_some() || facts.torture.is_some() || !facts.flags.is_empty() { return facts }
+    }
+    DocFacts {}
+}
+
+priv fn doc_target(root: str, path: str, arg: str) -> bool needs { std.sys.Fs } {
+    let angle = arg.starts_with("<")
+    let start: u64 = if angle { 1 } else { 0 }
+    let end = std.bytes.find_byte3(arg, start, arg.len(), '#', '?', if angle { '>' } else { ' ' })
+    let name = arg[start..end].clone().replace("%20", " ")
+    if name.is_empty() || name.contains(":") || name.starts_with("/") { return true }
+    let parts: Vec<str> = []
+    let parent = std.path.parent(path) ?? ""
+    for part in "$parent/$name".split("/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." {
+            if parts.is_empty() { return false }
+            let _ = parts.pop() ?? ""
+        } else { parts.push(part.clone()) }
+    }
+    if parts.is_empty() { return true }
+    let rel = std.text.join(parts, "/")
+    // A denied lookup cannot prove the path missing. Never follow an escaping link.
+    let result = try bsafe.pinned.resolve_safe(bsafe.fence.FencePolicy {}, root, rel)
+    !(result is .Err(bsafe.pinned.PinnedError.NotFound))
+}
+
+priv fn doc_links(root: str, cfg: Config, path: str, line: u64, s: str, mut out: Report) needs { std.sys.Fs } {
+    let i: u64 = 0
+    let label = false
+    let code = false
+    while i < s.len() {
+        let ch = s.byte(i)
+        i += 1
+        if ch == '\\' { i += 1; continue }
+        if ch == 96 { code = !code; continue }
+        if code { continue }
+        if ch == '[' { label = true; continue }
+        if !label || ch != ']' { continue }
+        label = false
+        if i >= s.len() || s.byte(i) != '(' { continue }
+        i += 1
+        let start = i
+        let depth: u64 = 1
+        while i < s.len() && depth > 0 {
+            if s.byte(i) == '(' { depth += 1 }
+            if s.byte(i) == ')' { depth -= 1 }
+            i += 1
+        }
+        if depth != 0 { break }
+        let arg = s[start..i - 1].trim()
+        if !doc_target(root, path, arg) {
+            emit(mut out, cfg, path, line, "DOC_LINK", ("MEDIUM", "Missing relative Markdown target at byte $start"), arg, "")
+        }
+    }
+}
+
+priv fn doc_claims(facts: DocFacts, cfg: Config, path: str, line: u64, raw: str, mut out: Report) {
+    let s = raw.replace("*", "").replace("\u{60}", " ").replace("\t", " ").trim()
+    let words: Vec<str> = []
+    for w in s.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let command = false
+    let torture = has_word(s.lower(), "torture", true)
+    for i in 0..words.len() {
+        let w = words[i]
+        if is_one(w, ["&&", "||", "|", ";"]) { command = false }
+        if !facts.command.is_empty() && (w == facts.command || w == "./${facts.command}") { command = true }
+        if command && w.starts_with("--") && !facts.flags.is_empty() {
+            let end = std.bytes.find_byte3(w, 0, w.len(), '=', ',', '.')
+            let flag = w[0..end]
+            if flag.len() > 2 && !is_one(flag, ["--help","--version"]) && !facts.flags.contains(flag) {
+                emit(mut out, cfg, path, line, "DOC_FLAG", ("MEDIUM", "Undeclared command flag at word ${i + 1}"), flag, "")
+            }
+        }
+        let pair = w.split("/")
+        if pair.len() > 2 || !is_digit(w.byte(0)) { continue }
+        let parsed: Option<u64> = try std.num.parse_u64(pair[pair.len() - 1])
+        let .Some(count) = parsed else { continue }
+        let next = if i + 1 < words.len() { words[i + 1].lower() } else { "" }
+        let prev = if i > 0 { words[i - 1].lower() } else { "" }
+        let expected: Option<u64> = if torture && (next.starts_with("torture") || pair.len() == 2 || prev == "torture:") { facts.torture }
+            else if is_one(next, ["tests","tests.","tests,", "tests:"]) || prev == "tests:" { facts.tests } else { .None }
+        if expected is .Some(n) && count != n {
+            emit(mut out, cfg, path, line, "DOC_COUNT", ("MEDIUM", "Documented $count but manifest declares $n"), "$count/$n", "")
+        }
+    }
+}
+
+priv fn docs_scan(root: str, facts: DocFacts, cfg: Config, path: str, src: str, offset: u64, mut out: Report) needs { std.sys.Fs } {
+    let fence = ""
+    let line = offset
+    for s in src.lines() {
+        line += 1
+        let trim = s.trim()
+        if trim.starts_with("\u{60}\u{60}\u{60}") || trim.starts_with("~~~") {
+            if fence.is_empty() { fence = trim[0..3].clone() } else if trim.starts_with(fence) { fence = "" }
+            continue
+        }
+        if fence.is_empty() && s.contains("](") { doc_links(root, cfg, path, line, s, mut out) }
+        if facts.tests.is_some() || facts.torture.is_some() || !facts.flags.is_empty() {
+            doc_claims(facts, cfg, path, line, s, mut out)
+        }
+    }
+}

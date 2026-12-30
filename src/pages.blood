@@ -1,0 +1,133 @@
+namespace blint
+
+priv fn rules_for(pack: str) -> Vec<str> {
+    match pack {
+        "blood" => ["BLOOD_FN_LINES", "BLOOD_HOST", "BLOOD_STAT", "BLOOD_SILENT_CATCH", "TRAILING_WHITESPACE", "CRLF", "FINAL_NEWLINE"],
+        "docs" => ["DOC_LINK", "DOC_COUNT", "DOC_FLAG"],
+        "subprocess" => ["MISSING_TIMEOUT", "SHELL_TRUE", "FORMATTED_COMMAND", "PARSE_ERROR"],
+        "secrets" => ["SECRET_FILE", "HARDCODED_SECRET", "SECRET_REFERENCE"],
+        "shell-portable" => ["UNQUOTED_GLOB", "SED_IN_PLACE", "READLINK_F", "ERREXIT"],
+        "fail-open" => ["IGNORED_EXIT", "SILENT_EXCEPTION", "PARSE_ERROR"],
+        "review" => ["SIGNATURE_BREAK", "GUTTED_TEST", "REMOVED_ASSERTION", "SILENT_EXCEPTION", "SECRET_IN_DIFF", "PARSE_ERROR"],
+        _ => [],
+    }
+}
+
+priv fn list_ids(pack: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for name in ["blood","docs","subprocess","secrets","shell-portable","fail-open","review"] {
+        if pack != "" && pack != "all" && pack != name { continue }
+        for id in rules_for(name) { if !ids.contains(id) { ids.push(id.clone()) } }
+        if name == "blood" { ids.push("BLOOD_COMPILER") }
+    }
+    ids.push("UNSAFE_INPUT")
+    ids
+}
+
+priv fn known_rule(id: str) -> bool { list_ids("all").contains(id) }
+
+priv fn list_rules(opt: Options) -> str {
+    let ids = list_ids(opt.packName)
+    if opt.format == "json" { return "${std.json.encode(ids)}\n" }
+    let s = ""
+    for id in ids { s.push("$id  ${fix_hint(id)}\n") }
+    s
+}
+
+priv fn mark_rule(mut out: Report, id: str) {
+    if !out.rule_coverage.contains(id) { out.rule_coverage.push(id.clone()) }
+}
+
+priv fn mark_rules(mut out: Report, pack: str) {
+    for id in rules_for(pack) { mark_rule(mut out, id) }
+}
+
+// Keep five leaders without sorting the entire set of paths. Break ties by path.
+priv fn leaders(counts: Map<str,u64>) -> Vec<FileCount> {
+    let top: Vec<FileCount> = []
+    for (path, count) in counts.entries() {
+        if top.len() == 5 && count < top[4].count { continue }
+        let item = FileCount { path: path.clone(), count }
+        for i in 0..top.len() {
+            if item.count > top[i].count || item.count == top[i].count && item.path < top[i].path {
+                item = std.mem.replace(mut top[i], move item)
+            }
+        }
+        if top.len() < 5 { top.push(move item) }
+    }
+    top
+}
+
+priv fn detail_page(r: Report, opt: Options) -> Report {
+    let p = Report { base: r.base.clone(), files_reviewed: r.files_reviewed, elapsed_ms: r.elapsed_ms,
+        coverage: r.coverage.clone(), rule_coverage: r.rule_coverage.clone(),
+        active_total: r.findings.len(), warning_count: r.warnings.len(), edit_count: r.edits.len() }
+    let paths = Map.new<str,u64>()
+    let limit = if opt.all || opt.format == "sarif" && opt.limit == 0 && !opt.compact && opt.cursor == 0 { std.u64.MAX }
+        else if opt.compact { 0u64 } else if opt.limit > 0 { opt.limit } else { 25u64 }
+    let i: u64 = 0
+    // Prioritize receipts, including previews with many whitespace findings.
+    for edit in r.edits {
+        if i >= opt.cursor && i - opt.cursor < limit { p.edits.push(edit.clone()) }
+        i += 1
+    }
+    for hit in r.findings {
+        if !opt.rule.is_empty() && hit.rule != opt.rule { continue }
+        match hit.state {
+            "unchanged" => { p.counts.unchanged += 1 },
+            "pre_existing" => { p.counts.pre_existing += 1 },
+            _ => { p.counts.new += 1 },
+        }
+        p.by_rule.insert(hit.rule.clone(), (p.by_rule.get(hit.rule) ?? 0) + 1)
+        paths.insert(hit.path.clone(), (paths.get(hit.path) ?? 0) + 1)
+        if i >= opt.cursor && i - opt.cursor < limit { p.findings.push(hit.clone()) }
+        i += 1
+    }
+    p.total = i - p.edit_count
+    p.top_files = leaders(paths)
+    for hit in r.suppressed {
+        if !opt.rule.is_empty() && hit.rule != opt.rule { continue }
+        if i >= opt.cursor && i - opt.cursor < limit { p.suppressed.push(hit.clone()) }
+        i += 1
+        p.counts.suppressed += 1
+    }
+    for w in r.warnings {
+        if i >= opt.cursor && i - opt.cursor < limit { p.warnings.push(w.clone()) }
+        i += 1
+    }
+    p.truncated = opt.cursor > 0 || i > limit
+    if i > opt.cursor && i - opt.cursor > limit { p.next_cursor = .Some("${opt.cursor + limit}") }
+    p
+}
+
+priv fn present(report: Report, opt: Options) -> str {
+    let p = detail_page(report, opt)
+    if opt.format == "json" { return std.json.encode(p) }
+    if opt.format == "sarif" { return sarif(p) }
+    let s = ""
+    if !p.base.is_empty() { s.push("base ${p.base}, files reviewed ${p.files_reviewed}\n") }
+    for warning in p.warnings { s.push("WARNING $warning\n") }
+    let rules: Vec<str> = []
+    for (id, _) in p.by_rule.entries() { rules.push(id.clone()) }
+    rules.sort()
+    for rule in rules {
+        s.push("$rule (${p.by_rule.get(rule) ?? 0})\n")
+        for h in p.findings {
+            if h.rule == rule { s.push("  ${h.severity} ${display_path(h.path)}:${h.line} ${h.evidence}\n") }
+        }
+    }
+    for h in p.suppressed { s.push("SUPPRESSED ${h.rule} ${display_path(h.path)}:${h.line} reason=${h.reasonHash}\n") }
+    for edit in p.edits {
+        let action = if edit.preview { "PREVIEW" } else { "FIXED" }
+        s.push("$action ${display_path(edit.path)}:${edit.first}-${edit.last} -${edit.removed_bytes} +${edit.added_bytes} bytes\n")
+    }
+    if p.truncated || opt.compact {
+        for f in p.top_files { s.push("  ${f.count} in ${display_path(f.path)}\n") }
+        s.push("${p.warning_count} warnings, ${p.edit_count} edit ranges. Use --all or --rule ID")
+        if p.next_cursor is .Some(next) { s.push(" or --limit 25 --cursor $next") }
+        s.push("\n")
+    }
+    s.push("${p.total} findings, ${p.counts.suppressed} suppressed")
+    if p.total != p.active_total { s.push(" (${p.active_total} active across all rules)") }
+    s
+}

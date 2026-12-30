@@ -38,7 +38,7 @@ priv fn blood_examples() -> bool fails { NoAnswer } {
     let examples = "pub fn a() {\n $provider}\nfn b() { $provider}\npriv fn c() { $provider}\ntest \"ok\" { $provider}\n"
     let library = Report {}
     check_source(cfg, "src/lib.blood", examples, mut library)
-    if library.findings.len() != 2 || library.findings[0].line != 2 || !contains_rule(library, "BLOOD_HOST") { return false }
+    if library.findings.len() != 3 || library.findings[0].line != 2 || !contains_rule(library, "BLOOD_HOST") { return false }
     if !host_case("provide { std.sys.Stdio.Capture, std.sys.Host } { }", 1)? ||
        !host_case("provide { MyLayer(Cfg {}), std.sys.Host } { }", 1)? ||
        !host_case("provide { std } { let x = std.sys.Host }", 0)? { return false }
@@ -82,7 +82,7 @@ priv fn parallel_index() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proces
         if names != stock { return false }
     }
     let cfg = Config {}
-    let paths = sources(root, cfg)?
+    let paths = walk_paths(root, cfg)?.0
     if paths.len() != 35 || paths.contains(secret) { return false }
     let expected = ""
     for _ in 0..3 {

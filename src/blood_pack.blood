@@ -2,15 +2,56 @@ namespace blint
 
 // A small lexical pass, independent of the installed compiler. Only braces in
 // code count. A signature can contain several effect rows before its body.
-@derive(Copy)
 priv struct BloodScope {
     depth: u64 = 0, start: u64 = 0, body: bool = false, hidden: bool = false,
-    privateNext: bool = false, row: bool = false, provider: u64 = 0,
+    statStep: u64 = 0, statLine: u64 = 0, catchStep: u64 = 0, catchLine: u64 = 0,
+    row: bool = false, provider: u64 = 0,
     providerLine: u64 = 0, providerDepth: u64 = 0,
 }
 
+priv fn executable_name(name: str) -> bool {
+    let n = name.lower()
+    is_one(n, ["bin", "exe", "binary", "executable", "shim", "program", "tool"]) ||
+        n.contains("shim") || n.contains("binary") || n.contains("executable") ||
+        n.starts_with("binpath") || n.starts_with("bin_path") || n.ends_with("_bin") ||
+        n.contains("/bin/") || n.starts_with("bin/") || n.ends_with(".exe")
+}
+
+// Match only complete token sequences. A named handler, a call or a propagated
+// error is not evidence that a wildcard silently swallowed the failure.
+priv fn blood_patterns(mut st: BloodScope, word: str, line: u64, cfg: Config, path: str, mut out: Report) {
+    let stat = ["std", ".", "sys", ".", "Fs", ".", "stat", "("]
+    if st.statStep == stat.len() {
+        if executable_name(word) {
+            emit(mut out, cfg, path, st.statLine, "BLOOD_STAT", ("MEDIUM", "Plain stat on an executable or shim"), "stat", "")
+        }
+        st.statStep = 0
+    }
+    if word == "std" { st.statStep = 1; st.statLine = line }
+    else if word == stat[st.statStep] { st.statStep += 1 }
+    else { st.statStep = 0 }
+    let head = ["catch", "{", "_", "=", ">"]
+    if word == "catch" { st.catchStep = 1; st.catchLine = line }
+    else if st.catchStep < head.len() {
+        if word == head[st.catchStep] { st.catchStep += 1 } else { st.catchStep = 0 }
+    } else if st.catchStep == 5 && word == "{" { st.catchStep = 6 }
+    else if st.catchStep == 5 && word == "(" { st.catchStep = 7 }
+    else if st.catchStep == 5 && word == "." { st.catchStep = 8 }
+    else if st.catchStep == 5 && is_one(word, ["false","true","0","return","continue","empty_string"]) ||
+            st.catchStep == 6 && word == "}" || st.catchStep == 7 && word == ")" ||
+            st.catchStep == 8 && word == "None" { st.catchStep = 9 }
+    else {
+        if st.catchStep == 9 && is_one(word, [",","}"]) {
+            emit(mut out, cfg, path, st.catchLine, "BLOOD_SILENT_CATCH", ("HIGH", "silent_catch discards a wildcard failure"), "catch", "")
+        }
+        st.catchStep = 0
+    }
+}
+
 priv fn blood_token(mut st: BloodScope, word: str, line: u64, cfg: Config, path: str, mut out: Report) {
-    if st.body && !st.hidden && path != "main.blood" && !path.ends_with("/main.blood") {
+    blood_patterns(mut st, word, line, cfg, path, mut out)
+    if st.depth == 0 && word == "test" { st.hidden = true }
+    if !st.hidden && path != "main.blood" && !path.ends_with("/main.blood") {
         // Braces take precedence over partial paths. Only match at the list's outer level.
         if word == "{" && st.provider > 0 {
             st.providerDepth += 1
@@ -23,7 +64,7 @@ priv fn blood_token(mut st: BloodScope, word: str, line: u64, cfg: Config, path:
             else { st.provider = 0 }
         } else if st.providerDepth == 1 {
             if st.provider == 6 && word == "Host" {
-                emit(mut out, cfg, path, st.providerLine, "BLOOD_HOST", ("HIGH", "Exported function provides std.sys.Host"), "provide", "")
+                emit(mut out, cfg, path, st.providerLine, "BLOOD_HOST", ("HIGH", "std.sys.Host provided outside main.blood or a test"), "provide", "")
             }
             if word == "std" { st.provider = 3 }
             else if st.provider == 3 && word == "." { st.provider = 4 }
@@ -37,19 +78,19 @@ priv fn blood_token(mut st: BloodScope, word: str, line: u64, cfg: Config, path:
         st.depth += 1
     } else if word == "}" && st.depth > 0 {
         st.depth -= 1
+        if st.depth == 0 { st.hidden = false }
         if st.depth == 0 && st.body {
             let count = line - st.start + 1
-            if count > cfg.maxFnLines {
-                emit(mut out, cfg, path, st.start, "BLOOD_FN_LINES", ("HIGH", "Function exceeds the configured line limit"), "$count", "")
+            if count > cfg.maxFnLines || count > 500 {
+                let level = if count > 500 { "HIGH" } else { "MEDIUM" }
+                emit(mut out, cfg, path, st.start, "BLOOD_FN_LINES", (level, "$count lines inclusive (warning above ${cfg.maxFnLines}, error above 500)"), "$count", "")
             }
             st = BloodScope {}
         }
     } else if st.depth == 0 && word == "fn" && st.start == 0 {
         st.start = line
-        st.hidden = st.privateNext
     } else if st.depth == 0 && word == ";" { st = BloodScope {} }
     st.row = word == "needs" || word == "fails" || word == "from"
-    st.privateNext = word == "priv"
 }
 
 @derive(Copy)
@@ -105,6 +146,13 @@ priv fn skip_blood(mut lex: BloodLex, s: str, i: u64) -> u64 {
 priv fn blood_line(mut lex: BloodLex, mut scope: BloodScope, s: str, line: u64, cfg: Config, path: str, mut out: Report) {
     let i: u64 = 0
     while i < s.len() {
+        if lex.comment == 0 && lex.strings.is_empty() && s.byte(i) == '"' && !path.is_empty() {
+            if scope.statStep == 8 || scope.catchStep == 5 {
+                let end = std.bytes.find_byte(s, i + 1, s.len(), '"')
+                let value = if end == i + 1 { "empty_string" } else { s[i + 1..end].clone() }
+                blood_patterns(mut scope, value, line, cfg, path, mut out)
+            }
+        }
         let next = skip_blood(mut lex, s, i)
         if next > i { i = next; continue }
         let a = i

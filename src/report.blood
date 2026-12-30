@@ -3,11 +3,22 @@ namespace blint
 @derive(std.Json)
 struct Finding {
     rule: str, severity: str, path: str, line: u64, evidence: str,
-    fingerprint: str, reasonHash: str = "",
+    fingerprint: str, reasonHash: str = "", state: str = "new",
 }
 @derive(std.Json)
+struct Edit { path: str, first: u64, last: u64, removed_bytes: u64, added_bytes: u64, preview: bool }
+@derive(std.Json)
+struct FileCount { path: str, count: u64 }
+@derive(std.Json, Copy)
+struct Split { new: u64 = 0, pre_existing: u64 = 0, unchanged: u64 = 0, suppressed: u64 = 0 }
+@derive(std.Json)
 struct Report { findings: Vec<Finding> = [], suppressed: Vec<Finding> = [], warnings: Vec<str> = [],
-    base: str = "", files_reviewed: u64 = 0 }
+    base: str = "", files_reviewed: u64 = 0,
+    coverage: bsafe.coverage.ScopeCoverage = bsafe.coverage.ScopeCoverage { requested_scope: "checkout", effective_scope: "checkout", scanned: 0 },
+    elapsed_ms: u64 = 0, rule_coverage: Vec<str> = [], edits: Vec<Edit> = [],
+    active_total: u64 = 0, total: u64 = 0, warning_count: u64 = 0, edit_count: u64 = 0, counts: Split = Split {},
+    by_rule: Map<str,u64> = Map.new(), top_files: Vec<FileCount> = [],
+    truncated: bool = false, next_cursor: Option<str> = .None }
 
 priv fn display_path(path: str) -> str {
     path.replace("\n", "%0A").replace("\r", "%0D").replace("\t", "%09")
@@ -26,6 +37,12 @@ priv fn fix_hint(rule: str) -> str {
         "MISSING_TIMEOUT" => "Set a finite timeout and handle expiry.",
         "SECRET_FILE" | "SECRET_IN_DIFF" | "HARDCODED_SECRET" | "SECRET_REFERENCE" => "Remove sensitive material and use a managed reference.",
         "BLOOD_FN_LINES" => "Extract a smaller helper.",
+        "DOC_LINK" => "Correct the relative path or restore the target file.",
+        "DOC_COUNT" => "Update the documented total to match the manifest.",
+        "DOC_FLAG" => "Replace the obsolete flag with a declared command option.",
+        "BLOOD_COMPILER" => "Run blood lint in the package and resolve this diagnostic.",
+        "BLOOD_STAT" => "Use std.sys.Fs.stat_follow_os for executable paths.",
+        "BLOOD_SILENT_CATCH" => "Propagate the failure or report it explicitly.",
         "BLOOD_HOST" => "Declare the required services and provide Host in main or a test.",
         "TRAILING_WHITESPACE" | "CRLF" | "FINAL_NEWLINE" => "Use blint check --fix for whitespace outside literals.",
         "PARSE_ERROR" => "Check syntax and supply the complete source.",
@@ -44,6 +61,7 @@ priv fn emit(mut report: Report, cfg: Config, path: str, line: u64, rule: str,
         rule: rule.clone(), severity: move severity, path: move safe, line: std.num.max(1u64, line),
         evidence: bsafe.redact.redact("$message Fix: ${fix_hint(rule)}"),
         fingerprint: digest([path, rule, anchor]),
+        state: if hidden { "suppressed" } else { "new" },
         reasonHash: if hidden { short_hash(reason.trim()) } else { "" },
     }
     if hidden { report.suppressed.push(move hit) } else { report.findings.push(move hit) }
@@ -64,7 +82,7 @@ priv fn uri(path: [u8]) -> str {
 }
 
 priv fn sarif(report: Report) -> str {
-    let s = r#"{"version":"2.1.0","$schema":"https://json.schemastore.org/sarif-2.1.0.json","runs":[{"tool":{"driver":{"name":"blint","semanticVersion":"2.6.0"}},"results":["#
+    let s = r#"{"version":"2.1.0","$schema":"https://json.schemastore.org/sarif-2.1.0.json","runs":[{"tool":{"driver":{"name":"blint","semanticVersion":"2.7.0"}},"results":["#
     let first = true
     for hit in report.findings {
         if !first { s.push(",") }
@@ -77,33 +95,10 @@ priv fn sarif(report: Report) -> str {
         s.push("\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":$file},\"region\":{\"startLine\":${hit.line}}}}],")
         s.push("\"partialFingerprints\":{\"blint/v2\":\"${hit.fingerprint}\"},\"properties\":{\"severity\":\"${hit.severity}\"}}")
     }
-    s.push("],\"properties\":{\"warnings\":${std.json.encode(report.warnings)},\"suppressed\":${std.json.encode(report.suppressed)}}}]}")
+    s.push("],\"properties\":{\"total\":${report.total},\"truncated\":${report.truncated},\"edits\":${std.json.encode(report.edits)},\"warnings\":${std.json.encode(report.warnings)},\"suppressed\":${std.json.encode(report.suppressed)}}}]}")
     s
 }
 
 priv fn render(report: Report, format: str) -> str {
-    if format == "json" {
-        if !report.base.is_empty() { return std.json.encode(report) }
-        // Keep the check schema independent of Git review metadata.
-        return "{\"findings\":${std.json.encode(report.findings)},\"suppressed\":${std.json.encode(report.suppressed)},\"warnings\":${std.json.encode(report.warnings)}}"
-    }
-    if format == "sarif" { return sarif(report) }
-    let s = ""
-    if !report.base.is_empty() { s.push("base ${report.base}, files reviewed ${report.files_reviewed}\n") }
-    for warning in report.warnings { s.push("WARNING $warning\n") }
-    let order: Vec<str> = []
-    let counts = Map.new<str,u64>()
-    for h in report.findings {
-        if !counts.contains(h.rule) { order.push(h.rule.clone()) }
-        counts.insert(h.rule.clone(), (counts.get(h.rule) ?? 0) + 1)
-    }
-    for rule in order {
-        s.push("$rule (${counts.get(rule) ?? 0})\n")
-        for h in report.findings {
-            if h.rule == rule { s.push("  ${h.severity} ${display_path(h.path)}:${h.line} ${h.evidence}\n") }
-        }
-    }
-    for h in report.suppressed { s.push("SUPPRESSED ${h.rule} ${display_path(h.path)}:${h.line} reason=${h.reasonHash}\n") }
-    s.push("${report.findings.len()} findings, ${report.suppressed.len()} suppressed")
-    s
+    present(report, Options { format: format.clone() })
 }

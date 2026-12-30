@@ -1,0 +1,68 @@
+namespace blint
+
+// Retain the diagnostic code and location, never compiler snippets or literals.
+priv fn lint_code(s: str) -> str {
+    let a = find(s, 0, "lint[")
+    if a != NOPOS {
+        let b = std.bytes.find_byte(s, a + 5, s.len(), ']')
+        if b < s.len() && b > a + 5 && b - a <= 69 {
+            let code = s[a + 5..b]
+            for i in 0..code.len() { if !is_ident_cont(code.byte(i)) { return "advice" } }
+            return code.clone()
+        }
+    }
+    for name in ["unused_needs", "unused_fails", "moved_read_param", "silent_catch"] {
+        if has_word(s, name, true) { return name.clone() }
+    }
+    "advice"
+}
+
+priv fn compiler_lines(raw: str, cfg: Config, mut out: Report) {
+    for row in raw.lines() {
+        let s = row.trim()
+        let at = find(s, 0, ": ")
+        let msg = if at == NOPOS || s.starts_with("advice:") { s.clone() } else { s[at + 2..s.len()].trim() }
+        if !starts_with_any(msg, ["advice:", "advice lint[", "warning lint[", "error lint[", "unused_needs",
+                 "unused_fails", "moved_read_param", "silent_catch"]) && !s.starts_with("advice lint[") { continue }
+        let path = "package.blood"
+        let line: u64 = 1
+        if at != NOPOS {
+            let parts = s[0..at].clone().split(":")
+            if parts.len() >= 2 && parts[0].ends_with(".blood") && !parts[0].starts_with("/") {
+                path = parts[0].clone()
+                line = std.num.parse_u64(parts[1]) ?? 1
+            }
+        }
+        let code = lint_code(s)
+        emit(mut out, cfg, path, line, "BLOOD_COMPILER", ("HIGH", "blood lint: $code"), "$code/$line", "")
+    }
+}
+
+priv fn compiler_lint(opt: Options, cfg: Config, mut out: Report) needs { std.sys.Fs, std.sys.Process } fails { NoAnswer } {
+    if opt.noCompiler || !enabled(cfg, "blood") { return }
+    let manifest = std.path.join(opt.repo, "package.blood")
+    let st = std.sys.Fs.stat(manifest) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => fail refuse(),
+    }
+    if !(st.kind is .File) { fail refuse() }
+    let cmd = std.sys.command("blood")
+    cmd.args = ["lint", "--no-color"]
+    cmd.cwd = opt.repo.clone()
+    cmd.timeout_ns = 60000000000
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            out.warnings.push("blood unavailable on PATH. Only static Blood checks ran.")
+            out.coverage.partial_reason = .Some("compiler unavailable")
+            return
+        },
+        _ => fail NoAnswer { why: "blood lint could not run or timed out" },
+    }
+    out.rule_coverage.push("BLOOD_COMPILER")
+    let before = out.findings.len()
+    compiler_lines(result.stdout, cfg, mut out)
+    compiler_lines(result.stderr, cfg, mut out)
+    if result.status != (std.sys.Exit.Code { code: 0 }) && before == out.findings.len() {
+        emit(mut out, cfg, "package.blood", 1, "BLOOD_COMPILER", ("HIGH", "blood lint failed"), "failed", "")
+    }
+}

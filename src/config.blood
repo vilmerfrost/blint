@@ -1,6 +1,6 @@
 namespace blint
 
-const PACKS: [str; 5] = ["blood", "subprocess", "secrets", "shell-portable", "fail-open"]
+const PACKS: [str; 6] = ["docs", "blood", "subprocess", "secrets", "shell-portable", "fail-open"]
 struct Config {
     fence: bsafe.fence.CompiledFence = bsafe.fence.CompiledFence.new(bsafe.fence.FencePolicy {}),
     maxFnLines: u64 = 450,
@@ -85,10 +85,7 @@ priv fn config(text: str) -> Config fails { NoAnswer } {
             let .Table { entries: rules } = e.value else { fail invalid() }
             for rule in rules {
                 let .Str { v } = rule.value else { fail invalid() }
-                if !is_one(rule.key, ["SIGNATURE_BREAK", "GUTTED_TEST", "REMOVED_ASSERTION", "SILENT_EXCEPTION", "SECRET_IN_DIFF",
-                    "MISSING_TIMEOUT", "SHELL_TRUE", "FORMATTED_COMMAND", "IGNORED_EXIT", "SECRET_FILE", "SECRET_REFERENCE",
-                    "HARDCODED_SECRET", "UNQUOTED_GLOB", "SED_IN_PLACE", "READLINK_F", "ERREXIT", "PARSE_ERROR", "UNSAFE_INPUT",
-                    "BLOOD_FN_LINES", "BLOOD_HOST", "TRAILING_WHITESPACE", "CRLF", "FINAL_NEWLINE"]) { fail invalid() }
+                if !known_rule(rule.key) { fail invalid() }
                 if !is_one(v, ["CRITICAL", "HIGH", "MEDIUM", "LOW"]) { fail invalid() }
                 cfg.severity.insert(rule.key.clone(), v.clone())
             }

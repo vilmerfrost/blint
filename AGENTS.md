@@ -1,4 +1,21 @@
-# blint v2.6.0
+# blint v2.7.0
+
+Torture cases 38–42 require bounded text and JSON, compiler advice, docs,
+ScopeCoverage and edit receipts. Run them with blood on PATH. The default
+page has 25 details. Keep --compact, --limit, --cursor, --rule and --all
+independent of the exit status. Keep edit ranges ahead of findings in pages.
+Use --json for coverage, elapsed_ms, rule_coverage and state counts.
+
+Check docs links against the checkout and counts and flags against declared
+metadata. Review includes changed docs. Explicit review --pack blood and
+check with Blood enabled run blood lint in --repo unless --no-compiler-lint
+is set. Exit-zero advice is a finding. Keep compiler snippets out of output.
+Count physical lines from the top-level fn to its closing brace inclusive.
+Warn above 450 and error above 500. Check private functions too. Only
+main.blood and tests may provide std.sys.Host. Keep the executable stat
+and wildcard catch checks lexical. Use blint rules to see rule IDs.
+The fix command aliases check --fix. Keep receipt paths redacted and show
+line ranges and byte deltas in preview and after publication.
 
 Torture cases 34–37 compare the shell glob cursor with membership checks,
 exercise Blood scopes, compare bgit with stock Git and verify atomic fixes.
@@ -36,7 +53,7 @@ Build with Blood 0.0.28. Check `blint --version`, `blint check --help` and `blin
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v8 to refresh older Blood Host findings. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v9 for the new Blood rules. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 ## Rule 1
 
@@ -64,6 +81,6 @@ check the function sizes. Run the following in this checkout before committing.
     ./blint torture-check --all
     bsynth scan --repo . --json
 
-Require zero lint findings, 37/37 torture passes and zero hazards. Review must
+Require zero lint findings, 42/42 torture passes and zero hazards. Review must
 read policy from the base and always scan changed lines for credentials,
 including excluded paths.

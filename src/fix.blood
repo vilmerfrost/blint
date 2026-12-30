@@ -48,3 +48,33 @@ priv fn fix_blood(cfg: Config, text: str) -> str {
     let out = Report {}
     blood_scan(cfg, "", text, mut out)
 }
+
+// Whitespace fixes never add or remove a logical line. Compare including
+// terminators, then coalesce adjacent changes without disclosing source text.
+priv fn receipts(path: str, before: str, after: str, preview: bool) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    let line: u64 = 0
+    while a < before.len() {
+        let start = a
+        let dest = b
+        let _ = std.bytes.next_line(before, mut a)
+        let _ = std.bytes.next_line(after, mut b)
+        line += 1
+        let same: u64 = 0
+        while start + same < a && dest + same < b && before.byte(start + same) == after.byte(dest + same) { same += 1 }
+        if start + same == a && dest + same == b { continue }
+        let suffix: u64 = 0
+        if before.byte(a - 1) == '\n' && after.byte(b - 1) == '\n' { suffix = 1 }
+        let n = edits.len()
+        if n == 0 || edits[n - 1].last + 1 != line {
+            edits.push(Edit { path: bsafe.redact.redact(path), first: line, last: line, removed_bytes: 0, added_bytes: 0, preview })
+        }
+        let idx = edits.len() - 1
+        edits[idx].last = line
+        edits[idx].removed_bytes += a - start - same - suffix
+        edits[idx].added_bytes += b - dest - same - suffix
+    }
+    edits
+}

@@ -1,0 +1,167 @@
+namespace blint
+
+priv fn bounded_output() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks, std.sys.Stdio }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-output")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let src = ""
+    for _ in 0..4000 { src.push("cat *.txt\n") }
+    bsafe.fixture.write_fixture_tree(tmp.path(), [("many.sh", move src), ("one.sh", "readlink -f x\n")])?
+    let opt = Options { repo: tmp.path() }
+    let report = check_repo(opt, Config { packs: ["shell-portable"] }, "")?
+    if report.findings.len() != 4001 { return false }
+    for format in ["text", "json"] {
+        opt.format = format.clone()
+        opt.all = true
+        let full = present(report, opt).len() + 1
+        opt.all = false
+        let bounded = present(report, opt).len() + 1
+        std.sys.Stdio.write_out("stdout $format $full -> $bounded bytes\n")?
+        if bounded * 5 > full { return false }
+    }
+    let page = detail_page(report, options(["check","--rule","UNQUOTED_GLOB","--limit","3","--cursor","3997"])?)
+    let compact = detail_page(report, Options { compact: true })
+    compact.total == 4001 && compact.findings.is_empty() && compact.truncated &&
+        compact.top_files[0].count == 4000 && (compact.by_rule.get("READLINK_F") ?? 0) == 1 &&
+        page.total == 4000 && page.findings.len() == 3 && page.findings[0].line == 3998 && page.next_cursor.is_none()
+}
+
+priv fn compiler_case() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-advice")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.blood", "Package { name: \"sample\" }\n"),
+        ("src/sample.blood", "namespace sample\npub fn extra() needs { std.sys.Fs } fails { std.Malformed } {}\n"),
+    ])?
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root.clone()
+    cmd.args = ["lint"]
+    cmd.timeout_ns = 60000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) || !(result.stderr.contains("unused_needs") || result.stdout.contains("unused_needs")) { return false }
+    provide { std.sys.Stdio.Capture } {
+        if run(["check","--pack","blood","--repo",root.clone(),"--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("unused_needs") || !raw.contains("unused_fails") || !raw.contains("src/sample.blood") { return false }
+        if run(["check","--repo",root.clone(),"--pack","blood","--no-compiler-lint"])? != 0 { return false }
+        std.sys.Stdio.Capture.feed("")
+        run(["review","--diff","-","--repo",root.clone(),"--pack","blood"])? == 1
+    }
+}
+
+priv fn docs_case() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-links")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("manifest.json", r#"{"command":"demo","flags":["--new"],"test_count":8,"torture_count":7}"#),
+        ("ok.md", "ok\n"),
+        ("docs/start.md", "[ok](../ok.md#x) [web](https://example.org)\n[bad](gone.md)\n6 tests\n6/6 torture\ndemo --old\ndemo --new\n\u{60}[sample](missing)\u{60}\n"),
+    ])?
+    let r = check_repo(Options { repo: root.clone() }, Config { packs: ["docs"] }, "")?
+    if r.findings.len() != 4 || r.findings[0].line != 2 || !contains_rule(r, "DOC_LINK") ||
+        !contains_rule(r, "DOC_COUNT") || !contains_rule(r, "DOC_FLAG") { return false }
+    let patch = "--- a/change.md\n+++ b/change.md\n@@ -8 +8 @@\n-old\n+[missing](gone.md)\n"
+    let diff = review(Options { repo: root.clone(), diff: "-", patch_text: patch })?
+    diff.findings.len() == 1 && diff.findings[0].line == 8 && contains_rule(diff, "DOC_LINK")
+}
+
+priv fn scope_case() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-scope")?
+    defer std.r#test.TempDir.close(move tmp)?
+    bsafe.fixture.write_fixture_tree(tmp.path(), [
+        ("ignored.md", "ignored\n"), ("raw.blood", "\u{0}"), ("a.blood", "fn a() {}\n")
+    ])?
+    let opt = Options { repo: tmp.path(), format: "json" }
+    let r = check_repo(opt, Config { packs: ["blood"] }, "")?
+    let .Ok(page) = try std.json.decode<Report>(present(r, opt)) else { return false }
+    page.coverage.scanned == 1 && page.coverage.excluded == 1 && page.coverage.omitted == 1 &&
+        page.coverage.partial_reason.is_some() && page.rule_coverage.contains("BLOOD_HOST") &&
+        !page.rule_coverage.contains("BLOOD_COMPILER")
+}
+
+priv fn receipt_case() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-receipt")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let path = tmp.join("a.blood")?
+    let dirty = "fn a() {  \r\n\n}"
+    bsafe.fixture.write_fixture_text(path, dirty)?
+    let opt = options(["fix", "--repo", tmp.path(), "--dry-run"])?
+    let preview = check_repo(opt, Config {}, "")?
+    if preview.edits.len() != 2 || !preview.edits[0].preview || preview.edits[0].removed_bytes != 3 ||
+       preview.edits[1].added_bytes != 1 || lossy(std.sys.Fs.read(path)?) != dirty { return false }
+    opt.preview = false
+    let result = check_repo(opt, Config {}, "")?
+    result.findings.is_empty() && result.edits.len() == 2 && !result.edits[0].preview &&
+        present(result, opt).contains("FIXED a.blood:3-3") && lossy(std.sys.Fs.read(path)?) == "fn a() {\n\n}\n"
+}
+
+test "Blood thresholds, lexical exclusions, path and handler evidence" {
+    let cfg = Config { packs: ["blood"] }
+    for n in [450u64, 451u64, 500u64, 501u64] {
+        let source = "priv fn x() {\n"
+        for _ in 0..n - 2 { source.push("// }\n") }
+        let result = Report {}
+        check_source(cfg, "lib.blood", "$source}\n", mut result)
+        if n == 450 { assert result.findings.is_empty() }
+        else { assert result.findings.len() == 1 && result.findings[0].severity == if n > 500 { "HIGH" } else { "MEDIUM" } }
+    }
+    let r = Report {}
+    check_source(cfg, "lib.blood", "fn run() {\nstd.sys.Fs.stat(shim_path)\nstd.sys.Fs.stat(\"/usr/bin/tool\")\nstd.sys.Fs.stat(file)\ntry work() catch {\n _ => {},\n}\ntry work() catch { _ => fail refuse() }\n// catch { _ => false }\n}\n", mut r)
+    assert r.findings.len() == 3 && contains_rule(r, "BLOOD_STAT") && contains_rule(r, "BLOOD_SILENT_CATCH")
+}
+
+test "compiler text formats omit diagnostic source" {
+    let r = Report {}
+    compiler_lines("advice: moved_read_param\nsrc/x.blood:8:2: advice lint[silent_catch] (x): hidden\n", Config {}, mut r)
+    assert r.findings.len() == 2 && r.findings[1].line == 8
+    assert !present(r, Options {}).contains("hidden")
+}
+
+test "docs, scope and line receipts" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        assert docs_case()?
+        assert scope_case()?
+        assert receipt_case()?
+    }
+}
+
+test "paging preserves summary, receipt priority and exit inputs" {
+    let report = Report {}
+    let cfg = Config {}
+    for i in 1..=30 {
+        emit(mut report, cfg, "file.blood", i, "TRAILING_WHITESPACE", ("LOW","Space"), "$i", "")
+    }
+    emit(mut report, cfg, "file.sh", 1, "READLINK_F", ("MEDIUM","Portability"), "readlink", "explicit waiver")
+    report.edits = receipts("file.blood", "a  \nb\nc  \n", "a\nb\nc\n", true)
+    report.findings[0].state = "unchanged"
+    report.findings[1].state = "pre_existing"
+    let page = detail_page(report, Options {})
+    assert page.edits.len() == 2 && page.findings.len() == 23 && page.counts.new == 28
+    assert page.counts.pre_existing == 1 && page.counts.unchanged == 1 && page.counts.suppressed == 1
+    assert (page.next_cursor ?? "") == "25"
+    let tail = detail_page(report, Options { cursor: 25 })
+    assert tail.findings[0].line == 24 && tail.findings.len() == 7 && tail.suppressed.len() == 1
+    let subset = detail_page(report, Options { rule: "READLINK_F" })
+    assert subset.total == 0 && subset.active_total == 30
+    assert (try options(["check","--limit","5","--all"])).is_err()
+    for args in [["check","--cursor","-1"],["check","--limit","0"],["fix","--all","--compact"],
+                 ["review","--rule","bogus"]] {
+        assert (try options(args)).is_err()
+    }
+}

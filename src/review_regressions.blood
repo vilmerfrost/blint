@@ -1,5 +1,11 @@
 namespace blint
 
+priv fn same_output(raw: str, expected: Report) -> bool {
+    let .Ok(actual) = try std.json.decode<Report>(raw) else { return false }
+    actual.elapsed_ms = 0
+    std.json.encode(actual) == render(expected, "json")
+}
+
 priv fn long_chains(count: u64) -> bool {
     let dispatch = "if a:\n    pass\n"
     let ternary = "x = "
@@ -166,7 +172,7 @@ priv fn branch_review() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process
     review_base(root, "")? == tip && review_base(root, "main")? == base
 }
 
-priv fn subdir_review() -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+priv fn subdir_review() -> bool needs { std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
     let tmp = std.r#test.TempDir.with_prefix("blint-sub")?
     defer std.r#test.TempDir.close(move tmp)?
     let root = tmp.path()
@@ -193,11 +199,11 @@ priv fn subdir_review() -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs
     if review_base(root, "")? != tip || changed.files_reviewed != 1 { return false }
     provide { std.sys.Stdio.Capture } {
         if run(["review", "--repo", sub.clone(), "--format", "json"])? != 1 { return false }
-        (std.sys.Stdio.Capture.stdout_text() ?? "").trim() == render(changed, "json")
+        same_output(std.sys.Stdio.Capture.stdout_text() ?? "", changed)
     }
 }
 
-priv fn cli_diagnostics() -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+priv fn cli_diagnostics() -> bool needs { std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
     for (command, flag) in [("check", "--pack"), ("check", "--format"), ("review", "--cache-dir"), ("check", "--diff")] {
         let result = try options([command.clone(), flag.clone(), "typo"])
         let .Err(NoAnswer { why }) = result else { return false }
@@ -213,7 +219,7 @@ priv fn cli_diagnostics() -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.
     true
 }
 
-priv fn lossy_patch_and_walk() -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+priv fn lossy_patch_and_walk() -> bool needs { std.sys.Clock, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
     let tmp = std.r#test.TempDir.with_prefix("blint-input")?
     defer std.r#test.TempDir.close(move tmp)?
     let patch = b"--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1 @@\n+text\xff\n"
@@ -222,7 +228,7 @@ priv fn lossy_patch_and_walk() -> bool needs { std.os.Libc, std.tasks.Tasks, std
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed(patch)
         if run(["review", "--repo", tmp.path(), "--diff", "-", "--format", "json"])? != 0 { return false }
-        if (std.sys.Stdio.Capture.stdout_text() ?? "").trim() != render(file, "json") { return false }
+        if !same_output(std.sys.Stdio.Capture.stdout_text() ?? "", file) { return false }
     }
     let cfg = config("exclude = ['vendor/**', '**/target/**', 'docs/*']")?
     if !excluded_tree(cfg, "vendor") || !excluded_tree(cfg, "src/target") || excluded_tree(cfg, "docs") { return false }
@@ -230,7 +236,7 @@ priv fn lossy_patch_and_walk() -> bool needs { std.os.Libc, std.tasks.Tasks, std
     std.sys.Fs.make_dir_all(tmp.join("docs/sub")?)?
     std.sys.Fs.write_atomic(tmp.join("vendor/sub/x.ts")?, "")?
     std.sys.Fs.write_atomic(tmp.join("docs/sub/x.ts")?, "")?
-    let paths = sources(tmp.path(), cfg)?
+    let paths = walk_paths(tmp.path(), cfg)?.0
     paths.len() == 2 && paths.contains("docs/sub/x.ts")
 }
 
