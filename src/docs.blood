@@ -55,19 +55,41 @@ priv fn doc_target(root: str, path: str, arg: str) -> bool needs { std.sys.Fs } 
     !(result is .Err(bsafe.pinned.PinnedError.NotFound))
 }
 
+priv fn doc_run_end(s: str, start: u64) -> u64 {
+    let end = start + 1
+    while end < s.len() && s.byte(end) == s.byte(start) { end += 1 }
+    end
+}
+
 priv fn doc_links(root: str, cfg: Config, path: str, line: u64, s: str, mut out: Report) needs { std.sys.Fs } {
-    let i: u64 = 0
-    let label = false
-    let code = false
+    // An unmatched run is literal. Index the last run of each width so we
+    // can tell whether a closer exists without rescanning the rest of the line.
+    let last = Map.new<u64, u64>()
+    let i = std.bytes.find_byte(s, 0, s.len(), 96)
+    while i < s.len() {
+        let end = doc_run_end(s, i)
+        last.insert(end - i, end)
+        i = std.bytes.find_byte(s, end, s.len(), 96)
+    }
+    i = 0
+    let labels: u64 = 0
+    let code: u64 = 0
     while i < s.len() {
         let ch = s.byte(i)
+        if ch == 96 {
+            let end = doc_run_end(s, i)
+            let width = end - i
+            if code == width { code = 0 }
+            else if code == 0 && (last.get(width) ?? 0) > end { code = width }
+            i = end
+            continue
+        }
         i += 1
+        if code != 0 { continue }
         if ch == '\\' { i += 1; continue }
-        if ch == 96 { code = !code; continue }
-        if code { continue }
-        if ch == '[' { label = true; continue }
-        if !label || ch != ']' { continue }
-        label = false
+        if ch == '[' { labels += 1; continue }
+        if labels == 0 || ch != ']' { continue }
+        labels -= 1
         if i >= s.len() || s.byte(i) != '(' { continue }
         i += 1
         let start = i
@@ -122,9 +144,18 @@ priv fn docs_scan(root: str, facts: DocFacts, cfg: Config, path: str, src: str, 
     for s in src.lines() {
         line += 1
         let trim = s.trim()
-        if trim.starts_with("\u{60}\u{60}\u{60}") || trim.starts_with("~~~") {
-            if fence.is_empty() { fence = trim[0..3].clone() } else if trim.starts_with(fence) { fence = "" }
-            continue
+        if trim.starts_with("```") || trim.starts_with("~~~") {
+            let end = doc_run_end(trim, 0)
+            let rest = trim[end..trim.len()]
+            if !fence.is_empty() {
+                if trim.starts_with(fence) && rest.trim().is_empty() { fence = "" }
+                continue
+            }
+            // A backtick fence cannot have backticks in its info string.
+            if trim.starts_with("~~~") || !rest.contains("`") {
+                fence = trim[0..end].clone()
+                continue
+            }
         }
         if fence.is_empty() && s.contains("](") { doc_links(root, cfg, path, line, s, mut out) }
         if facts.tests.is_some() || facts.torture.is_some() || !facts.flags.is_empty() {

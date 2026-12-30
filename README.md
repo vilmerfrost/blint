@@ -231,9 +231,12 @@ Run `blint check --repo . --pack docs` for Markdown, including README,
 AGENTS and CLAUDE. Review checks added Markdown lines by default. Each
 finding gives the file, line and a suggested fix. Link checks resolve
 inline relative links from the document directory, including parent
-directories inside the checkout. They ignore fragments, external URLs,
-absolute paths, inline code and fenced examples. Reference definitions,
-multiline links and other advanced Markdown syntax are outside this check.
+directories inside the checkout. For a linked badge, the checker verifies
+the image path and the outer link independently. It skips external URLs,
+absolute paths, fragments, fenced examples and single-line code spans.
+A code span closes on a run of exactly as many backticks as opened it.
+Reference definitions, multiline links and other advanced Markdown syntax
+are outside this check.
 
 To check counts and commands, declare facts in a root `blint-docs.json`,
 `manifest.json` or `package.json`. The first file with usable facts wins.
@@ -286,8 +289,10 @@ a warning. Use `--no-compiler-lint` for static checks only. The compiler
 can sync its package store even during a preview.
 
 `blint fix --repo .` is an alias for `blint check --repo . --fix`.
-Use `--dry-run` to preview without changing sources. Preview exits 1
-if findings remain. Both modes show contiguous changed line ranges and
+Plain `check` and `--check` report findings without edit receipts.
+Use `check --fix --dry-run` or `fix --dry-run` to preview edits without
+changing sources. Preview exits 1 if findings remain. Both preview and
+publication show contiguous changed line ranges and
 removed and added byte counts without printing source. JSON `edits`
 includes the path, first and last lines and a preview flag.
 `--fix` trims trailing spaces and tabs, converts CRLF to LF and adds a

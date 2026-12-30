@@ -65,14 +65,18 @@ priv fn docs_case() -> bool
     bsafe.fixture.write_fixture_tree(root, [
         ("manifest.json", r#"{"command":"demo","flags":["--new"],"test_count":8,"torture_count":7}"#),
         ("ok.md", "ok\n"),
+        ("badge.svg", "<svg/>"),
+        ("docs/badges.md", "``[x](missing.md)``\n```[x](missing.md)```\n[![ok](../badge.svg)](../ok.md)\n[![web](https://example.com/b.svg)](missing.md)\n[![local](missing.svg)](../ok.md)\n"),
         ("docs/start.md", "[ok](../ok.md#x) [web](https://example.org)\n[bad](gone.md)\n6 tests\n6/6 torture\ndemo --old\ndemo --new\n\u{60}[sample](missing)\u{60}\n"),
     ])?
     let r = check_repo(Options { repo: root.clone() }, Config { packs: ["docs"] }, "")?
-    if r.findings.len() != 4 || r.findings[0].line != 2 || !contains_rule(r, "DOC_LINK") ||
+    if r.findings.len() != 6 || r.findings[0].line != 4 || r.findings[1].line != 5 ||
+        r.findings[2].line != 2 || !contains_rule(r, "DOC_LINK") ||
         !contains_rule(r, "DOC_COUNT") || !contains_rule(r, "DOC_FLAG") { return false }
-    let patch = "--- a/change.md\n+++ b/change.md\n@@ -8 +8 @@\n-old\n+[missing](gone.md)\n"
+    let patch = "--- a/change.md\n+++ b/change.md\n@@ -8 +8 @@\n-old\n+``[hidden](hidden.md)`` [![badge](badge.svg)](gone.md)\n"
     let diff = review(Options { repo: root.clone(), diff: "-", patch_text: patch })?
-    diff.findings.len() == 1 && diff.findings[0].line == 8 && contains_rule(diff, "DOC_LINK")
+    diff.findings.len() == 1 && diff.findings[0].line == 8 &&
+        diff.findings[0].fingerprint == digest(["change.md", "DOC_LINK", "gone.md"])
 }
 
 priv fn scope_case() -> bool
@@ -131,6 +135,46 @@ test "compiler text formats omit diagnostic source" {
     compiler_lines("advice: moved_read_param\nsrc/x.blood:8:2: advice lint[silent_catch] (x): hidden\n", Config {}, mut r)
     assert r.findings.len() == 2 && r.findings[1].line == 8
     assert !present(r, Options {}).contains("hidden")
+}
+
+test "Markdown code spans require a matching backtick run" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blint-spans")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let src = "``[x](missing.md)``\n```[x](missing.md)``` [real](after.md)\n"
+        src.push("text `` a ` [x](short.md) ``` [x](long.md) `` [real](next.md)\n")
+        src.push("text ``` [x](hidden.md) `` [x](also-hidden.md) ```\n")
+        src.push("unmatched `` [real](visible.md)\n")
+        src.push("````md\n```\n[x](fenced.md)\n````\n[real](last.md)\n")
+        let r = Report {}
+        docs_scan(tmp.path(), DocFacts {}, Config {}, "guide.md", src, 0, mut r)
+        assert r.findings.len() == 4
+        assert r.findings[0].line == 2 && r.findings[1].line == 3
+        assert r.findings[2].line == 5 && r.findings[3].line == 10
+        let expected = ["after.md", "next.md", "visible.md", "last.md"]
+        for i in 0..expected.len() {
+            assert r.findings[i].fingerprint == digest(["guide.md", "DOC_LINK", expected[i]])
+        }
+    }
+}
+
+test "Markdown badges check image and link destinations independently" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blint-badges")?
+        defer std.r#test.TempDir.close(move tmp)?
+        bsafe.fixture.write_fixture_tree(tmp.path(), [("ok.md", "ok"), ("badge.svg", "<svg/>")])?
+        let src = "[![badge](badge.svg)](ok.md) [![web](https://example.com/b.svg)](ok.md)\n"
+        src.push("[![badge](https://example.com/b.svg)](missing.md)\n")
+        src.push("[![badge](missing.svg)](ok.md)\n")
+        src.push("[![badge](lost.svg)](lost.md)\n")
+        let r = Report {}
+        docs_scan(tmp.path(), DocFacts {}, Config {}, "guide.md", src, 0, mut r)
+        assert r.findings.len() == 4
+        let expected = ["missing.md", "missing.svg", "lost.svg", "lost.md"]
+        for i in 0..expected.len() {
+            assert r.findings[i].fingerprint == digest(["guide.md", "DOC_LINK", expected[i]])
+        }
+    }
 }
 
 test "docs, scope and line receipts" {

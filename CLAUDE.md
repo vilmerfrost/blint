@@ -22,8 +22,10 @@ exercise Blood scopes, compare bgit with stock Git and verify atomic fixes.
 Keep the compiled fence in Config. Keep par_map batches bounded and merge
 reports in path order. The checkout walk includes untracked files.
 The blood pack uses max_fn_lines (default 450). Keep whitespace inside
-literals unchanged. Preview with --check or --fix --dry-run. Publish fixes
-only through the pinned parent after checking identity and content.
+literals unchanged. Use check or --check to report findings without edit
+receipts. Use --fix --dry-run or fix --dry-run to preview the line ranges
+and byte counts in JSON `edits`. Publish fixes only through the pinned
+parent after checking identity and content.
 Keep the bgit dependency's .Scheduler grant alongside .Fs.
 
 Torture cases 22–33 cover iterative Python chains, CRLF and BOM review,
