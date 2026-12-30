@@ -1,4 +1,4 @@
-# blint v2.5.3
+# blint v2.6.0
 
 ## Quick start for agents
 
@@ -8,15 +8,15 @@ Use `blint review --base HEAD --format json` for working changes. Exit 0 means c
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v6 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v7 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
-Review a Git change before running CI, or lint a checkout with four portable
-rule packs. The implementation and tests use Blood 0.0.26 throughout, with
+Review a Git change before running CI, or lint a checkout with five portable
+rule packs. The implementation and tests use Blood 0.0.28 throughout, with
 0% Python. Source under review is treated as data.
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.1.0](https://github.com/vilmerfrost/btelemetry/tree/eadbecc12be38da4d1345de07addf2e2ac8194b0).
+The CLI uses [btelemetry 0.2.0](https://github.com/vilmerfrost/btelemetry/tree/ad4e056526c23d89d77528fbc64b3ecd3861dc85).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -31,14 +31,18 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-Install Blood 0.0.26 and a C11 compiler. `package.lock` pins [`bsafe`](https://github.com/vilmerfrost/bsafe) and Blood supplies the `regex` and `toml` packages:
+Install Blood 0.0.28 and a C11 compiler. `package.lock` pins [`bsafe`](https://github.com/vilmerfrost/bsafe) and Blood supplies the `regex` and `toml` packages:
 
 ```sh
 blood check
 blood build --release -o ./blint
 ```
 
-Git supplies working-tree diffs and index names. The torture suite also uses the POSIX `mkfifo` utility.
+Git supplies working-tree diffs. The secrets pack reads regular Git indexes
+(versions 2–4) in process with [bgit 2.6.0](https://github.com/vilmerfrost/bgit/tree/e165916aecd2bc7e023e61f48f5f597961b68db8).
+It falls back to Git for conflicts, missing or unsupported indexes, linked
+worktrees and Git directory, worktree or index overrides. The torture suite
+uses stock Git at `/usr/bin/git` and the POSIX `mkfifo` utility.
 
 ## Run
 
@@ -138,7 +142,8 @@ The optional root `blint.toml` defaults to all packs and all paths.
 settings also apply to review, except for credential exclusions. Unknown keys, packs and severities fail.
 
 ```toml
-packs = ["subprocess", "secrets", "shell-portable", "fail-open"]
+packs = ["subprocess", "secrets", "shell-portable", "fail-open", "blood"]
+max_fn_lines = 450
 include = ["**/*.py", "**/*.sh", "tools/**"]
 exclude = ["vendor/**", "**/generated/**"]
 
@@ -156,6 +161,7 @@ directories proven to be inside the repository.
 
 | Pack | Checks |
 | --- | --- |
+| blood | BLOOD_FN_LINES, BLOOD_HOST, TRAILING_WHITESPACE, CRLF and FINAL_NEWLINE on .blood files |
 | subprocess | SHELL_TRUE, FORMATTED_COMMAND and MISSING_TIMEOUT on recognized Python calls, including imports with aliases |
 | secrets | HARDCODED_SECRET for credential literals and token shapes, SECRET_FILE for fenced Git index paths and SECRET_REFERENCE for named file references |
 | shell-portable | SED_IN_PLACE, READLINK_F, UNQUOTED_GLOB and ERREXIT for set -e without pipefail on that line |
@@ -183,6 +189,35 @@ limited to 8 MiB, explicit patches to 32 MiB and config to 256 KiB.
 Pinned reads reject escaping links, nonregular files, multiple hard links
 and fenced names. Untracked fenced files are skipped without reading them.
 Keep the checkout and its Git configuration trusted when invoking Git.
+
+### Check and fix Blood files
+
+```sh
+blint check --pack blood --check
+blint check --pack blood --fix --dry-run
+blint check --pack blood --fix
+```
+
+The default `all` includes `blood`. Set `max_fn_lines` to a positive integer
+at the top of the TOML file. The scanner counts from a top-level function's
+declaration through its closing brace, including blank lines. It ignores
+braces in comments and strings. In Blood 0.0.28 bare and `pub` functions
+export by default. Both must leave Host provisioning to the entry point.
+The Host rule allows `main.blood`, tests and private functions.
+
+Preview reports findings and exits 1 if any remain. It writes no files.
+`--fix` trims trailing spaces and tabs, converts CRLF to LF and adds a
+missing final newline outside literals. It leaves structural findings in
+the report. It skips fenced paths and refuses linked or non-text inputs.
+Each replacement uses a temporary file in the pinned parent, checks the
+original bytes and identity again, renames atomically and verifies the
+result. A later error does not roll back earlier files. The replacement
+keeps ordinary permission bits. Extended attributes and ACLs may change.
+
+Checks include untracked files. One compiled bsafe 0.2.0 fence covers
+path selection and reference checks. Up to 16 files run concurrently in
+the Blood task pool. Index findings come first, then file reports in
+sorted path order. Shell glob hits advance once in line order.
 
 ### Audit a suppression
 
@@ -215,13 +250,14 @@ A checksum does not authenticate a cache writer. Review is stateless.
 Run `blood guide` first before editing. See AGENTS.md for the full gate.
 
 ```sh
-blood check && blood lint && blood test
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test
 blood build --release -o ./blint
 ./blint torture-check --all
 bsynth scan --repo . --json
 ```
 
-Expect 33/33 torture passes. The suite covers 50,000-branch chains, source
+Expect 37/37 torture passes. Cases 34–37 cover glob parity, Blood rules,
+parallel ordering, Git index parity and safe edits. The suite covers 50,000-branch chains, source
 encoding, handler attribution, credential shapes, multiline properties,
 typed callbacks, frontend delimiters, argv handling, automatic bases,
 subdirectory review, CLI diagnostics, stdin, exclusions, test renames and splits,

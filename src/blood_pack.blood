@@ -1,0 +1,150 @@
+namespace blint
+
+// A small lexical pass, independent of the installed compiler. Only braces in
+// code count. A signature can contain several effect rows before its body.
+@derive(Copy)
+priv struct BloodScope {
+    depth: u64 = 0, start: u64 = 0, body: bool = false, hidden: bool = false,
+    privateNext: bool = false, row: bool = false, provider: u64 = 0, providerLine: u64 = 0,
+}
+
+priv fn blood_token(mut st: BloodScope, word: str, line: u64, cfg: Config, path: str, mut out: Report) {
+    if st.body && !st.hidden && path != "main.blood" && !path.ends_with("/main.blood") {
+        if word == "provide" { st.provider = 1; st.providerLine = line }
+        else if st.provider > 0 {
+            st.provider = match st.provider {
+                1 => if word == "{" { 2 } else { 0 },
+                2 => if word == "std" { 3 } else if word == "}" { 0 } else { 2 },
+                3 => if word == "." { 4 } else { 2 },
+                4 => if word == "sys" { 5 } else { 2 },
+                5 => if word == "." { 6 } else { 2 },
+                _ => {
+                    if word == "Host" {
+                        emit(mut out, cfg, path, st.providerLine, "BLOOD_HOST", ("HIGH", "Exported function provides std.sys.Host"), "provide", "")
+                    }
+                    0
+                },
+            }
+        }
+    }
+    if word == "{" {
+        if st.depth == 0 && st.start > 0 && !st.row { st.body = true }
+        st.depth += 1
+    } else if word == "}" && st.depth > 0 {
+        st.depth -= 1
+        if st.depth == 0 && st.body {
+            let count = line - st.start + 1
+            if count > cfg.maxFnLines {
+                emit(mut out, cfg, path, st.start, "BLOOD_FN_LINES", ("HIGH", "Function exceeds the configured line limit"), "$count", "")
+            }
+            st = BloodScope {}
+        }
+    } else if st.depth == 0 && word == "fn" && st.start == 0 {
+        st.start = line
+        st.hidden = st.privateNext
+    } else if st.depth == 0 && word == ";" { st = BloodScope {} }
+    st.row = word == "needs" || word == "fails" || word == "from"
+    st.privateNext = word == "priv"
+}
+
+@derive(Copy)
+priv struct Quoted { mark: u8, hashes: u64, raw: bool, braces: u64 = 0 }
+priv struct BloodLex { strings: Vec<Quoted> = [], comment: u64 = 0 }
+
+// Return the end of a non-code span, or i for a normal token. Keep a stack
+// for quoted strings inside interpolation expressions.
+priv fn skip_blood(mut lex: BloodLex, s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    let n = lex.strings.len()
+    if lex.comment > 0 {
+        if starts_at(s, i, "*/") { lex.comment -= 1; return i + 2 }
+        if starts_at(s, i, "/*") { lex.comment += 1; return i + 2 }
+        return i + 1
+    }
+    if n > 0 && lex.strings[n - 1].braces == 0 {
+        let q = lex.strings[n - 1]
+        if !q.raw && c == '\\' { return std.num.min(s.len(), i + 2) }
+        if !q.raw && c == '$' && i + 1 < s.len() {
+            if s.byte(i + 1) == '$' { return i + 2 }
+            if s.byte(i + 1) == '{' { lex.strings[n - 1].braces = 1; return i + 2 }
+        }
+        if c != q.mark { return i + 1 }
+        let j = i + 1
+        while j < s.len() && j - i <= q.hashes && s.byte(j) == '#' { j += 1 }
+        if j - i - 1 == q.hashes { let _ = lex.strings.pop() ?? q }
+        return j
+    }
+    if starts_at(s, i, "//") { return s.len() }
+    if starts_at(s, i, "/*") { lex.comment = 1; return i + 2 }
+    if c == 'r' || starts_at(s, i, "br") {
+        let a = if c == 'r' { i + 1 } else { i + 2 }
+        let j = a
+        while j < s.len() && s.byte(j) == '#' { j += 1 }
+        if j < s.len() && s.byte(j) == '"' {
+            lex.strings.push(Quoted { mark: '"', hashes: j - a, raw: true })
+            return j + 1
+        }
+    }
+    if c == '"' || c == 39 {
+        lex.strings.push(Quoted { mark: c, hashes: 0, raw: false })
+        return i + 1
+    }
+    if n > 0 {
+        if c == '{' { lex.strings[n - 1].braces += 1 }
+        if c == '}' { lex.strings[n - 1].braces -= 1 }
+        return i + 1
+    }
+    i
+}
+
+priv fn blood_line(mut lex: BloodLex, mut scope: BloodScope, s: str, line: u64, cfg: Config, path: str, mut out: Report) {
+    let i: u64 = 0
+    while i < s.len() {
+        let next = skip_blood(mut lex, s, i)
+        if next > i { i = next; continue }
+        let a = i
+        let c = s.byte(i)
+        i += 1
+        if is_one_byte(c, " \t\r") { continue }
+        if is_ident_cont(c) || c >= 128 {
+            while i < s.len() && (is_ident_cont(s.byte(i)) || s.byte(i) >= 128) { i += 1 }
+        }
+        if !path.is_empty() { blood_token(mut scope, s[a..i], line, cfg, path, mut out) }
+    }
+}
+
+// Use the same literal boundaries for diagnostics and edits. The empty path
+// requests only the rewrite. Preserve all bytes inside multiline literals.
+priv fn blood_scan(cfg: Config, path: str, text: str, mut out: Report) -> str {
+    let lex = BloodLex {}
+    let scope = BloodScope {}
+    let result = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let line: u64 = 0
+    let crlf = false
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        line += 1
+        blood_line(mut lex, mut scope, text[start..end], line, cfg, path, mut out)
+        let newline = text.byte(at - 1) == '\n'
+        if !lex.strings.is_empty() || (!newline && text.byte(at - 1) == '\r') {
+            if path.is_empty() { result.push_str(text[start..at]) }
+            continue
+        }
+        let stop = end
+        while stop > start && is_one_byte(text.byte(stop - 1), " \t") { stop -= 1 }
+        if path.is_empty() {
+            result.push_str(text[start..stop])
+            result.push_byte('\n')
+            continue
+        }
+        if stop < end { emit(mut out, cfg, path, line, "TRAILING_WHITESPACE", ("LOW", "Trailing space or tab"), "$line", "") }
+        if !crlf && at == end + 2 {
+            emit(mut out, cfg, path, line, "CRLF", ("LOW", "CRLF line ending"), "crlf", "")
+            crlf = true
+        }
+        if !newline { emit(mut out, cfg, path, line, "FINAL_NEWLINE", ("LOW", "Missing final newline"), "eof", "") }
+    }
+    lossy(result)
+}

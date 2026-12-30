@@ -276,7 +276,7 @@ export function save(id: number) {
     true
 }
 
-priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, NoAnswer } {
+priv fn torture() -> u8 needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, NoAnswer } {
     let names = ["parser parity", "10000 fuzz inputs", "hostile regex", "cache recovery", "git diffs",
         "pinned reads", "redaction", "gutted tests", "24 clean pairs", "line shifts", "repeatability and SARIF",
         "overloads and scopes", "credential values", "credential fallbacks", "base policy",
@@ -284,7 +284,8 @@ priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sy
         "test renames and splits", "50000 elif and ternary branches", "Python CRLF and BOM",
         "handler attribution", "credential candidates", "object credentials, literal types and digit-prefixed keys", "typed arrows",
         "frontend bindings", "command arguments", "automatic base", "subdirectory review",
-        "CLI diagnostics", "lossy stdin and recursive exclusions"]
+        "CLI diagnostics", "lossy stdin and recursive exclusions", "sorted glob cursor", "Blood scopes",
+        "index parity and parallel order", "atomic fixes and refusals"]
     let passed: u64 = 0
     for i in 0..names.len() {
         let ok = match i {
@@ -296,7 +297,8 @@ priv fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sy
             21 => long_chains(50000), 22 => encoded_review()?, 23 => handler_locations()?,
             24 => credential_candidates(), 25 => object_credentials()? && typed_properties()? && digit_credentials()?, 26 => typed_arrows()?,
             27 => frontend_bindings()?, 28 => command_arguments(), 29 => branch_review()?,
-            30 => subdir_review()?, 31 => cli_diagnostics()?, _ => lossy_patch_and_walk()?,
+            30 => subdir_review()?, 31 => cli_diagnostics()?, 32 => lossy_patch_and_walk()?,
+            33 => cursor_parity(), 34 => blood_examples()?, 35 => parallel_index()?, _ => fix_examples()?,
         }
         if ok { passed += 1 }
         let status = if ok { "PASS" } else { "FAIL" }

@@ -1,0 +1,50 @@
+namespace blint
+
+// Pin every directory component. Both temporary file creation and publication
+// use the same parent descriptor, even if a directory is renamed during lint.
+priv fn fix_parent(root: str, parts: [str]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow(root)?
+    for i in 0..parts.len() - 1 {
+        let next = dir.open_dir_at_nofollow(parts[i]) catch {
+            e => { dir.close_quiet(); fail e },
+        }
+        dir.close_quiet()
+        dir = move next
+    }
+    move dir
+}
+
+priv fn replace_checked(cfg: Config, root: str, path: str, original: bsafe.pinned.SafeFile, fixed: str)
+    needs { std.sys.Fs, std.os.Libc } fails { NoAnswer }
+{
+    if original.rel != path || original.stat.nlink != 1 || !(original.stat.kind is .File) ||
+       !cfg.fence.check_path(path).is_allowed() || path.starts_with("/") || path.split("/").contains("..") ||
+       fixed.len() > MAX_SOURCE_BYTES || fix_blood(cfg, fixed) != fixed { fail refuse() }
+    let parts = path.split("/")
+    let leaf = parts[parts.len() - 1]
+    let dir = fix_parent(root, parts) catch { _ => fail refuse() }
+    defer dir.close_quiet()
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let tmp = ".blint-$pid-$nonce.tmp"
+    let flags = std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(tmp, flags, 384) catch { _ => fail refuse() }
+    defer std.os.close_quiet(move fd)
+    errdefer { let _ = try dir.unlink_at(tmp, 0) }
+    std.os.write_all(fd, fixed) catch { _ => fail refuse() }
+    std.os.fchmod(fd.borrow().raw_fd(), original.stat.mode.to_u32() & 511) catch { _ => fail refuse() }
+    std.os.sync(fd) catch { _ => fail refuse() }
+    let staged = std.sys.stat_meta(fd.fstat() catch { _ => fail refuse() })
+    let current = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, root, path, MAX_SOURCE_BYTES) catch { _ => fail refuse() }
+    if current.stat != original.stat || current.rel != path || current.bytes != original.bytes { fail refuse() }
+    let before = std.sys.stat_meta(dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch { _ => fail refuse() })
+    let ready = std.sys.stat_meta(dir.fstatat(tmp, std.os.AT_SYMLINK_NOFOLLOW) catch { _ => fail refuse() })
+    if before != current.stat || ready != staged || ready.len != fixed.len() { fail refuse() }
+    dir.rename_at_bytes(tmp, dir, leaf) catch { _ => fail refuse() }
+    let after = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, root, path, MAX_SOURCE_BYTES) catch { _ => fail refuse() }
+    if after.rel != path || after.stat.inode != staged.inode || std.bytes.cmp(after.bytes, fixed) != .Equal { fail refuse() }
+}
+
+priv fn fix_blood(cfg: Config, text: str) -> str {
+    let out = Report {}
+    blood_scan(cfg, "", text, mut out)
+}

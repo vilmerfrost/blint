@@ -112,7 +112,7 @@ priv fn sources(root: str, cfg: Config) -> Vec<str> needs { std.sys.Fs } fails {
         for e in entries {
             if is_one(e.name, [".git", ".blood", ".venv", "node_modules", "__pycache__", ".blint-cache"]) { continue }
             let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
-            if fenced(path) { continue }
+            if !cfg.fence.check_path(path).is_allowed() { continue }
             if e.kind is .Dir {
                 if excluded_tree(cfg, path) { continue }
                 if path.len() > 4096 { fail refuse() }
@@ -122,7 +122,7 @@ priv fn sources(root: str, cfg: Config) -> Vec<str> needs { std.sys.Fs } fails {
                     // Only skip links proven to resolve to a directory inside the fence.
                     if (try bsafe.pinned.resolve_safe(bsafe.fence.FencePolicy {}, root, path)) is .Ok(target) && target.stat.kind is .Dir { continue }
                 }
-                if !enabled(cfg, "secrets") && !python_path(path) && !shell_path(path) && e.name.contains(".") { continue }
+                if !enabled(cfg, "secrets") && !python_path(path) && !shell_path(path) && !(enabled(cfg, "blood") && path.ends_with(".blood")) && e.name.contains(".") { continue }
                 paths.push(move path)
             }
         }
@@ -141,7 +141,7 @@ priv fn checked_file(cfg: Config, path: str, text: str, storage: (str, str)) -> 
         return resolved
     }
     let file = "${short_hash(path)}.json"
-    let key = "v6/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
+    let key = "v7/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
     if !cache.is_empty() {
         let data = pinned(cache, file, 8388608) ?? ""
         let parts = data.split("\n")
@@ -159,33 +159,91 @@ priv fn checked_file(cfg: Config, path: str, text: str, storage: (str, str)) -> 
     out
 }
 
-priv fn check_repo(opt: Options, cfg: Config, policy: str) -> Report needs { std.sys.Fs, std.sys.Process } fails { NoAnswer } {
+// bgit keeps conflict stages separate. Let Git enumerate those, split and
+// sparse indexes, linked worktrees and explicitly redirected Git paths.
+priv fn index_paths(root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let dir = std.path.join(root, ".git")
+    let .Ok(st) = try std.sys.Fs.stat(dir) else { return .None }
+    if !(st.kind is .Dir) { return .None }
+    let ix = bgit.index.index()
+    if (try ix.open(dir)).is_err() || !ix.conflicts.is_empty() || ix.version() is .None { return .None }
+    .Some([ix.path(i).to_owned() for i in 0..ix.rows.len()])
+}
+
+priv fn tracked_paths(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { NoAnswer } {
+    if std.sys.Env.var("GIT_INDEX_FILE") is .None && std.sys.Env.var("GIT_DIR") is .None &&
+       std.sys.Env.var("GIT_WORK_TREE") is .None {
+        if index_paths(root) is .Some(paths) { return paths }
+    }
+    let names = git(root, ["-c", "core.fsmonitor=false", "ls-files", "-z", "--cached"])?
+    let paths = names.split("\u{0}")
+    if !paths.is_empty() && paths[paths.len() - 1].is_empty() { let _ = paths.pop() ?? "" }
+    paths
+}
+
+priv fn check_path(opt: Options, cfg: Config, path: str, policy: str) -> Report
+    needs { std.sys.Fs, std.os.Libc } fails { NoAnswer }
+{
+    let out = Report {}
+    let f = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, opt.repo, path, MAX_SOURCE_BYTES) catch {
+        bsafe.pinned.PinnedError.TooLarge { .. } => {
+            out.warnings.push("Skipped file over 8 MiB: ${display_path(bsafe.redact.redact(path))}")
+            return out
+        },
+        err => {
+            let why = err.message()
+            emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", bsafe.redact.redact(why)), path, "")
+            return out
+        }
+    }
+    // Preserve original bytes for line ending diagnostics and cache identity.
+    let blood = path.ends_with(".blood") && enabled(cfg, "blood")
+    if blood && opt.fix && !opt.preview {
+        if f.rel != path || !std.bytes.is_valid_utf8(f.bytes) || std.bytes.find_byte(f.bytes, 0, f.bytes.len(), 0) < f.bytes.len() {
+            emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", "Refused linked or non-text Blood input"), path, "")
+            return out
+        }
+        let source = std.text.from_utf8_lossy(f.bytes)
+        let fixed = fix_blood(cfg, source)
+        if fixed != source {
+            replace_checked(cfg, opt.repo, path, f, fixed)?
+            return checked_file(cfg, path, fixed, (opt.cache.clone(), policy.clone()))?
+        }
+    }
+    let src = if blood {
+        if std.bytes.find_byte(f.bytes, 0, f.bytes.len(), 0) < f.bytes.len() { return out }
+        std.text.from_utf8_lossy(f.bytes)
+    } else {
+        let .Some(raw) = normalize(move f.bytes) else { return out }
+        std.text.from_utf8_lossy(raw)
+    }
+    checked_file(cfg, path, src, (opt.cache.clone(), policy.clone()))?
+}
+
+priv fn check_repo(opt: Options, cfg: Config, policy: str) -> Report
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc } fails { NoAnswer }
+{
     let out = Report {}
     if enabled(cfg, "secrets") && (std.sys.Fs.exists(std.path.join(opt.repo, ".git")) ?? false) {
-        let tracked = git(opt.repo, ["-c", "core.fsmonitor=false", "ls-files", "-z", "--cached"])?
-        for path in tracked.split("\u{0}") {
-            if !path.is_empty() && fenced(path) && selected(cfg, path) {
+        for path in tracked_paths(opt.repo)? {
+            if !cfg.fence.check_path(path).is_allowed() && selected(cfg, path) {
                 emit(mut out, cfg, path, 1, "SECRET_FILE", ("CRITICAL", "Fenced file in Git index"), path, "")
             }
         }
     }
-    for path in sources(opt.repo, cfg)? {
-        let f = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, opt.repo, path, MAX_SOURCE_BYTES) catch {
-            bsafe.pinned.PinnedError.TooLarge { .. } => {
-                out.warnings.push("Skipped file over 8 MiB: ${display_path(bsafe.redact.redact(path))}")
-                continue
-            },
-            err => {
-                let why = err.message()
-                emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", bsafe.redact.redact(why)), path, "")
-                continue
-            }
+    // Bound live file buffers even on wide hosts. par_map returns input order.
+    let paths = sources(opt.repo, cfg)?
+    let at: u64 = 0
+    while at < paths.len() {
+        let end = std.num.min(at + 16, paths.len())
+        let parts = std.tasks.par_map(paths[at..end], { path => try check_path(opt, cfg, path, policy) })
+        for result in move parts {
+            let .Ok(part) = move result else { fail refuse() }
+            out.findings.append_move(move part.findings)
+            out.suppressed.append_move(move part.suppressed)
+            out.warnings.append_move(move part.warnings)
         }
-        let .Some(raw) = normalize(move f.bytes) else { continue }
-        let src = std.text.from_utf8_lossy(raw)
-        let part = checked_file(cfg, path, src, (opt.cache.clone(), policy.clone()))?
-        for h in part.findings { out.findings.push(h.clone()) }
-        for h in part.suppressed { out.suppressed.push(h.clone()) }
+        at = end
     }
     out
 }

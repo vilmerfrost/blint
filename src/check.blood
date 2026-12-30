@@ -27,7 +27,7 @@ priv fn reference_boundary(c: u8) -> bool {
     }
 }
 
-priv fn secret_reference(line: str, shell: bool) -> bool {
+priv fn secret_reference(line: str, shell: bool, fence: bsafe.fence.CompiledFence) -> bool {
     let n = line.len()
     let i: u64 = 0
     while i < n {
@@ -46,7 +46,7 @@ priv fn secret_reference(line: str, shell: bool) -> bool {
         }
         while i < n && !reference_boundary(line.byte(i)) { i += 1 }
         let name: view str = line[start..i]
-        if possible_reference(name) && fenced(name) { return true }
+        if possible_reference(name) && !fence.check_path(name).is_allowed() { return true }
         if shell { i += 1 }
     }
     false
@@ -56,7 +56,7 @@ priv fn check_secret(mut out: Report, cfg: Config, path: str, line: u64, raw: st
     if literal_on_line(raw, syntax) {
         let rule = if review { "SECRET_IN_DIFF" } else { "HARDCODED_SECRET" }
         emit(mut out, cfg, path, line, rule, ("CRITICAL", "Credential material [REDACTED]"), "credential", "")
-    } else if !review && secret_reference(raw, syntax.shell) {
+    } else if !review && secret_reference(raw, syntax.shell, cfg.fence) {
         let (code, why) = code_words(raw, syntax.js || path.ends_with(".blood"))
         emit(mut out, cfg, path, line, "SECRET_REFERENCE", ("HIGH", "Reference to a fenced file"), code, why)
     }
@@ -156,12 +156,14 @@ test "shell lint keeps tabs, blank lines, CRLF and an unterminated final command
 }
 
 priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
+    if path.ends_with(".blood") && enabled(cfg, "blood") { let _ = blood_scan(cfg, path, text, mut out) }
     let shell = shell_path(path) || text.starts_with("#!") && (text.starts_with("#!/bin/sh") || text.starts_with("#!/bin/bash") || text.starts_with("#!/usr/bin/env bash"))
     let python = python_path(path) || text.starts_with("#!/usr/bin/env python")
     let inspectValues = enabled(cfg, "secrets")
     if shell || inspectValues {
         let syntax = secret_syntax(path)
         let globs = if shell && enabled(cfg, "shell-portable") { glob_lines(text) } else { [] }
+        let cursor: u64 = 0
         let line: u64 = 0
         let at: u64 = 0
         while at < text.len() {
@@ -170,7 +172,7 @@ priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
             let raw: view str = text[start..end]
             line += 1
             if inspectValues { check_secret(mut out, cfg, path, line, raw, false, syntax) }
-            if shell { shell_check(mut out, cfg, path, line, raw, false, globs.contains(line)) }
+            if shell { shell_check(mut out, cfg, path, line, raw, false, take_glob(globs, line, mut cursor)) }
         }
     }
     if !python || !(enabled(cfg, "fail-open") || enabled(cfg, "subprocess")) { return }
@@ -189,4 +191,11 @@ priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
             emit(mut out, cfg, path, line, "SILENT_EXCEPTION", ("HIGH", "Handler silently discards a failure"), anchor, reason)
         }
     }
+}
+
+// glob_lines emits at most one hit per line in ascending order.
+priv fn take_glob(globs: [u64], line: u64, mut cursor: u64) -> bool {
+    if cursor == globs.len() || globs[cursor] != line { return false }
+    cursor += 1
+    true
 }

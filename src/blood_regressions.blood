@@ -1,0 +1,133 @@
+namespace blint
+
+priv fn cursor_parity() -> bool {
+    let source = ""
+    for i in 0..200 {
+        source.push(if i % 3 == 0 { "cat *.txt *.md\r\n" } else { "echo '*.txt'\n" })
+    }
+    for s in [source, "cat <<EOF\ncat *.x\nEOF\ncat *.z\n", "echo '\ncat *.sh\n", ""] {
+        let hits = glob_lines(s)
+        let cursor: u64 = 0
+        for line in 1..=s.split("\n").len() {
+            if hits.contains(line) != take_glob(hits, line, mut cursor) { return false }
+        }
+        if cursor != hits.len() { return false }
+    }
+    true
+}
+
+priv fn blood_examples() -> bool fails { NoAnswer } {
+    let cfg = config("packs = ['blood']")?
+    let src = "pub fn example() needs { std.sys.Fs } fails { std.sys.IoError } {\n"
+    for _ in 0..448 { src.push("    // } provide { std.sys.Host }\n") }
+    let atLimit = Report {}
+    check_source(cfg, "lib.blood", "$src}\n", mut atLimit)
+    if !atLimit.findings.is_empty() { return false }
+    let long = Report {}
+    check_source(cfg, "lib.blood", "$src\n}\n", mut long)
+    if long.findings.len() != 1 || !contains_rule(long, "BLOOD_FN_LINES") { return false }
+    let provider = "provide {\n std.os.Libc, std.sys.Host } { }\n"
+    let examples = "pub fn a() {\n $provider}\nfn b() { $provider}\npriv fn c() { $provider}\ntest \"ok\" { $provider}\n"
+    let library = Report {}
+    check_source(cfg, "src/lib.blood", examples, mut library)
+    if library.findings.len() != 2 || library.findings[0].line != 2 || !contains_rule(library, "BLOOD_HOST") { return false }
+    let main = Report {}
+    check_source(cfg, "src/main.blood", examples, mut main)
+    let raw = "pub fn a() { let s = r##\"  \r\n } provide { std.sys.Host }  \n\"## }\n"
+    check_source(cfg, "lib.blood", raw, mut main)
+    if !main.findings.is_empty() || fix_blood(cfg, raw) != raw { return false }
+    let tiny = config("max_fn_lines = 1")?
+    check_source(tiny, "a.blood", "fn a() {\n}\n", mut main)
+    contains_rule(main, "BLOOD_FN_LINES") && (try config("max_fn_lines = 0")).is_err()
+}
+
+// Compare with stock Git even when the caller uses a PATH shim.
+priv fn stock_git(root: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { NoAnswer } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = root.clone()
+    cmd.args = move args
+    cmd.timeout_ns = 30000000000
+    let result = std.sys.Process.run(cmd) catch { _ => fail refuse() }
+    move result.stdout
+}
+
+priv fn parallel_index() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-order")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = stock_git(root, ["init", "-q"])?
+    let secret = ".env" // # blint-ok: dummy filename in a temporary checkout
+    std.sys.Fs.write_atomic(tmp.join(secret)?, "empty fixture\n")?
+    for i in 0..35 { std.sys.Fs.write_atomic(tmp.join("a $i.sh")?, "cat *.txt\n")? }
+    let _ = stock_git(root, ["add", "-f", "."])?
+    for version in ["2", "4"] {
+        let _ = stock_git(root, ["update-index", "--index-version=$version"])?
+        let .Some(paths) = index_paths(root) else { return false }
+        let stock = stock_git(root, ["ls-files", "-z", "--cached"])?
+        let names = ""
+        for path in paths { names.push("$path\u{0}") }
+        if names != stock { return false }
+    }
+    let cfg = Config {}
+    let paths = sources(root, cfg)?
+    if paths.len() != 35 || paths.contains(secret) { return false }
+    let expected = ""
+    for _ in 0..3 {
+        let report = check_repo(Options { repo: root.clone() }, cfg, "")?
+        if report.findings.len() != 36 || report.findings[0].rule != "SECRET_FILE" { return false }
+        for i in 0..paths.len() { if report.findings[i + 1].path != paths[i] { return false } }
+        let json = render(report, "json")
+        if !expected.is_empty() && expected != json { return false }
+        expected = move json
+    }
+    true
+}
+
+priv fn fix_examples() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-fix")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.join("root")?
+    std.sys.Fs.make_dir_all(tmp.join("root/src")?)?
+    let file = tmp.join("root/src/a.blood")?
+    let dirty = "fn a() { \t\r\n}  "
+    let clean = "fn a() {\n}\n"
+    std.sys.Fs.write_atomic(file, dirty)?
+    let before = std.sys.Fs.stat(file)?
+    let cfg = config("packs = ['blood']")?
+    let opt = options(["check", "--repo", root.clone(), "--fix", "--dry-run"])?
+    let preview = check_repo(opt, cfg, "")?
+    if !contains_rule(preview, "CRLF") || !contains_rule(preview, "FINAL_NEWLINE") ||
+       !contains_rule(preview, "TRAILING_WHITESPACE") || std.sys.Fs.stat(file)? != before { return false }
+    if !options(["check", "--check"])?.preview || (try options(["review", "--fix"])).is_ok() { return false }
+    opt.preview = false
+    if !check_repo(opt, cfg, "")?.findings.is_empty() || lossy(std.sys.Fs.read(file)?) != clean { return false }
+    let after = std.sys.Fs.stat(file)?
+    if before.inode == after.inode || before.mode != after.mode || !check_repo(opt, cfg, "")?.findings.is_empty() ||
+       std.sys.Fs.stat(file)? != after { return false }
+    let prior = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, root, "src/a.blood", 1024) catch { _ => fail refuse() }
+    std.sys.Fs.write_atomic(file, "// editor\n")?
+    if (try replace_checked(cfg, root, "src/a.blood", prior, clean)).is_ok() || lossy(std.sys.Fs.read(file)?) != "// editor\n" { return false }
+    let outside = tmp.join("outside")?
+    let secret = tmp.join("root/.env.blood")? // # blint-ok: dummy fenced input for the refusal test
+    std.sys.Fs.write_atomic(outside, dirty)?
+    std.sys.Fs.write_atomic(secret, dirty)?
+    std.sys.Fs.symlink("../outside", tmp.join("root/link.blood")?)?
+    std.sys.Fs.symlink("src/a.blood", tmp.join("root/alias.blood")?)?
+    let refused = check_repo(opt, cfg, "")?
+    refused.findings.len() == 2 && contains_rule(refused, "UNSAFE_INPUT") &&
+        lossy(std.sys.Fs.read(outside)?) == dirty && lossy(std.sys.Fs.read(secret)?) == dirty &&
+        std.sys.Fs.list(tmp.join("root/src")?)?.len() == 1
+}
+
+test "wave glob cursor parity" { assert cursor_parity() }
+test "wave Blood function limits and Host scopes" { assert blood_examples()? }
+test "wave index parity and parallel fence ordering" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert parallel_index()? }
+}
+test "wave atomic fixes and refusal" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert fix_examples()? }
+}

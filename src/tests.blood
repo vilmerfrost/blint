@@ -129,7 +129,7 @@ test "secret names, field access and safe outputs" {
     let keyPath = "example."
     let name = "${keyPath}pem"
     assert contains_rule(fixture(name, "", "content")?, "SECRET_IN_DIFF")
-    assert secret_reference("open('$name')", false)
+    assert secret_reference("open('$name')", false, Config {}.fence)
     assert deterministic()?
 }
 
@@ -215,7 +215,7 @@ test "credential regressions for references and fallback literals" {
 }
 
 test "filesystem regressions for base policy and directory links" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         assert policy_boundary()?
         assert skipped_sources()?
     }

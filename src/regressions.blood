@@ -111,7 +111,7 @@ priv fn sarif_paths() -> bool fails { NoAnswer } {
         render(r, "text").contains("a%0Ab%0A.ts")
 }
 
-priv fn skipped_sources() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+priv fn skipped_sources() -> bool needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
     let tmp = std.r#test.TempDir.with_prefix("blint-walk")?
     defer std.r#test.TempDir.close(move tmp)?
     std.sys.Fs.make_dir_all(tmp.join("sources")?)?

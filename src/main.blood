@@ -1,6 +1,6 @@
 namespace blint
 
-const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.5.3).
+const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.6.0).
 Review auto-selects a merge base on feature branches when DIR is clean. Use --base HEAD for working changes.
 Check scans the checkout with rule packs. Use COMMAND --help for details.
 Review accepts same-file test renames and splits that preserve test and assertion counts.
@@ -10,7 +10,7 @@ Review accepts same-file test renames and splits that preserve test and assertio
 
 Usage: blint COMMAND [OPTIONS]
   review [--repo DIR] [--base REF | --diff PATCH|-] [--config FILE] [--format text|json|sarif]
-  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open] [--config FILE] [--format text|json|sarif] [--cache-dir DIR]
+  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open|blood] [--fix [--dry-run] | --check] [--config FILE] [--format text|json|sarif] [--cache-dir DIR]
   torture-check --all
 Suppress eligible findings with a trailing # blint-ok: GNU host required (8+ characters of reason).
 CRITICAL findings cannot be suppressed.
@@ -20,8 +20,11 @@ priv fn help_for(command: str) -> str {
     match command {
         "check" => r#"Use this instead of a full CI run for a local lint pass.
   blint check --repo . --pack all --format json
-  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open]
+  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open|blood] [--fix [--dry-run] | --check]
         [--config FILE] [--format text|json|sarif] [--cache-dir DIR]
+The blood pack checks .blood functions (max_fn_lines = 450), Host providers and whitespace.
+--fix normalizes safe Blood line endings, trailing spaces and final newlines.
+--check or --fix --dry-run reports findings without writing. Fixes never follow links.
 Use an existing trusted cache directory outside the checkout.
 "#,
         "review" => r#"Use this instead of reading a whole diff to find broken contracts and lost tests.
@@ -38,6 +41,7 @@ Text and JSON report the base and files reviewed. Patch files and stdin accept l
 }
 
 struct Options {
+    fix: bool = false, preview: bool = false,
     repo: str = ".", base: str = "", diff: str = "", patch_text: str = "", settings: str = "",
     format: str = "text", cache: str = "", packName: str = "",
 }
@@ -53,6 +57,13 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
     let i: u64 = 1
     while i < args.len() {
         let flag = args[i]
+        if is_one(flag, ["--fix", "--dry-run", "--check"]) {
+            if args[0] != "check" { fail NoAnswer { why: "$flag requires blint check" } }
+            if !seen.insert(flag.clone()) { fail NoAnswer { why: "repeated flag $flag" } }
+            if flag == "--fix" { opt.fix = true } else { opt.preview = true }
+            i += 1
+            continue
+        }
         if !is_one(flag, ["--repo","--format","--config","--base","--diff","--pack","--cache-dir"]) {
             fail NoAnswer { why: "unknown flag $flag (try blint ${args[0]} --help)" }
         }
@@ -77,7 +88,7 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
             "--base" => { if v.starts_with("-") { fail bad_value(flag, v, "a Git ref such as HEAD") }; opt.base = v.clone() },
             "--diff" => { opt.diff = v.clone() },
             "--pack" => {
-                if !valid_pack(v) { fail bad_value(flag, v, "all, subprocess, secrets, shell-portable or fail-open") }
+                if !valid_pack(v) { fail bad_value(flag, v, "all, subprocess, secrets, shell-portable, fail-open or blood") }
                 opt.packName = v.clone()
             },
             "--cache-dir" => { opt.cache = v.clone() },
@@ -85,11 +96,13 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
         }
         i += 2
     }
+    if seen.contains("--dry-run") && !opt.fix { fail NoAnswer { why: "--dry-run requires --fix" } }
+    if opt.preview { opt.cache = "" }
     opt
 }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { NoAnswer, std.sys.IoError } {
-    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.5.3\n")?; return 0 }
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { NoAnswer, std.sys.IoError } {
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.6.0\n")?; return 0 }
     if args.is_empty() { fail usage() }
     if is_one("--help", args) || is_one("-h", args) {
         std.sys.Stdio.write_out(help_for(args[0]))?
@@ -111,6 +124,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
         let raw = settings(opt)?
         let cfg = config(raw)?
         if !opt.packName.is_empty() { cfg.packs = [opt.packName.clone()] }
+        if opt.fix && !enabled(cfg, "blood") { fail NoAnswer { why: "--fix requires the blood pack" } }
         check_repo(opt, cfg, "$raw\n${opt.packName}")?
     } else {
         if opt.diff.is_empty() {
@@ -149,7 +163,7 @@ priv fn telemetry_command(args: Vec<str>) -> str {
 }
 
 priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.os.Libc }
 {
     provide { CountStdout(total) } {
         try { run(args)? } catch {
@@ -160,7 +174,7 @@ priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, btelemetry.TelemetrySys } {
         let args = std.os.args()
         let span = btelemetry.begin("blint", telemetry_command(args))
         let total = std.sync.Atomic.new(0u64)
@@ -173,7 +187,7 @@ pub fn main() -> u8 {
 test "telemetry counts stdout bytes and only labels known commands" {
     assert telemetry_command(["privateword"]) == ""
     assert telemetry_command(["--version"]) == "version"
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         provide { std.sys.Stdio.Capture } {
             let total = std.sync.Atomic.new(0u64)
             assert run_counted(["--version"], total) == 0

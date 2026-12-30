@@ -166,7 +166,7 @@ priv fn branch_review() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process
     review_base(root, "")? == tip && review_base(root, "main")? == base
 }
 
-priv fn subdir_review() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+priv fn subdir_review() -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
     let tmp = std.r#test.TempDir.with_prefix("blint-sub")?
     defer std.r#test.TempDir.close(move tmp)?
     let root = tmp.path()
@@ -197,7 +197,7 @@ priv fn subdir_review() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process
     }
 }
 
-priv fn cli_diagnostics() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+priv fn cli_diagnostics() -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
     for (command, flag) in [("check", "--pack"), ("check", "--format"), ("review", "--cache-dir"), ("check", "--diff")] {
         let result = try options([command.clone(), flag.clone(), "typo"])
         let .Err(NoAnswer { why }) = result else { return false }
@@ -213,7 +213,7 @@ priv fn cli_diagnostics() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proce
     true
 }
 
-priv fn lossy_patch_and_walk() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
+priv fn lossy_patch_and_walk() -> bool needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, NoAnswer } {
     let tmp = std.r#test.TempDir.with_prefix("blint-input")?
     defer std.r#test.TempDir.close(move tmp)?
     let patch = b"--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1 @@\n+text\xff\n"
@@ -265,14 +265,14 @@ test "typed callbacks, frontend delimiters and command arguments" {
 }
 
 test "review resolves branches and scopes paths to the requested directory" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         assert branch_review()?
         assert subdir_review()?
     }
 }
 
 test "flag errors, help, lossy patches and recursive exclusions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         assert cli_diagnostics()?
         assert lossy_patch_and_walk()?
     }
