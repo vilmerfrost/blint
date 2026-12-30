@@ -36,7 +36,7 @@ Build with Blood 0.0.28. Check `blint --version`, `blint check --help` and `blin
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v7 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v8 to refresh older Blood Host findings. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 ## Rule 1
 

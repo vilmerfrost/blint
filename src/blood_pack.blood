@@ -5,26 +5,31 @@ namespace blint
 @derive(Copy)
 priv struct BloodScope {
     depth: u64 = 0, start: u64 = 0, body: bool = false, hidden: bool = false,
-    privateNext: bool = false, row: bool = false, provider: u64 = 0, providerLine: u64 = 0,
+    privateNext: bool = false, row: bool = false, provider: u64 = 0,
+    providerLine: u64 = 0, providerDepth: u64 = 0,
 }
 
 priv fn blood_token(mut st: BloodScope, word: str, line: u64, cfg: Config, path: str, mut out: Report) {
     if st.body && !st.hidden && path != "main.blood" && !path.ends_with("/main.blood") {
-        if word == "provide" { st.provider = 1; st.providerLine = line }
-        else if st.provider > 0 {
-            st.provider = match st.provider {
-                1 => if word == "{" { 2 } else { 0 },
-                2 => if word == "std" { 3 } else if word == "}" { 0 } else { 2 },
-                3 => if word == "." { 4 } else { 2 },
-                4 => if word == "sys" { 5 } else { 2 },
-                5 => if word == "." { 6 } else { 2 },
-                _ => {
-                    if word == "Host" {
-                        emit(mut out, cfg, path, st.providerLine, "BLOOD_HOST", ("HIGH", "Exported function provides std.sys.Host"), "provide", "")
-                    }
-                    0
-                },
+        // Braces take precedence over partial paths. Only match at the list's outer level.
+        if word == "{" && st.provider > 0 {
+            st.providerDepth += 1
+            st.provider = 2
+        } else if word == "}" && st.providerDepth > 0 {
+            st.providerDepth -= 1
+            st.provider = if st.providerDepth == 0 { 0 } else { 2 }
+        } else if st.providerDepth == 0 {
+            if word == "provide" { st.provider = 1; st.providerLine = line }
+            else { st.provider = 0 }
+        } else if st.providerDepth == 1 {
+            if st.provider == 6 && word == "Host" {
+                emit(mut out, cfg, path, st.providerLine, "BLOOD_HOST", ("HIGH", "Exported function provides std.sys.Host"), "provide", "")
             }
+            if word == "std" { st.provider = 3 }
+            else if st.provider == 3 && word == "." { st.provider = 4 }
+            else if st.provider == 4 && word == "sys" { st.provider = 5 }
+            else if st.provider == 5 && word == "." { st.provider = 6 }
+            else { st.provider = 2 }
         }
     }
     if word == "{" {

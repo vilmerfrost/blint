@@ -8,7 +8,7 @@ Use `blint review --base HEAD --format json` for working changes. Exit 0 means c
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v7 so older findings are recomputed. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v8 to refresh older Blood Host findings. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 Review a Git change before running CI, or lint a checkout with five portable
 rule packs. The implementation and tests use Blood 0.0.28 throughout, with
@@ -204,6 +204,9 @@ declaration through its closing brace, including blank lines. It ignores
 braces in comments and strings. In Blood 0.0.28 bare and `pub` functions
 export by default. Both must leave Host provisioning to the entry point.
 The Host rule allows `main.blood`, tests and private functions.
+`BLOOD_HOST` checks the outer level of the entire `provide { ... }` list,
+including entries after a nested initializer. It ignores references inside
+nested braces and stops at the closing brace before the body.
 
 Preview reports findings and exits 1 if any remain. It writes no files.
 `--fix` trims trailing spaces and tabs, converts CRLF to LF and adds a
