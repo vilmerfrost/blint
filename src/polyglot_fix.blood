@@ -241,11 +241,102 @@ priv fn ts_paren_is_bool_control_header(ts: [JsTok], open: u64) -> bool {
         is_one(ts[open - 1].text, ["if", "while"])
 }
 
+priv fn ts_is_global_obj_ident(t: JsTok) -> bool {
+    t.kind == JTK_IDENT && is_one(t.text, ["globalThis", "window", "global", "self"])
+}
+
+priv fn ts_is_simple_unescaped_str_tok(src: [u8], t: JsTok) -> bool {
+    is_non_template_str_tok(src, t) &&
+        std.bytes.find_byte(t.text, 0, t.text.len(), '\\') >= t.text.len()
+}
+
+priv fn ts_str_decodes_to_console(t: JsTok) -> bool {
+    if t.kind != JTK_STR { return false }
+    if std.bytes.find_byte(t.text, 0, t.text.len(), '\\') >= t.text.len() {
+        return t.text == "console"
+    }
+    if t.text.len() > 96 { return false }
+    let raw: [u8] = t.text
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if raw[i] != '\\' || i + 1 >= n {
+            out.push_byte(raw[i])
+            i += 1
+            continue
+        }
+        let c = raw[i + 1]
+        if c == '\r' && i + 2 < n && raw[i + 2] == '\n' { i += 3; continue }
+        if c == '\n' || c == '\r' { i += 2; continue }
+        if c == 'u' {
+            if i + 2 < n && raw[i + 2] == '{' {
+                let k = i + 3
+                let cp: u64 = 0
+                let valid = true
+                while k < n && is_hex_digit(raw[k]) {
+                    cp = (cp << 4) | js_hex_val(raw[k])
+                    if cp > 0x10ffffu64 { valid = false; break }
+                    k += 1
+                }
+                if valid && k > i + 3 && k < n && raw[k] == '}' {
+                    js_push_utf8(mut out, cp.to_u32())
+                    i = k + 1
+                    continue
+                }
+            } else if js_hex4(raw, i + 2, n) is .Some(u1) {
+                js_push_utf8(mut out, u1)
+                i += 6
+                continue
+            }
+        } else if c == 'x' && i + 3 < n && is_hex_digit(raw[i + 2]) && is_hex_digit(raw[i + 3]) {
+            let v = (js_hex_val(raw[i + 2]) << 4) | js_hex_val(raw[i + 3])
+            out.push_byte(v.to_u8())
+            i += 4
+            continue
+        } else if c >= '0' && c <= '7' {
+            let v = (c - '0').to_u64()
+            let k = i + 2
+            if k < n && raw[k] >= '0' && raw[k] <= '7' {
+                let next_v = (v << 3) | (raw[k] - '0').to_u64()
+                if next_v <= 255 {
+                    v = next_v
+                    k += 1
+                    if k < n && raw[k] >= '0' && raw[k] <= '7' {
+                        let next_v2 = (v << 3) | (raw[k] - '0').to_u64()
+                        if next_v2 <= 255 {
+                            v = next_v2
+                            k += 1
+                        }
+                    }
+                }
+            }
+            out.push_byte(v.to_u8())
+            i = k
+            continue
+        } else if is_one_byte(c, "nrtbfv") {
+            out.push_byte(0u8)
+            i += 2
+            continue
+        }
+        out.push_byte(c)
+        i += 2
+    }
+    std.text.from_utf8_lossy(out.view_of()) == "console"
+}
+
+priv fn ts_tpl_may_touch_console(text: str) -> bool {
+    text.contains("console") || text.contains("\\u") ||
+        text.contains("globalThis") || text.contains("window") ||
+        text.contains("self") || text.contains("global") ||
+        text.contains("Reflect") || text.contains("Object")
+}
+
 // Strict allowlist for bare `console` occurrences (after unwrapping parens/casts):
 // treat EVERY non-member occurrence as potentially aliasing/mutating `console` unless it is
 // provably read-only (`typeof console`, `==`/`===`/`!=`/`!==`/`instanceof`, `console => ...`,
 // plain boolean `if (console)`/`while (console)`, plain parameter declaration `f(console)`,
-// or an unused default parameter `f(x = console)` where `x` never appears in the body).
+// or an unused default parameter `f(x = console)` where `x` never appears after it).
 priv fn ts_console_is_aliased(ts: [JsTok], ends: [u64], lo: u64, hi: u64) -> bool {
     if lo > 0 && tok_non_str_one(ts[lo - 1], ["typeof", "instanceof", "==", "===", "!=", "!=="]) {
         return false
@@ -266,8 +357,7 @@ priv fn ts_console_is_aliased(ts: [JsTok], ends: [u64], lo: u64, hi: u64) -> boo
         if ts_paren_is_param_list(ts, ends, op) {
             if lo > 0 && tok_op(ts[lo - 1], "=") && lo >= 2 && ts[lo - 2].kind == JTK_IDENT {
                 let pname = ts[lo - 2].text
-                let body_start = ends[op] + 1
-                for q in body_start..ts.len() {
+                for q in (hi + 1)..ts.len() {
                     if ts[q].kind == JTK_IDENT && ts[q].text == pname &&
                        (q == 0 || !tok_non_str_one(ts[q - 1], [".", "?."])) {
                         return true
@@ -284,11 +374,36 @@ priv fn ts_console_is_aliased(ts: [JsTok], ends: [u64], lo: u64, hi: u64) -> boo
     true
 }
 
-priv fn ts_console_check_member_mutation(ts: [JsTok], ends: [u64], base_lo: u64, base_hi: u64, is_decl_head: bool, mut mut_log: bool, mut mut_debug: bool) {
+priv fn ts_is_destructuring_assign_target(ts: [JsTok], ends: [u64], mlo: u64, mhi: u64) -> bool {
+    if mlo == 0 || mhi + 1 >= ts.len() { return false }
+    if !tok_non_str_one(ts[mlo - 1], ["[", ",", ":", "..."]) { return false }
+    if !tok_non_str_one(ts[mhi + 1], [",", "]", "}", "="]) { return false }
+    let .Some(open_b) = ts_enclosing_brace_or_bracket(ts, mlo) else { return false }
+    let outer = open_b
+    for _ in 0..16 {
+        if outer > 0 && tok_non_str_one(ts[outer - 1], [":", "[", ",", "..."]) {
+            if ts_enclosing_brace_or_bracket(ts, outer) is .Some(parent) {
+                outer = parent
+                continue
+            }
+        }
+        break
+    }
+    if outer > 0 && ts[outer - 1].kind == JTK_IDENT && !ts[outer - 1].escaped &&
+       is_one(ts[outer - 1].text, ["const", "let", "var"]) {
+        return false
+    }
+    if outer >= ends.len() || ends[outer] >= ts.len() { return false }
+    let after = ends[outer] + 1
+    after < ts.len() && (tok_op(ts[after], "=") || tok_kw(ts[after], "of") || tok_kw(ts[after], "in"))
+}
+
+priv fn ts_console_check_member_mutation(src: [u8], ts: [JsTok], ends: [u64], base_lo: u64, base_hi: u64, is_decl_head: bool, mut mut_log: bool, mut mut_debug: bool) {
     let (lo, hi) = ts_unwrap_expr_span(ts, ends, base_lo, base_hi)
     let nxt = hi + 1
     let is_base_del = lo > 0 && tok_kw(ts[lo - 1], "delete")
-    if !is_decl_head && (is_base_del || (nxt < ts.len() && ts_is_console_assign_op(ts[nxt]))) {
+    if !is_decl_head && (is_base_del || (nxt < ts.len() && ts_is_console_assign_op(ts[nxt])) ||
+       ts_is_destructuring_assign_target(ts, ends, lo, hi)) {
         mut_log = true
         mut_debug = true
         return
@@ -298,7 +413,8 @@ priv fn ts_console_check_member_mutation(ts: [JsTok], ends: [u64], base_lo: u64,
         let (mlo, mhi) = ts_unwrap_expr_span(ts, ends, lo, nxt + 1)
         let is_del = mlo > 0 && tok_kw(ts[mlo - 1], "delete")
         let after = mhi + 1
-        if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) {
+        if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) ||
+           ts_is_destructuring_assign_target(ts, ends, mlo, mhi) {
             if prop == "log" { mut_log = true }
             else if prop == "debug" { mut_debug = true }
         }
@@ -309,8 +425,9 @@ priv fn ts_console_check_member_mutation(ts: [JsTok], ends: [u64], base_lo: u64,
         let (mlo, mhi) = ts_unwrap_expr_span(ts, ends, lo, bclose)
         let is_del = mlo > 0 && tok_kw(ts[mlo - 1], "delete")
         let after = mhi + 1
-        if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) {
-            if bclose == nxt + 2 && ts[nxt + 1].kind == JTK_STR {
+        if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) ||
+           ts_is_destructuring_assign_target(ts, ends, mlo, mhi) {
+            if bclose == nxt + 2 && ts_is_simple_unescaped_str_tok(src, ts[nxt + 1]) {
                 if ts[nxt + 1].text == "log" { mut_log = true }
                 else if ts[nxt + 1].text == "debug" { mut_debug = true }
             } else {
@@ -356,21 +473,75 @@ priv fn ts_enclosing_brace_or_bracket(ts: [JsTok], pos: u64) -> Option<u64> {
     .None
 }
 
-priv fn ts_is_in_obj_or_reflect_call(ts: [JsTok], pos: u64) -> bool {
+priv fn ts_is_in_obj_or_reflect_call(ts: [JsTok], open_of: [u64], pos: u64) -> bool {
     if ts_enclosing_open_paren(ts, pos) is .Some(op) {
-        return op >= 3 && tok_punct(ts[op - 2], ".") && ts[op - 3].kind == JTK_IDENT &&
-            is_one(ts[op - 3].text, ["Object", "Reflect"])
+        let head = op
+        if head > 0 && tok_op(ts[head - 1], "?.") { head -= 1 }
+        if head >= 3 && ts[head - 1].kind == JTK_IDENT &&
+           tok_non_str_one(ts[head - 2], [".", "?."]) &&
+           ts[head - 3].kind == JTK_IDENT && is_one(ts[head - 3].text, ["Object", "Reflect"]) {
+            return true
+        }
+        if head >= 2 && tok_punct(ts[head - 1], "]") && head - 1 < open_of.len() && open_of[head - 1] < head - 1 {
+            let recv = open_of[head - 1]
+            if recv > 0 && tok_op(ts[recv - 1], "?.") { recv -= 1 }
+            if recv > 0 && ts[recv - 1].kind == JTK_IDENT && is_one(ts[recv - 1].text, ["Object", "Reflect"]) {
+                return true
+            }
+        }
     }
     false
 }
 
-priv fn ts_brace_pattern_aliases_console(ts: [JsTok], ends: [u64], idx: u64) -> bool {
+priv fn ts_call_arg_end(ts: [JsTok], ends: [u64], start: u64, close: u64) -> u64 {
+    let k = start
+    while k < close {
+        if tok_punct(ts[k], ",") { return k }
+        if k < ends.len() && ends[k] < close { k = ends[k] + 1; continue }
+        k += 1
+    }
+    close
+}
+
+priv fn ts_obj_or_reflect_touches_global(src: [u8], ts: [JsTok], ends: [u64], i: u64) -> bool {
+    if ts[i].kind != JTK_IDENT || !is_one(ts[i].text, ["Object", "Reflect"]) { return false }
+    if i + 2 >= ts.len() || !tok_non_str_one(ts[i + 1], [".", "?."]) || ts[i + 2].kind != JTK_IDENT {
+        return false
+    }
+    let call_open = i + 3
+    if call_open < ts.len() && tok_op(ts[call_open], "?.") { call_open += 1 }
+    if call_open >= ts.len() || !tok_punct(ts[call_open], "(") || call_open >= ends.len() || ends[call_open] >= ts.len() {
+        return false
+    }
+    let method = ts[i + 2].text
+    let is_keyed = (ts[i].text == "Reflect" && is_one(method, ["get", "set", "defineProperty", "deleteProperty", "getOwnPropertyDescriptor"])) ||
+        (ts[i].text == "Object" && is_one(method, ["defineProperty", "getOwnPropertyDescriptor"]))
+    let is_whole = (ts[i].text == "Object" && is_one(method, ["assign", "defineProperties", "setPrototypeOf", "getOwnPropertyDescriptors", "values", "entries"])) ||
+        (ts[i].text == "Reflect" && method == "setPrototypeOf")
+    if !is_keyed && !is_whole { return false }
+    let close = ends[call_open]
+    let arg1_end = ts_call_arg_end(ts, ends, call_open + 1, close)
+    let has_global = for m in (call_open + 1)..arg1_end {
+        if ts_is_global_obj_ident(ts[m]) { break true }
+    } else { false }
+    if !has_global { return false }
+    if is_whole { return true }
+    if arg1_end >= close { return true }
+    let arg2_start = arg1_end + 1
+    let arg2_end = ts_call_arg_end(ts, ends, arg2_start, close)
+    let safe_other_key = arg2_end == arg2_start + 1 &&
+        ts_is_simple_unescaped_str_tok(src, ts[arg2_start]) &&
+        ts[arg2_start].text != "console"
+    !safe_other_key
+}
+
+priv fn ts_brace_pattern_aliases_console(ts: [JsTok], ends: [u64], open_of: [u64], idx: u64) -> bool {
     // Shorthand `{ console }`, `{ console = fallback }`, or `export { console }` always aliases.
     if !tok_punct(ts[idx + 1], ":") { return true }
     let .Some(open_b) = ts_enclosing_brace_or_bracket(ts, idx) else { return true }
     let outer = open_b
     for _ in 0..16 {
-        if outer > 0 && tok_non_str_one(ts[outer - 1], [":", "[", ","]) {
+        if outer > 0 && tok_non_str_one(ts[outer - 1], [":", "[", ",", "..."]) {
             if ts_enclosing_brace_or_bracket(ts, outer) is .Some(parent) {
                 outer = parent
                 continue
@@ -379,7 +550,7 @@ priv fn ts_brace_pattern_aliases_console(ts: [JsTok], ends: [u64], idx: u64) -> 
         break
     }
     if outer >= ends.len() || ends[outer] >= ts.len() { return true }
-    if ts_is_in_obj_or_reflect_call(ts, outer) { return true }
+    if ts_is_in_obj_or_reflect_call(ts, open_of, outer) { return true }
     let after = ends[outer] + 1
     if after < ts.len() && tok_punct(ts[after], ":") {
         after = skip_ts_return_type(ts, ends, after, ts.len())
@@ -387,20 +558,9 @@ priv fn ts_brace_pattern_aliases_console(ts: [JsTok], ends: [u64], idx: u64) -> 
     if after < ts.len() && (tok_op(ts[after], "=") || tok_kw(ts[after], "in") || tok_kw(ts[after], "of")) {
         return true
     }
+    // Never exempt destructured parameters like `{ console: sink }` in function parameter lists:
+    // `{ console: sink }` reads property `console` off the argument (e.g. `f(globalThis)`).
     if ts_enclosing_open_paren(ts, outer) is .Some(op) && ts_paren_is_param_list(ts, ends, op) {
-        let val_idx = idx + 2
-        if val_idx < ts.len() && ts[val_idx].kind == JTK_IDENT &&
-           (val_idx + 1 >= ts.len() || tok_non_str_one(ts[val_idx + 1], [",", "}", "="])) {
-            let alias = ts[val_idx].text
-            let body_start = ends[op] + 1
-            for q in body_start..ts.len() {
-                if ts[q].kind == JTK_IDENT && ts[q].text == alias &&
-                   (q == 0 || !tok_non_str_one(ts[q - 1], [".", "?."])) {
-                    return true
-                }
-            }
-            return false
-        }
         return true
     }
     false
@@ -409,20 +569,22 @@ priv fn ts_brace_pattern_aliases_console(ts: [JsTok], ends: [u64], idx: u64) -> 
 priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowed: bool, depth: u64, mut mut_log: bool, mut mut_debug: bool) {
     if mut_log && mut_debug { return }
     let has_console_tok = false
+    let has_global_or_reflect = false
     let has_tpl_console = false
     for t in ts {
-        if tok_ident(t, "console") || (t.kind == JTK_STR && t.text == "console") {
+        if tok_ident(t, "console") || ts_str_decodes_to_console(t) {
             has_console_tok = true
-            break
-        }
-        if t.kind == JTK_STR && t.text.contains(r#"${"#) && (t.text.contains("console") || t.text.contains("\\u")) {
+        } else if ts_is_global_obj_ident(t) ||
+                  (t.kind == JTK_IDENT && is_one(t.text, ["Object", "Reflect"])) {
+            has_global_or_reflect = true
+        } else if t.kind == JTK_STR && t.text.contains(r#"${"#) && ts_tpl_may_touch_console(t.text) {
             let st = t.start.to_u64()
             if st < src.len() && src[st] == '`' {
                 has_tpl_console = true
             }
         }
     }
-    if !has_console_tok && !has_tpl_console { return }
+    if !has_console_tok && !has_global_or_reflect && !has_tpl_console { return }
     let f = Facts {}
     let ends = js_delimiters(ts, mut f)
     let open_of = Vec.filled<u64>(ts.len(), ts.len())
@@ -451,7 +613,7 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
         }
         if ts[i].kind == JTK_STR && ts[i].text.contains(r#"${"#) {
             let st = ts[i].start.to_u64()
-            if st < src.len() && src[st] == '`' && (ts[i].text.contains("console") || ts[i].text.contains("\\u")) {
+            if st < src.len() && src[st] == '`' && ts_tpl_may_touch_console(ts[i].text) {
                 if depth >= 16 {
                     mut_log = true
                     mut_debug = true
@@ -483,12 +645,38 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
             i += 1
             continue
         }
-        if !has_console_tok { i += 1; continue }
+        if !has_console_tok && !has_global_or_reflect { i += 1; continue }
+        // Any computed bracket access on `globalThis`/`window`/`self`/`global` (`globalThis[...]`,
+        // `globalThis?.[...]`) is treated as potentially aliasing `console` unless the bracket
+        // holds a single simple unescaped quoted string literal whose value is not `"console"`.
+        if ts_is_global_obj_ident(ts[i]) {
+            let (_, ghi) = ts_unwrap_expr_span(ts, ends, i, i)
+            let b = ghi + 1
+            if b < ts.len() && tok_op(ts[b], "?.") { b += 1 }
+            if b < ts.len() && tok_punct(ts[b], "[") && b < ends.len() && ends[b] < ts.len() {
+                let bclose = ends[b]
+                let safe_other_key = bclose == b + 2 &&
+                    ts_is_simple_unescaped_str_tok(src, ts[b + 1]) &&
+                    ts[b + 1].text != "console"
+                if !safe_other_key {
+                    mut_log = true
+                    mut_debug = true
+                    return
+                }
+            }
+        }
+        // Reflective / Object API calls on `globalThis`/`window`/`self`/`global` (with `.` or `?.`),
+        // e.g. `Reflect?.get(globalThis, ...)` or `Object?.defineProperty(globalThis, ...)`.
+        if ts_obj_or_reflect_touches_global(src, ts, ends, i) {
+            mut_log = true
+            mut_debug = true
+            return
+        }
         // Object destructuring or shorthand binding of `console` (`{ console }`, `{ console: sink }`,
         // `{ console = fallback }`) can alias `globalThis.console`, even inside a block that shadows `console`.
         if tok_ident(ts[i], "console") && i > 0 && tok_non_str_one(ts[i - 1], ["{", ","]) &&
            i + 1 < ts.len() && tok_non_str_one(ts[i + 1], [":", ",", "}", "="]) {
-            if ts_brace_pattern_aliases_console(ts, ends, i) {
+            if ts_brace_pattern_aliases_console(ts, ends, open_of, i) {
                 mut_log = true
                 mut_debug = true
                 return
@@ -496,16 +684,17 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
             i += 1
             continue
         }
-        // Any computed/keyed/assigned/reflective string `"console"` (`["console"]`, `{ "console": sink }`,
-        // `const k = "console"`, `Reflect.get(globalThis, "console")`) can alias or mutate `console`.
-        if ts[i].kind == JTK_STR && ts[i].text == "console" {
+        // Any computed/keyed/assigned/reflective string `"console"` (including JS escapes)
+        // (`["console"]`, `{ "console": sink }`, `const k = "console"`, `Reflect?.get(g, "console")`)
+        // can alias or mutate `console`.
+        if ts_str_decodes_to_console(ts[i]) {
             let skip_str = i > 0 && tok_non_str_one(ts[i - 1], ["module", "from"])
             if !skip_str {
                 let (slo, shi) = ts_unwrap_expr_span(ts, ends, i, i)
                 let in_bracket = slo > 0 && tok_punct(ts[slo - 1], "[") && shi + 1 < ts.len() && tok_punct(ts[shi + 1], "]")
                 let in_prop_key = slo > 0 && tok_non_str_one(ts[slo - 1], ["{", ","]) && shi + 1 < ts.len() && tok_punct(ts[shi + 1], ":")
                 let is_assigned = slo > 0 && ts_is_console_assign_op(ts[slo - 1])
-                let in_obj_reflect = ts_is_in_obj_or_reflect_call(ts, slo)
+                let in_obj_reflect = ts_is_in_obj_or_reflect_call(ts, open_of, slo)
                 if in_bracket || in_prop_key || is_assigned || in_obj_reflect {
                     mut_log = true
                     mut_debug = true
@@ -525,7 +714,7 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
                 "protected", "readonly", "override", "declare", "abstract",
                 "module", "namespace", "class", "function", "interface", "enum",
             ])
-            ts_console_check_member_mutation(ts, ends, base_lo, i, is_decl_head, mut mut_log, mut mut_debug)
+            ts_console_check_member_mutation(src, ts, ends, base_lo, i, is_decl_head, mut mut_log, mut mut_debug)
             i += 1
             continue
         }

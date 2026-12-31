@@ -1420,7 +1420,6 @@ priv fn cold_stress4_runtime_fixers() -> bool
 
     for unshadowed in [
         "const obj = { console: custom };\nconsole.log('drop');\n",
-        "export function f({ console: logger }) {\n  console.log('drop');\n}\n",
         "export function f(x = console) {\n  console.log('drop');\n}\n",
         "const fn = (console) => console.log('keep');\nconsole.log('drop');\n",
     ] {
@@ -1429,6 +1428,15 @@ priv fn cold_stress4_runtime_fixers() -> bool
         if !contains_rule(ur, "TS_DEBUG_LEFTOVER") { return false }
         let fixed_u = fix_ts(ts_cfg, "src/unshadowed.ts", unshadowed)
         if fixed_u.contains("console.log('drop');") { return false }
+    }
+    // Renamed destructuring `{ console: logger }` does NOT shadow global `console` (so TS_DEBUG_LEFTOVER
+    // still fires), while `blint fix` conservatively leaves it untouched because `{ console: logger }`
+    // reads property `console` off its argument.
+    let destruct_param = "export function f({ console: logger }) {\n  console.log('drop');\n}\n"
+    let dpr = Report {}
+    check_source(ts_cfg, "src/unshadowed.ts", destruct_param, mut dpr)
+    if !contains_rule(dpr, "TS_DEBUG_LEFTOVER") || fix_ts(ts_cfg, "src/unshadowed.ts", destruct_param) != destruct_param {
+        return false
     }
 
     // End-to-end `blint fix --pack ts` on both blockers together.
@@ -4201,14 +4209,145 @@ priv fn stress10_check_fix_conflict_unit() -> bool
     ok1 is .Ok(_) && ok2 is .Ok(_)
 }
 
+priv fn stress10_qa_console_guard_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    for keep in [
+        // 1. Array destructuring assignment targeting console.<method>
+        "const seen = [];\nconst save = s => seen.push(s);\n[console.log] = [save];\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n[[console.log]] = [[save]];\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n[globalThis.console.log] = [save];\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n[console[\"log\"]] = [save];\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n[console[\"l\\u006fg\"]] = [save];\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nfor ([console.log] of [[save]]) {}\nconsole.log(\"event\");\n",
+        // 2. Object destructuring assignment targeting console.<method>
+        "const seen = [];\nconst save = s => seen.push(s);\n({log: console.log} = {log: save});\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n({a: {log: console.log}} = {a: {log: save}});\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n({a: [console.log]} = {a: [save]});\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n[{log: console.log}] = [{log: save}];\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n({log: console[\"log\"]} = {log: save});\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nfor ({log: console.log} of [{log: save}]) {}\nconsole.log(\"event\");\n",
+        // 3. Escaped computed access on globalThis/window/self/global and escaped destructured key
+        "const seen = [];\nconst save = s => seen.push(s);\nglobalThis[\"con\\u0073ole\"].log = save;\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nglobalThis?.[\"con\\u0073ole\"].log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nwindow[\"con\\x73ole\"].log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nself[\"con\\u{73}ole\"].log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nglobal[\"con\\163ole\"].log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nconst { \"con\\u0073ole\": sink } = globalThis;\nsink.log = save;\nconsole.log(\"event\");\n",
+        // 4. Dynamic / template / variable computed property access on globalThis/window/self/global
+        "const seen = [];\nconst save = s => seen.push(s);\nglobalThis[\"con\" + \"sole\"].log = save;\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nglobalThis?.[\"con\" + \"sole\"].log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\n(globalThis as any)[\"con\" + \"sole\"].log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nconst key = [\"con\", \"sole\"].join(\"\");\nwindow[key].log = save;\nconsole.log(\"event\");\n",
+        r#"const seen = [];
+const save = s => seen.push(s);
+globalThis[`con${"sole"}`].log = save;
+console.log("event");
+"#,
+        r#"const seen = [];
+const save = s => seen.push(s);
+const t = `${(globalThis["con" + "sole"].log = save)}`;
+console.log("event");
+console.info(t);
+"#,
+        // 5. Optional chaining on Reflect / Object (`Reflect?.get`, `Object?.defineProperty`, `Object?.assign`)
+        "const seen = [];\nconst save = s => seen.push(s);\nconst sink = Reflect?.get(globalThis, \"console\");\nsink.log = save;\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nconst sink = Reflect?.get?.(globalThis, \"console\");\nsink.log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nconst sink = Reflect?.get(globalThis, \"con\" + \"sole\");\nsink.log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nconst g = globalThis;\nconst sink = Reflect?.get(g, \"console\");\nsink.log = save;\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nObject?.defineProperty(globalThis, \"console\", { value: { log: save } });\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nObject?.assign(globalThis, { console: { log: save } });\nconsole.log(\"event\");\n",
+        // 6. Destructured parameter `{console: sink}` and default-param mutation in param list
+        "const seen = [];\nconst save = s => seen.push(s);\nfunction f({console: sink}, unused = sink.log = save) {}\nf(globalThis);\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nconst f = ({console: sink}: any, _ = (sink.log = save)) => {};\nf(globalThis);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nfunction f({a: {console: sink}}: any, _ = (sink.log = save)) {}\nf({a: globalThis});\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nfunction f({console}: any, _ = (console.log = save)) {}\nf(globalThis);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst save = s => seen.push(s);\nfunction f(x = console, _ = (x.log = save)) {}\nf();\nconsole.log(\"event\");\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/qa_guard.ts", keep, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/qa_guard.ts", keep) != keep { return false }
+    }
+    // Positive controls MUST continue autofixing cleanly.
+    for (src, exp) in [
+        ("console.log(\"debug\");\nexport const x = 1;\n", "export const x = 1;\n"),
+        ("export const orig = console.log;\nconsole.log(\"debug\");\n", "export const orig = console.log;\n"),
+        ("const x = { console: custom };\nconsole.log(\"debug\");\n", "const x = { console: custom };\n"),
+        ("const arr = [console.log];\nconsole.log(\"debug\");\n", "const arr = [console.log];\n"),
+        ("const obj = { log: console.log };\nconsole.log(\"debug\");\n", "const obj = { log: console.log };\n"),
+        ("const x = globalThis[\"__SAFE__\"];\nconsole.log(\"debug\");\n", "const x = globalThis[\"__SAFE__\"];\n"),
+        ("const x = Reflect?.get(globalThis, \"__SAFE__\");\nconsole.log(\"debug\");\n", "const x = Reflect?.get(globalThis, \"__SAFE__\");\n"),
+        ("export function f(console: any) { console.log(\"local\"); }\nconsole.log(\"debug\");\n", "export function f(console: any) { console.log(\"local\"); }\n"),
+    ] {
+        if fix_ts(ts_cfg, "src/qa_clean.ts", src) != exp { return false }
+    }
+    true
+}
+
+priv fn stress10_qa_console_guard_live() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-s10-qa")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let header = "const seen = [];\nconst save = s => seen.push(s);\n"
+    let footer = "console.log(\"event\");\nconsole.info(JSON.stringify(seen));\n"
+    let repros: Vec<(str, str)> = [
+        ("r1_arr_destruct.js", "$header[console.log] = [save];\n$footer"),
+        ("r2_obj_destruct.js", "$header({log: console.log} = {log: save});\n$footer"),
+        ("r3_escaped_key.js", "${header}globalThis[\"con\\u0073ole\"].log = save;\n$footer"),
+        ("r4_dynamic_key.js", "${header}globalThis[\"con\" + \"sole\"].log = save;\n$footer"),
+        ("r5_reflect_opt.js", "${header}const sink = Reflect?.get(globalThis, \"console\");\nsink.log = save;\n$footer"),
+        ("r6_param_destruct.js", "${header}function f({console: sink}, unused = sink.log = save) {}\nf(globalThis);\n$footer"),
+    ]
+    let pos_plain = "console.log(\"debug\");\nexport const x = 1;\n"
+    let pos_orig = "export const orig = console.log;\nconsole.log(\"debug\");\n"
+    let pos_obj = "const custom = { log: () => {} };\nconst x = { console: custom };\nconsole.log(\"debug\");\n"
+    let tree: Vec<(str, str)> = [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("pos_plain.ts", pos_plain),
+        ("pos_orig.ts", pos_orig),
+        ("pos_obj.ts", pos_obj),
+    ]
+    for (name, body) in repros {
+        tree.push((name.clone(), body.clone()))
+    }
+    bsafe.fixture.write_fixture_tree(root, tree)?
+
+    // Live Node BEFORE `blint fix --pack ts`: all 6 repros must output ["event"].
+    for (name, _) in repros {
+        let .Some(out) = run_cmd_stdout(root, "node", ["./$name"]) else { return false }
+        if out.trim() != "[\"event\"]" { return false }
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let _ = run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])?
+    }
+
+    // All 6 repros must remain untouched and still output ["event"] in live Node.
+    for (name, body) in repros {
+        if (pinned(root, name, 4096) ?? "") != body { return false }
+        let .Some(out) = run_cmd_stdout(root, "node", ["./$name"]) else { return false }
+        if out.trim() != "[\"event\"]" { return false }
+    }
+
+    // All 3 positive controls must autofix cleanly.
+    if (pinned(root, "pos_plain.ts", 4096) ?? "") != "export const x = 1;\n" { return false }
+    if (pinned(root, "pos_orig.ts", 4096) ?? "") != "export const orig = console.log;\n" { return false }
+    if (pinned(root, "pos_obj.ts", 4096) ?? "") != "const custom = { log: () => {} };\nconst x = { console: custom };\n" { return false }
+    true
+}
+
 priv fn stress10_cold_stress10_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
-    if !stress10_console_destructure_unit() || !stress10_jsx_factory_gating_unit() ||
-       !stress10_check_fix_conflict_unit() {
+    if !stress10_console_destructure_unit() || !stress10_qa_console_guard_unit() ||
+       !stress10_jsx_factory_gating_unit() || !stress10_check_fix_conflict_unit() {
         return false
     }
+    if !stress10_qa_console_guard_live()? { return false }
     let tmp = std.r#test.TempDir.with_prefix("blint-s10-live")?
     defer std.r#test.TempDir.close(move tmp)?
     let root = tmp.path()
@@ -4649,6 +4788,12 @@ test "Astra QA Audit: live blint check/fix, tsc, and node parity for all 4 regre
 }
 test "Cold Stress Test #10 P0: destructured and computed console aliasing guards autofix" {
     assert stress10_console_destructure_unit()
+}
+test "Cold Stress Test #10 QA P0: destructuring, computed/escaped globalThis, Reflect?., and destructured-param console guards" {
+    assert stress10_qa_console_guard_unit()
+}
+test "Cold Stress Test #10 QA P0: live Node parity on all 6 console autofix guards and positive controls" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress10_qa_console_guard_live()? }
 }
 test "Cold Stress Test #10 Q2: implicit JSX factory exemption requires actual JSX syntax" {
     assert stress10_jsx_factory_gating_unit()
