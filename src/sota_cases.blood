@@ -1171,8 +1171,171 @@ class Suite:
     true
 }
 
-priv fn sota_secrets_loop_clock_precision() -> bool fails { NoAnswer } {
-    lockfile_and_ui_key_secret_cases()? && ts_loop_and_python_clock_precision_cases()
+priv fn astra_fn_regression_cases() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    // 4a. Exact 3-file live repo repro for all 5 Astra QA false-negative regressions:
+    // MUST return exit 1 with 5 findings (4 HIGH VACUOUS_PRECONDITION_ASSERT + 1 LOW PY_DIRECT_CLOCK),
+    // while keeping `_now()` and `TestOther.test_other` cleanly exempted.
+    let tmp = std.r#test.TempDir.with_prefix("blint-astra-fn")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let rows_ts = "let rows = [1];\nrows = [];\ntest('rows', () => {\n  for (const r of rows) {\n    expect(r).toBeTruthy();\n  }\n});\n"
+    let py_tests = r#"CASES = [1]
+CASES.clear()
+
+def test_cleared():
+    for x in CASES:
+        assert x
+
+def test_conditional(flag):
+    for x in [1] + [2] if flag else []:
+        assert x
+
+class TestEmpty:
+    CASES = []
+
+    def test_empty(self):
+        for x in self.CASES:
+            assert x
+
+class TestOther:
+    CASES = [1]
+
+    def test_other(self):
+        for x in self.CASES:
+            assert x
+"#
+    let billing_py = "from datetime import datetime, timezone\n\ndef _now():\n    return datetime.now(timezone.utc).isoformat()\n\ndef can_refund_now(deadline):\n    return datetime.now() < deadline\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("rows.test.ts", rows_ts),
+        ("test_regressions.py", py_tests),
+        ("billing.py", billing_py),
+    ])?
+    let rep_json = ""
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "contracts,python", "--json"])? != 1 { return false }
+        rep_json = std.sys.Stdio.Capture.stdout_text() ?? ""
+    }
+    let .Ok(rep) = try std.json.decode<Report>(rep_json) else { return false }
+    if rep.findings.len() != 5 { return false }
+    let high_vac: u64 = 0
+    let low_clk: u64 = 0
+    let saw_rows = false
+    let saw_cleared = false
+    let saw_cond = false
+    let saw_empty = false
+    let saw_refund = false
+    for f in rep.findings {
+        if f.rule == "VACUOUS_PRECONDITION_ASSERT" && f.severity == "HIGH" {
+            high_vac += 1
+            if f.path == "rows.test.ts" { saw_rows = true }
+            if f.symbol == "test_cleared" { saw_cleared = true }
+            if f.symbol == "test_conditional" { saw_cond = true }
+            if f.symbol == "test_empty" { saw_empty = true }
+        } else if f.rule == "PY_DIRECT_CLOCK" && f.severity == "LOW" {
+            low_clk += 1
+            if f.path == "billing.py" && f.symbol.contains("can_refund_now") { saw_refund = true }
+        }
+    }
+    if high_vac != 4 || low_clk != 1 || !saw_rows || !saw_cleared || !saw_cond || !saw_empty || !saw_refund {
+        return false
+    }
+
+    // 4b. Additional TS/JS file-level mutability & ternary edge cases.
+    let ts_must_flag: Vec<str> = [
+        "let rows = [1]; test('let', () => { for (const r of rows) { expect(r).toBeTruthy(); } });",
+        "var rows = [1]; test('var', () => { for (const r of rows) { expect(r).toBeTruthy(); } });",
+        "const rows = [1]; rows.length = 0; test('len', () => { for (const r of rows) { expect(r).toBeTruthy(); } });",
+        "const rows = [1]; beforeEach(() => { rows.splice(0); }); test('sp', () => { for (const r of rows) { expect(r).toBeTruthy(); } });",
+        "const rows = [1]; rows.pop(); test('pop', () => { for (const r of rows) { expect(r).toBeTruthy(); } });",
+        "const rows = [1]; rows.shift(); test('sh', () => { for (const r of rows) { expect(r).toBeTruthy(); } });",
+        "const rows = new Set([1]); rows.clear(); test('clr', () => { for (const r of rows) { expect(r).toBeTruthy(); } });",
+        "test('tern-bad', () => { for (const x of flag ? ['a'] as const : []) { expect(x).toBeTruthy(); } });",
+        "test('tern-add', () => { for (const x of flag ? ['a'] + ['b'] : []) { expect(x).toBeTruthy(); } });",
+    ]
+    for src in ts_must_flag {
+        let r = contract_hits("rows.test.ts", src)
+        if r.findings.len() != 1 || r.findings[0].rule != "VACUOUS_PRECONDITION_ASSERT" { return false }
+    }
+    let ts_must_pass: Vec<str> = [
+        "const MODES = ['full', 'compact'] as const;\ntest('const', () => { for (const m of MODES) { expect(m).toBeTruthy(); } });",
+        "test('tern-ok', () => { for (const x of flag ? ['a'] as const : ['b'] as const) { expect(x).toBeTruthy(); } });",
+    ]
+    for src in ts_must_pass {
+        if !contract_hits("rows.test.ts", src).findings.is_empty() { return false }
+    }
+
+    // 4c. Additional Python module-level, cross-class & conditional edge cases.
+    let py_must_flag: Vec<str> = [
+        "CASES = [1]\nCASES = []\ndef test_re():\n    for x in CASES:\n        assert x\n",
+        "CASES = [1]\nCASES.pop()\ndef test_pop():\n    for x in CASES:\n        assert x\n",
+        "CASES = [1]\nCASES.remove(1)\ndef test_rm():\n    for x in CASES:\n        assert x\n",
+        "CASES = [1]\ndel CASES\ndef test_del():\n    for x in CASES:\n        assert x\n",
+        "CASES = [1]\ndef reset():\n    CASES.clear()\ndef test_fn_clr():\n    for x in CASES:\n        assert x\n",
+        "def test_cond2(flag):\n    for x in [] if flag else [1] + [2]:\n        assert x\n",
+        "def test_and(flag):\n    for x in flag and [1] + [2]:\n        assert x\n",
+        "class TestOther:\n    CASES = [1]\nclass TestNoAttr:\n    def test_missing(self):\n        for x in self.CASES:\n            assert x\n",
+        "class TestMut:\n    CASES = [1]\n    def setUp(self):\n        self.CASES.clear()\n    def test_mut(self):\n        for x in self.CASES:\n            assert x\n",
+    ]
+    for src in py_must_flag {
+        let r = contract_hits("test_edge.py", src)
+        if r.findings.len() != 1 || r.findings[0].rule != "VACUOUS_PRECONDITION_ASSERT" { return false }
+    }
+    let py_must_pass: Vec<str> = [
+        "def test_cond_both(flag):\n    for x in [1] + [2] if flag else [3]:\n        assert x\n",
+        "def test_paren_cond(flag):\n    for x in ([1] if flag else []) + [2]:\n        assert x\n",
+    ]
+    for src in py_must_pass {
+        if !contract_hits("test_edge.py", src).findings.is_empty() { return false }
+    }
+
+    // 4d. Exact clock-helper allowlist: business functions with `_now`/`_clock`/`_timestamp` MUST flag!
+    let py_cfg = Config { packs: ["python"] }
+    for bad_fn in [
+        "from datetime import datetime\ndef can_refund_now(deadline):\n    return datetime.now() < deadline\n",
+        "from datetime import datetime\ndef check_clock():\n    return datetime.now()\n",
+        "from datetime import datetime\ndef validate_timestamp():\n    return datetime.now()\n",
+        "from datetime import datetime\ndef now_process_order():\n    return datetime.now()\n",
+    ] {
+        let br = Report {}
+        check_source(py_cfg, "lib/billing.py", bad_fn, mut br)
+        if !contains_rule(br, "PY_DIRECT_CLOCK") { return false }
+    }
+    let exact_helpers = r#"from datetime import datetime, timezone, date
+import time
+def _now(): return datetime.now(timezone.utc)
+def _utc_now(): return datetime.now(timezone.utc)
+def _utcnow(): return datetime.utcnow()
+def _now_iso(): return datetime.now(timezone.utc).isoformat()
+def _now_ms(): return int(time.time() * 1000)
+def _now_ns(): return int(time.time() * 1000000000)
+def _now_s(): return int(time.time())
+def _now_sec(): return int(time.time())
+def _now_ts(): return time.time()
+def _now_utc(): return datetime.now(timezone.utc)
+def _utc_iso(): return datetime.now(timezone.utc).isoformat()
+def _current_time(): return time.time()
+def _current_ts(): return time.time()
+def _get_now(): return datetime.now(timezone.utc)
+def _monotonic(): return time.monotonic()
+def _monotonic_ms(): return int(time.monotonic() * 1000)
+def _monotonic_ns(): return int(time.monotonic() * 1000000000)
+def _today(): return date.today()
+def _timestamp(): return time.time()
+def _iso_now(): return datetime.now(timezone.utc).isoformat()
+"#
+    let er = Report {}
+    check_source(py_cfg, "lib/clock.py", exact_helpers, mut er)
+    !contains_rule(er, "PY_DIRECT_CLOCK")
+}
+
+priv fn sota_secrets_loop_clock_precision() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    lockfile_and_ui_key_secret_cases()? && ts_loop_and_python_clock_precision_cases() && astra_fn_regression_cases()?
 }
 
 // Torture #51: Independent QA audit regression suite (all items).
@@ -1215,5 +1378,8 @@ test "Side-effect-safe unused imports, .key property access precision, and Pytho
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_side_effect_and_key_precision()? }
 }
 test "Lockfile SRI hashes, benign UI/storage keys, TS literal array loops, and Python clock/assertion precision" {
-    assert sota_secrets_loop_clock_precision()?
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_secrets_loop_clock_precision()? }
+}
+test "Astra QA audit false-negative regression suite" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert astra_fn_regression_cases()? }
 }

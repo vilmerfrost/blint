@@ -220,16 +220,93 @@ priv fn all_args_nonempty(ts: [JsTok], ends: [u64], open: u64, close: u64, known
     count > 0
 }
 
+priv fn nonempty_conditional(ts: [JsTok], ends: [u64], start: u64, limit: u64, known: Set<str>) -> Option<bool> {
+    if has_top_level_tok(ts, ends, start, limit, "if") || has_top_level_tok(ts, ends, start, limit, "else") {
+        let if_idx = limit
+        let k = start
+        while k < limit {
+            if token_at(ts, k, "if") { if_idx = k; break }
+            if ends[k] < limit { k = ends[k] }
+            k += 1
+        }
+        if if_idx >= limit { return .Some(false) }
+        let need: u64 = 1
+        let else_idx = limit
+        let j = if_idx + 1
+        while j < limit {
+            if token_at(ts, j, "if") {
+                need += 1
+            } else if token_at(ts, j, "else") {
+                need -= 1
+                if need == 0 { else_idx = j; break }
+            } else if ends[j] < limit {
+                j = ends[j]
+            }
+            j += 1
+        }
+        if else_idx >= limit { return .Some(false) }
+        return .Some(nonempty_iterable(ts, ends, start, if_idx, known) &&
+            nonempty_iterable(ts, ends, else_idx + 1, limit, known))
+    }
+    if has_top_level_tok(ts, ends, start, limit, "?") || has_top_level_tok(ts, ends, start, limit, ":") {
+        let q_idx = limit
+        let k = start
+        while k < limit {
+            if token_at(ts, k, "?") { q_idx = k; break }
+            if ends[k] < limit { k = ends[k] }
+            k += 1
+        }
+        if q_idx >= limit { return .Some(false) }
+        let need: u64 = 1
+        let colon_idx = limit
+        let j = q_idx + 1
+        while j < limit {
+            if token_at(ts, j, "?") {
+                need += 1
+            } else if token_at(ts, j, ":") {
+                need -= 1
+                if need == 0 { colon_idx = j; break }
+            } else if ends[j] < limit {
+                j = ends[j]
+            }
+            j += 1
+        }
+        if colon_idx >= limit { return .Some(false) }
+        return .Some(nonempty_iterable(ts, ends, q_idx + 1, colon_idx, known) &&
+            nonempty_iterable(ts, ends, colon_idx + 1, limit, known))
+    }
+    .None
+}
+
+priv fn has_lower_prec_than_add(ts: [JsTok], ends: [u64], start: u64, limit: u64) -> bool {
+    let k = start
+    while k < limit {
+        if ts[k].kind != JTK_STR && is_one(ts[k].text, [
+            "and", "or", "not", "if", "else", "in", "is", "lambda",
+            "&&", "||", "??", "?", ":", "==", "!=", "===", "!==",
+            "<", ">", "<=", ">=", "=", ":="
+        ]) { return true }
+        if ends[k] < limit { k = ends[k] }
+        k += 1
+    }
+    false
+}
+
 priv fn nonempty_iterable(ts: [JsTok], ends: [u64], start: u64, raw_limit: u64, known: Set<str>) -> bool {
-    let limit = strip_ts_type_tail(ts, ends, start, raw_limit)
-    if start >= limit { return false }
+    if start >= raw_limit { return false }
     // Unparenthesized tuple: e.g. `for x in "a", "b":`
-    if !token_at(ts, start, "*") && has_top_level_tok(ts, ends, start, limit, ",") &&
-       !has_top_level_tok(ts, ends, start, limit, "for") {
+    if !token_at(ts, start, "*") && has_top_level_tok(ts, ends, start, raw_limit, ",") &&
+       !has_top_level_tok(ts, ends, start, raw_limit, "for") {
         return true
     }
-    // Sequence concatenation with `+`: non-empty if any top-level operand is provably non-empty.
-    if has_top_level_tok(ts, ends, start, limit, "+") {
+    // Top-level conditional expressions (`A if cond else B` or `cond ? A : B`):
+    // non-empty ONLY if BOTH branches are independently proven non-empty.
+    if nonempty_conditional(ts, ends, start, raw_limit, known) is .Some(ok) { return ok }
+    let limit = strip_ts_type_tail(ts, ends, start, raw_limit)
+    if start >= limit { return false }
+    // Sequence concatenation with `+`: non-empty if no lower-precedence operator is at top level
+    // and at least one top-level operand is provably non-empty.
+    if !has_lower_prec_than_add(ts, ends, start, limit) && has_top_level_tok(ts, ends, start, limit, "+") {
         let seg = start
         let k = start
         while k <= limit {
@@ -307,29 +384,265 @@ priv fn nonempty_iterable(ts: [JsTok], ends: [u64], start: u64, raw_limit: u64, 
     false
 }
 
-// Collect provably non-empty module-level and class-level constant assignments in the same file
-// so tests iterating `for x in CASES:` or `for x in self.CASES:` are recognized without false positives.
-priv fn collect_file_nonempty(ts: [JsTok], ends: [u64], py: bool) -> Set<str> {
-    let known = Set.new<str>()
+priv struct ClassSpan {
+    open_idx: u64,
+    close_idx: u64,
+    body_depth: u64,
+    name: str,
+}
+
+priv struct FileNonempty {
+    module_vars: Set<str>,
+    class_spans: Vec<ClassSpan>,
+    class_vars: Map<u64, Set<str>>,
+}
+
+priv fn empty_file_nonempty() -> FileNonempty {
+    FileNonempty {
+        module_vars: Set.new<str>(),
+        class_spans: [],
+        class_vars: Map.new<u64, Set<str>>(),
+    }
+}
+
+priv fn enclosing_class_span(spans: [ClassSpan], tok_idx: u64) -> Option<ClassSpan> {
+    let best: Option<ClassSpan> = .None
+    for sp in spans {
+        if sp.open_idx < tok_idx && tok_idx < sp.close_idx {
+            let take = match best {
+                .None => true,
+                .Some(cur) => sp.open_idx > cur.open_idx,
+            }
+            if take { best = .Some(ClassSpan { open_idx: sp.open_idx, close_idx: sp.close_idx, body_depth: sp.body_depth, name: sp.name.clone() }) }
+        }
+    }
+    best
+}
+
+priv fn scoped_file_nonempty(info: FileNonempty, tok_idx: u64) -> Set<str> {
+    let out = info.module_vars.clone()
+    if enclosing_class_span(info.class_spans, tok_idx) is .Some(sp) {
+        if (try info.class_vars.get(sp.open_idx)) is .Ok(attrs) {
+            for attr in attrs.items_view() {
+                let _ = out.insert("self.$attr")
+            }
+        }
+    }
+    out
+}
+
+priv fn is_mutating_method(m: str, py: bool) -> bool {
+    if py {
+        is_one(m, ["clear", "pop", "popitem", "remove", "discard",
+                   "difference_update", "intersection_update", "symmetric_difference_update"])
+    } else {
+        is_one(m, ["clear", "pop", "shift", "splice", "delete"])
+    }
+}
+
+priv fn is_destructive_aug_assign(ts: [JsTok], ends: [u64], after: u64, at_stmt: bool) -> bool {
+    let eq = after
+    if at_stmt && token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, ts.len()) }
+    eq < ts.len() && (is_one(ts[eq].text, ["*=", "/=", "//=", "%=", "-=", "&=", "^=", ">>=", "<<=", "**=", "@="]) ||
+        (is_one(ts[eq].text, ["&", "^", ">", "<", "**"]) && eq + 1 < ts.len() && is_one(ts[eq + 1].text, ["=", ">="])))
+}
+
+priv fn is_plain_assign_after(ts: [JsTok], ends: [u64], after: u64, at_stmt: bool) -> bool {
+    if after >= ts.len() { return false }
+    if token_at(ts, after, "=") { return true }
+    if at_stmt && token_at(ts, after, ":") {
+        let eq = skip_ts_return_type(ts, ends, after, ts.len())
+        return eq < ts.len() && token_at(ts, eq, "=")
+    }
+    false
+}
+
+priv fn is_unpack_lhs(ts: [JsTok], ends: [u64], after: u64) -> bool {
+    if after >= ts.len() || !token_at(ts, after, ",") { return false }
+    let j = after + 1
+    while j < ts.len() {
+        if token_at(ts, j, "=") { return true }
+        if is_one(ts[j].text, [";", "{", "}", ":"]) { return false }
+        if ends[j] < ts.len() { j = ends[j] }
+        j += 1
+    }
+    false
+}
+
+priv fn drop_class_var(open_idx: u64, attr: str, mut class_vars: Map<u64, Set<str>>) {
+    if (try class_vars.get(open_idx)) is .Ok(attrs) {
+        if attrs.contains(attr) {
+            let next = attrs.clone()
+            let _ = next.remove(attr)
+            class_vars.insert(open_idx, move next)
+        }
+    }
+}
+
+priv fn drop_named_class_var(cname: str, attr: str, spans: [ClassSpan], mut class_vars: Map<u64, Set<str>>) {
+    for sp in spans {
+        if sp.name == cname { drop_class_var(sp.open_idx, attr, mut class_vars) }
+    }
+}
+
+priv fn target_is_mutated_or_reassigned(ts: [JsTok], ends: [u64], start_idx: u64, after: u64, py: bool,
+                                        pdepth: u64, at_stmt: bool, is_def: bool) -> bool {
+    if after >= ts.len() { return false }
+    // Mutating method call: `.clear(`, `.pop(`, `.splice(`, etc.
+    if after + 2 < ts.len() && (token_at(ts, after, ".") || (!py && token_at(ts, after, "?."))) &&
+       ts[after + 1].kind == JTK_IDENT && token_at(ts, after + 2, "(") &&
+       is_mutating_method(ts[after + 1].text, py) {
+        return true
+    }
+    // JS/TS `.length` mutation: `rows.length = 0`, `rows.length--`, `--rows.length`, etc.
+    if !py && after + 1 < ts.len() && sequence(ts, after, [".", "length"]) {
+        if (after + 2 < ts.len() && is_one(ts[after + 2].text, ["=", "-=", "/=", "%=", "++", "--"])) ||
+           (start_idx > 0 && is_one(ts[start_idx - 1].text, ["++", "--"])) {
+            return true
+        }
+    }
+    // Python slice assignment: `CASES[:] = []`
+    if py && token_at(ts, after, "[") && ends[after] < ts.len() {
+        let close = ends[after]
+        if close + 1 < ts.len() && token_at(ts, close + 1, "=") && has_top_level_tok(ts, ends, after + 1, close, ":") {
+            return true
+        }
+    }
+    // Destructive compound assignment (`*=`, `-=`, etc.)
+    if is_destructive_aug_assign(ts, ends, after, at_stmt) { return true }
+    // Walrus reassignment (`:=`)
+    if py && token_at(ts, after, ":=") { return true }
+    // Plain reassignment or unpacking LHS (outside original single declaration)
+    if !is_def && pdepth == 0 && (is_plain_assign_after(ts, ends, after, at_stmt) || (py && is_unpack_lhs(ts, ends, after))) {
+        return true
+    }
+    false
+}
+
+priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
+                                 spans: [ClassSpan],
+                                 module_def_idx: Map<str, u64>,
+                                 class_def_idx: Map<str, u64>,
+                                 module_group: Map<str, u64>,
+                                 mut module_vars: Set<str>,
+                                 mut class_vars: Map<u64, Set<str>>) {
+    if module_vars.is_empty() && class_vars.is_empty() { return }
+    let pdepth: u64 = 0
     let depth: u64 = 0
-    let class_depth: u64 = 0
+    for k in 0..ts.len() {
+        if token_at(ts, k, "{") { depth += 1; continue }
+        if token_at(ts, k, "}") { if depth > 0 { depth -= 1 }; continue }
+        if token_at(ts, k, "(") || token_at(ts, k, "[") { pdepth += 1; continue }
+        if token_at(ts, k, ")") || token_at(ts, k, "]") { if pdepth > 0 { pdepth -= 1 }; continue }
+        if ts[k].kind != JTK_IDENT { continue }
+        let w = ts[k].text
+        let inner_cls: Option<ClassSpan> = if py { enclosing_class_span(spans, k) } else { .None }
+        if (py && w == "del") || (!py && w == "delete") {
+            let p = k + 1
+            while p < ts.len() && !token_at(ts, p, ";") && (py || ts[p].line == ts[k].line) {
+                if ts[p].kind == JTK_IDENT && (p == k + 1 || is_one(ts[p - 1].text, [",", "("])) {
+                    if py && p + 2 < ts.len() && token_at(ts, p + 1, ".") && ts[p + 2].kind == JTK_IDENT {
+                        let owner = ts[p].text
+                        let attr = ts[p + 2].text
+                        if is_one(owner, ["self", "cls"]) {
+                            if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, attr, mut class_vars) }
+                        } else {
+                            drop_named_class_var(owner, attr, spans, mut class_vars)
+                        }
+                    } else {
+                        invalidate_known_group(ts[p].text, mut module_vars, module_group)
+                        if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, ts[p].text, mut class_vars) }
+                    }
+                }
+                if is_one(ts[p].text, ["[", "{"]) && ends[p] < ts.len() { p = ends[p] }
+                p += 1
+            }
+            continue
+        }
+        if k > 0 && (token_at(ts, k - 1, ".") || token_at(ts, k - 1, "?.")) { continue }
+        let at_stmt = k == 0 || token_at(ts, k - 1, ";") || token_at(ts, k - 1, "{") ||
+            token_at(ts, k - 1, "}") || (!py && ts[k - 1].line < ts[k].line)
+        // Shape A: Python `self.ATTR` / `cls.ATTR` / `ClassName.ATTR` mutation or reassignment.
+        if py && k + 2 < ts.len() && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT {
+            let attr = ts[k + 2].text
+            if target_is_mutated_or_reassigned(ts, ends, k, k + 3, true, pdepth, at_stmt, false) {
+                if is_one(w, ["self", "cls"]) {
+                    if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, attr, mut class_vars) }
+                } else {
+                    drop_named_class_var(w, attr, spans, mut class_vars)
+                }
+            }
+        }
+        // Shape B: Bare identifier mutation or reassignment.
+        let in_direct_class_body = match inner_cls {
+            .Some(sp) => depth == sp.body_depth,
+            .None => false,
+        }
+        let is_mod_def = match try module_def_idx.get(w) {
+            .Ok(idx) => idx == k,
+            .Err(_) => false,
+        }
+        if (module_vars.contains(w) || module_group.contains(w)) &&
+           target_is_mutated_or_reassigned(ts, ends, k, k + 1, py, pdepth, at_stmt, is_mod_def) {
+            // A Python class-body attribute assignment (`CASES = []` directly inside `class C:`)
+            // defines C.CASES rather than reassigning module-level CASES, unless it's a method mutation.
+            let is_only_class_assign = py && in_direct_class_body && !is_mod_def &&
+                pdepth == 0 && is_plain_assign_after(ts, ends, k + 1, at_stmt)
+            if !is_only_class_assign {
+                invalidate_known_group(w, mut module_vars, module_group)
+            }
+        }
+        if inner_cls is .Some(sp) {
+            let ck = "${sp.open_idx}:$w"
+            let is_cls_def = in_direct_class_body && match try class_def_idx.get(ck) {
+                .Ok(idx) => idx == k,
+                .Err(_) => false,
+            }
+            if target_is_mutated_or_reassigned(ts, ends, k, k + 1, true, pdepth, at_stmt, is_cls_def) {
+                drop_class_var(sp.open_idx, w, mut class_vars)
+            }
+        }
+    }
+}
+
+// Collect provably non-empty module-level and class-level constant assignments in the same file
+// so tests iterating `for x in CASES:` or `for x in self.CASES:` are recognized without false positives,
+// while strictly rejecting mutable bindings, reassignments, in-place mutations, and cross-class leakage.
+priv fn collect_file_nonempty(ts: [JsTok], ends: [u64], py: bool) -> FileNonempty {
+    let module_vars = Set.new<str>()
+    let module_def_idx = Map.new<str, u64>()
+    let module_bad = Set.new<str>()
+    let module_group = Map.new<str, u64>()
+    let next_gid: u64 = 0
+    let class_spans: Vec<ClassSpan> = []
+    let class_vars = Map.new<u64, Set<str>>()
+    let class_def_idx = Map.new<str, u64>()
+    let class_bad = Set.new<str>()
+    let class_stack: Vec<(u64, u64)> = []
+    let depth: u64 = 0
     let i: u64 = 0
     while i < ts.len() {
         let t = ts[i]
         if token_at(ts, i, "{") { depth += 1; i += 1; continue }
         if token_at(ts, i, "}") {
             if depth > 0 { depth -= 1 }
-            if class_depth > 0 && depth < class_depth { class_depth = 0 }
+            while !class_stack.is_empty() && depth < class_stack[class_stack.len() - 1].1 {
+                let _ = class_stack.pop() catch { std.NotFound { .. } => { break } }
+            }
             i += 1
             continue
         }
         if t.kind != JTK_IDENT { i += 1; continue }
-        if py && t.text == "class" && depth == 0 {
+        let at_class_parent = depth == 0 || (!class_stack.is_empty() && depth == class_stack[class_stack.len() - 1].1)
+        if py && t.text == "class" && at_class_parent {
             if py_suite(ts, ends, i + 1) is .Some(pair) {
-                // Step into the class body opening `{` so depth becomes 1 and class_depth = 1.
+                let cname = if i + 1 < ts.len() && ts[i + 1].kind == JTK_IDENT { ts[i + 1].text.clone() } else { "" }
                 if pair.0 >= 2 && token_at(ts, pair.0 - 1, "{") {
-                    class_depth = depth + 1
-                    i = pair.0 - 1
+                    let open_idx = pair.0 - 1
+                    let body_depth = depth + 1
+                    class_spans.push(ClassSpan { open_idx, close_idx: pair.1, body_depth, name: move cname })
+                    class_stack.push((open_idx, body_depth))
+                    i = open_idx
                     continue
                 }
             }
@@ -343,44 +656,89 @@ priv fn collect_file_nonempty(ts: [JsTok], ends: [u64], py: bool) -> Set<str> {
             }
         }
         let in_module = depth == 0
-        let in_class = py && class_depth > 0 && depth == class_depth
-        if !in_module && !in_class { i += 1; continue }
+        let cur_class: Option<u64> = if py && !class_stack.is_empty() && depth == class_stack[class_stack.len() - 1].1 {
+            .Some(class_stack[class_stack.len() - 1].0)
+        } else { .None }
+        if !in_module && cur_class.is_none() { i += 1; continue }
         let at_stmt = i == 0 || token_at(ts, i - 1, ";") || token_at(ts, i - 1, "{") ||
-            token_at(ts, i - 1, "}") || (!py && ts[i - 1].line < t.line)
+            token_at(ts, i - 1, "}") || (!py && (token_at(ts, i - 1, "export") || ts[i - 1].line < t.line))
         if !at_stmt { i += 1; continue }
         let lhs = ""
+        let lhs_idx: u64 = i
         let eq = ts.len()
-        if !py && is_one(t.text, ["const", "let", "var"]) && i + 3 < ts.len() && ts[i + 1].kind == JTK_IDENT {
+        if !py && t.text == "const" && i + 3 < ts.len() && ts[i + 1].kind == JTK_IDENT {
             lhs = ts[i + 1].text.clone()
+            lhs_idx = i + 1
             eq = i + 2
             if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, ts.len()) }
-        } else if py && !is_one(t.text, ["if", "for", "while", "def", "class", "from", "import", "return", "with", "try", "except", "elif", "else", "pass", "del", "raise", "assert"]) {
+        } else if py && !is_one(t.text, ["if", "for", "while", "def", "class", "from", "import", "return", "with", "try", "except", "elif", "else", "pass", "del", "raise", "assert", "global", "nonlocal", "async", "await", "yield"]) {
             lhs = t.text.clone()
+            lhs_idx = i
             eq = i + 1
             if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, ts.len()) }
         }
         if !lhs.is_empty() && eq + 1 < ts.len() && token_at(ts, eq, "=") {
             let rhs_end = eq + 1
             while rhs_end < ts.len() && !token_at(ts, rhs_end, ";") &&
+                  !(!py && token_at(ts, rhs_end, ",")) &&
                   (py || rhs_end == eq + 1 || ts[rhs_end].line == ts[rhs_end - 1].line) {
                 if ends[rhs_end] < ts.len() { rhs_end = ends[rhs_end] }
                 rhs_end += 1
             }
-            let ok = nonempty_iterable(ts, ends, eq + 1, rhs_end, known)
-            if in_class {
-                let sk = "self.$lhs"
-                if ok { let _ = known.insert(move sk) } else { let _ = known.remove(sk) }
-            } else if ok {
-                let _ = known.insert(move lhs)
+            if cur_class is .Some(open_idx) {
+                let ck = "$open_idx:$lhs"
+                let eval_known = module_vars.clone()
+                if (try class_vars.get(open_idx)) is .Ok(existing) {
+                    for attr in existing.items_view() { let _ = eval_known.insert(attr.clone()) }
+                }
+                if class_def_idx.contains(ck) || class_bad.contains(ck) {
+                    let _ = class_bad.insert(move ck)
+                    drop_class_var(open_idx, lhs, mut class_vars)
+                } else if nonempty_iterable(ts, ends, eq + 1, rhs_end, eval_known) {
+                    class_def_idx.insert(move ck, lhs_idx)
+                    let updated = match try class_vars.get(open_idx) {
+                        .Ok(cur) => cur.clone(),
+                        .Err(_) => Set.new<str>(),
+                    }
+                    let _ = updated.insert(move lhs)
+                    class_vars.insert(open_idx, move updated)
+                } else {
+                    let _ = class_bad.insert(move ck)
+                    drop_class_var(open_idx, lhs, mut class_vars)
+                }
+            } else if module_def_idx.contains(lhs) || module_bad.contains(lhs) {
+                let _ = module_bad.insert(lhs.clone())
+                invalidate_known_group(lhs, mut module_vars, module_group)
             } else {
-                let _ = known.remove(lhs)
+                let ok = nonempty_iterable(ts, ends, eq + 1, rhs_end, module_vars)
+                if ok {
+                    module_def_idx.insert(lhs.clone(), lhs_idx)
+                    if assign_rhs_ident(ts, ends, eq + 1, rhs_end) is .Some(rhs_name) {
+                        if rhs_name != lhs {
+                            let gid = module_group.get(rhs_name) ?? 0u64
+                            if gid != 0 {
+                                module_group.insert(lhs.clone(), gid)
+                            } else if module_vars.contains(rhs_name) {
+                                next_gid += 1
+                                module_group.insert(rhs_name.clone(), next_gid)
+                                module_group.insert(lhs.clone(), next_gid)
+                            }
+                        }
+                    }
+                    let _ = module_vars.insert(move lhs)
+                } else {
+                    let _ = module_bad.insert(lhs.clone())
+                    invalidate_known_group(lhs, mut module_vars, module_group)
+                }
             }
             i = rhs_end
             continue
         }
         i += 1
     }
-    known
+    invalidate_file_nonempty(ts, ends, py, class_spans, module_def_idx, class_def_idx, module_group,
+                             mut module_vars, mut class_vars)
+    FileNonempty { module_vars, class_spans, class_vars }
 }
 
 // A non-empty literal collection (list, tuple, set, dict, string, positive range)
@@ -624,7 +982,7 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                 if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, end) }
                 if eq + 1 < end && token_at(ts, eq, "=") {
                     let rhs_end = eq + 1
-                    while rhs_end < end && !token_at(ts, rhs_end, ";") &&
+                    while rhs_end < end && !token_at(ts, rhs_end, ";") && !token_at(ts, rhs_end, ",") &&
                           (rhs_end == eq + 1 || ts[rhs_end].line == ts[rhs_end - 1].line) {
                         if ends[rhs_end] < end { rhs_end = ends[rhs_end] }
                         rhs_end += 1

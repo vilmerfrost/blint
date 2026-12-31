@@ -29,14 +29,13 @@ priv fn py_is_clock_helper(name: str) -> bool {
     if lo.is_empty() { return false }
     is_one(lo, [
         "main", "now", "utc_now", "utcnow", "now_utc", "now_iso", "iso_now",
-        "now_ms", "now_s", "now_ns", "now_ts", "now_epoch", "now_str", "now_stamp",
-        "today", "monotonic", "monotonic_ns", "monotonic_s", "perf_counter",
+        "now_ms", "now_ns", "now_s", "now_sec", "now_ts", "now_epoch", "now_str", "now_stamp",
+        "utc_iso", "today", "monotonic", "monotonic_ms", "monotonic_ns", "monotonic_s", "perf_counter",
         "clock", "default_clock", "system_clock", "wall_clock",
-        "get_time", "get_now", "current_time", "current_timestamp",
+        "get_time", "get_now", "current_time", "current_ts", "current_timestamp",
         "timestamp", "iso_timestamp", "utc_timestamp", "stamp",
         "elapsed", "elapsed_ms", "elapsed_s", "time_now", "epoch_now", "unix_time"
-    ]) || lo.starts_with("now_") || lo.ends_with("_now") ||
-       lo.ends_with("_clock") || lo.ends_with("_timestamp") || lo.ends_with("_monotonic")
+    ])
 }
 
 priv fn py_is_logging_fn(name: str) -> bool {
@@ -504,7 +503,8 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
                     if py_suite(ts, ends, i + 2) is .Some(pair) {
                         let (start, end) = pair
                         if start < end && end <= ts.len() {
-                            test_contract(cfg, path, ts[i + 1].text, ts, ends, start, end, file_known, mut out)
+                            let scoped = scoped_file_nonempty(file_known, i)
+                            test_contract(cfg, path, ts[i + 1].text, ts, ends, start, end, scoped, mut out)
                         }
                     }
                 }
