@@ -243,61 +243,41 @@ priv fn removable_debug_stmt_end(ts: [JsTok], ends: [u64], idx: u64) -> Option<u
     .None
 }
 
-priv fn stmt_starts_cleanly_at(ts: [JsTok], open_of: [u64], st: u64) -> bool {
-    if st == 0 { return true }
-    let prev = ts[st - 1]
-    if tok_non_str_one(prev, ["{", ";"]) { return true }
-    prev.line < ts[st].line && is_safe_prev_delete_tok(ts, open_of, st - 1)
-}
-
-// Return true if deleting the standalone statement at `ts[first..=last]` (potentially along
-// with adjacent removable debug statements) would promote a following string-literal
-// statement (such as `"use strict";`) into the directive prologue of a script or `{ ... }` body.
-priv fn line_would_promote_directive(src: [u8], ts: [JsTok], ends: [u64], open_of: [u64], first: u64, last: u64) -> bool {
-    let q = last + 1
-    let steps: u64 = 0
-    while q < ts.len() && steps < 64 {
-        if removable_debug_stmt_end(ts, ends, q) is .Some(next_q) {
-            q = next_q
-            steps += 1
-            continue
+// Mark lines of standalone removable debug statements (`debugger;` / `console.log(...)` /
+// `console.debug(...)`) whose deletion (alone or together with adjacent removable debug
+// statements) would promote a following string-literal statement (such as `"use strict";`)
+// into the directive prologue of a script or `{ ... }` body. Runs in O(N) with no loop cap.
+priv fn mark_directive_prologue_unsafe(src: [u8], ts: [JsTok], ends: [u64], mut unsafe: Set<u64>) {
+    let starts: Vec<u64> = [0]
+    for i in 0..ts.len() {
+        if tok_punct(ts[i], "{") && i + 1 < ts.len() {
+            starts.push(i + 1)
         }
-        break
     }
-    if directive_str_stmt_end(src, ts, q).is_none() { return false }
-    let p = first
-    let back_steps: u64 = 0
-    while p > 0 && back_steps < 64 {
-        if tok_punct(ts[p - 1], "{") { return true }
-        let e = if tok_punct(ts[p - 1], ";") {
-            if p < 2 || tok_non_str_one(ts[p - 2], [";", "{"]) { return false }
-            p - 2
-        } else {
-            p - 1
-        }
-        if is_non_template_str_tok(src, ts[e]) && stmt_starts_cleanly_at(ts, open_of, e) {
-            p = e
-            back_steps += 1
-            continue
-        }
-        if tok_ident(ts[e], "debugger") && stmt_starts_cleanly_at(ts, open_of, e) {
-            p = e
-            back_steps += 1
-            continue
-        }
-        if tok_punct(ts[e], ")") && open_of[e] < ts.len() {
-            let op = open_of[e]
-            if op >= 3 && tok_ident(ts[op - 3], "console") && tok_punct(ts[op - 2], ".") &&
-               ts[op - 1].kind == JTK_IDENT && is_one(ts[op - 1].text, ["log", "debug"]) &&
-               stmt_starts_cleanly_at(ts, open_of, op - 3) {
-                p = op - 3
-                back_steps += 1
+    for pos in starts {
+        let q = pos
+        let pending: Vec<(u64, u64)> = []
+        while q < ts.len() {
+            if removable_debug_stmt_end(ts, ends, q) is .Some(next_q) {
+                let lo = ts[q].line.to_u64()
+                let hi = ts[next_q - 1].line.to_u64()
+                pending.push((lo, hi))
+                q = next_q
                 continue
             }
+            if directive_str_stmt_end(src, ts, q) is .Some(next_q) {
+                if !pending.is_empty() {
+                    for (lo, hi) in pending {
+                        for ln in lo..(hi + 1) { unsafe.insert(ln) }
+                    }
+                    pending = []
+                }
+                q = next_q
+                continue
+            }
+            break
         }
-        return false
     }
-    p == 0
 }
 
 // Collect 1-based line numbers whose immediately preceding OR immediately following
@@ -311,6 +291,7 @@ priv fn collect_unsafe_delete_lines(src: [u8], start_line: u32, mut unsafe: Set<
     for i in 0..ts.len() {
         if ends[i] < ts.len() { open_of[ends[i]] = i }
     }
+    mark_directive_prologue_unsafe(src, ts, ends, mut unsafe)
     let i: u64 = 0
     while i < ts.len() {
         let line = ts[i].line
@@ -320,8 +301,7 @@ priv fn collect_unsafe_delete_lines(src: [u8], start_line: u32, mut unsafe: Set<
         let prev_safe = if first == 0 { true } else { is_safe_prev_delete_tok(ts, open_of, first - 1) }
         let next_cont = last + 1 < ts.len() && (is_next_continuation_tok(ts[last + 1]) ||
             (ts[last + 1].kind == JTK_STR && ts[last + 1].start.to_u64() < src.len() && src[ts[last + 1].start.to_u64()] == '`'))
-        let promotes_dir = line_would_promote_directive(src, ts, ends, open_of, first, last)
-        if !prev_safe || next_cont || promotes_dir { unsafe.insert(line.to_u64()) }
+        if !prev_safe || next_cont { unsafe.insert(line.to_u64()) }
         i += 1
     }
     true

@@ -192,13 +192,19 @@ priv fn collect_template_idents(src: [u8], ts: [JsTok], import_mask: [bool], sha
                 let expr_end = js_template_expr_end(raw_tpl, expr_start)
                 let expr_raw = raw_tpl[expr_start..expr_end]
                 let (ets, _, _, ok) = lex_js(expr_raw, 1, 65536)
+                let has_eval_ident = for et in ets {
+                    if tok_ident(et, "eval") { break true }
+                } else { false }
+                let eends: Vec<u64> = if has_eval_ident {
+                    let ef = Facts {}
+                    js_delimiters(ets, mut ef)
+                } else { [] }
                 for ek in 0..ets.len() {
                     let et = ets[ek]
                     if et.kind == JTK_IDENT {
                         let after_dot = ek > 0 && tok_non_str_one(ets[ek - 1], [".", "?."])
                         if !after_dot {
-                            if et.text == "eval" && ek + 1 < ets.len() && tok_punct(ets[ek + 1], "(") &&
-                               (ek == 0 || !tok_non_str_one(ets[ek - 1], ["function", "new", "get", "set"])) {
+                            if has_eval_ident && ts_direct_eval_call_open(ets, eends, ek).is_some() {
                                 has_eval = true
                             }
                             if !ts_is_shadowed_at(shadows, et.text, tok_idx) {
@@ -424,10 +430,24 @@ priv fn ts_pattern_binds(ts: [JsTok], ends: [u64], start: u64, end: u64, target:
 
 priv fn ts_arrow_expr_end(ts: [JsTok], ends: [u64], start: u64) -> u64 {
     let k = start
+    let ternary_depth: u64 = 0
     while k < ts.len() {
         if ends[k] < ts.len() {
             k = ends[k] + 1
             continue
+        }
+        if tok_punct(ts[k], "?") {
+            ternary_depth += 1
+            k += 1
+            continue
+        }
+        if tok_punct(ts[k], ":") {
+            if ternary_depth > 0 {
+                ternary_depth -= 1
+                k += 1
+                continue
+            }
+            break
         }
         if tok_non_str_one(ts[k], [";", ",", ")", "]", "}"]) { break }
         if k > start && ts[k].line > ts[k - 1].line {
@@ -1298,19 +1318,22 @@ priv fn ts_scan_ident_at(raw: [u8], start: u64) -> Option<str> {
 }
 
 // Extract root factory/fragment identifiers from `@jsx <ident>` and `@jsxFrag <ident>`
-// pragmas (e.g. `@jsx createElement`, `@jsx React.createElement` -> `React`,
-// `@jsxFrag Fragment`). Ignores `@jsxRuntime` and `@jsxImportSource`.
-priv fn collect_jsx_pragma_idents(comments: [JsComment], mut used: Set<str>) {
+// pragmas case-insensitively (e.g. `@JSX createElement`, `@jsx React.createElement` -> `React`,
+// `@jsxfrag Fragment`). Scans raw source comment slices directly with no length cap.
+// Ignores `@jsxRuntime` and `@jsxImportSource`.
+priv fn collect_jsx_pragma_idents(src: [u8], comments: [JsComment], mut used: Set<str>) {
     for c in comments {
-        let raw: [u8] = c.text
+        let cs = c.start.to_u64()
+        let ce = c.end.to_u64()
+        let raw: [u8] = if ce <= src.len() && cs < ce { src[cs..ce] } else { c.text }
         let pos: u64 = 0
         while pos < raw.len() {
-            let at = find(raw, pos, "@jsx")
+            let at = find_ci(raw, pos, "@jsx")
             if at == NOPOS { break }
             let left_ok = at == 0 || !is_ident_cont(raw[at - 1])
             let after = at + 4
             if left_ok {
-                if starts_at(raw, after, "Frag") { after += 4 }
+                if starts_at_ci(raw, after, "frag") { after += 4 }
                 if after < raw.len() && (raw[after] == ' ' || raw[after] == '\t') {
                     let k = after
                     while k < raw.len() && (raw[k] == ' ' || raw[k] == '\t') { k += 1 }
@@ -1333,16 +1356,53 @@ priv fn ts_has_jsx_syntax(ts: [JsTok]) -> bool {
     false
 }
 
-priv fn ts_is_direct_eval_at(ts: [JsTok], ends: [u64], i: u64) -> bool {
-    if !tok_ident(ts[i], "eval") { return false }
-    if i > 0 && tok_non_str_one(ts[i - 1], [".", "?.", "function", "new", "get", "set"]) { return false }
-    if i + 1 >= ts.len() || !tok_punct(ts[i + 1], "(") { return false }
-    let close = if i + 1 < ends.len() { ends[i + 1] } else { ts.len() }
+// Match direct `eval(...)`, `(eval)(...)`, `((eval))(...)`, returning the call's opening `(` index.
+// Indirect forms like `(0, eval)(...)`, `obj.eval(...)`, `obj?.eval(...)`, and `new (eval)(...)` return `.None`.
+priv fn ts_direct_eval_call_open(ts: [JsTok], ends: [u64], i: u64) -> Option<u64> {
+    if !tok_ident(ts[i], "eval") { return .None }
+    let lo = i
+    let hi = i
+    while lo > 0 && hi + 1 < ts.len() && tok_punct(ts[lo - 1], "(") &&
+          lo - 1 < ends.len() && ends[lo - 1] == hi + 1 && tok_punct(ts[hi + 1], ")") {
+        lo -= 1
+        hi += 1
+    }
+    if lo > 0 && tok_non_str_one(ts[lo - 1], [".", "?.", "function", "new", "get", "set"]) {
+        return .None
+    }
+    let call_open = hi + 1
+    if call_open >= ts.len() || !tok_punct(ts[call_open], "(") { return .None }
+    let close = if call_open < ends.len() { ends[call_open] } else { ts.len() }
     if close < ts.len() && close + 1 < ts.len() && tok_punct(ts[close + 1], "{") &&
        ts[close + 1].line == ts[close].line {
-        return false
+        return .None
     }
-    true
+    .Some(call_open)
+}
+
+priv fn ts_is_type_pos_at(ts: [JsTok], idx: u64, in_obj_top: bool) -> bool {
+    if idx == 0 { return false }
+    let prev = ts[idx - 1]
+    if tok_non_str_one(prev, ["as", "satisfies", "implements", "extends", "keyof", "infer"]) {
+        return true
+    }
+    if tok_op(prev, "<") && idx + 1 < ts.len() &&
+       tok_non_str_one(ts[idx + 1], [">", ",", "|", "&", "["]) {
+        return true
+    }
+    if tok_punct(prev, ":") && !in_obj_top {
+        if idx >= 2 && tok_ident(ts[idx - 2], "default") { return false }
+        let k = idx - 1
+        let steps: u64 = 0
+        while k > 0 && steps < 32 {
+            k -= 1
+            steps += 1
+            if tok_punct(ts[k], "?") || tok_ident(ts[k], "case") { return false }
+            if tok_non_str_one(ts[k], [";", "{", "}", "=", "(", "["]) { break }
+        }
+        return true
+    }
+    false
 }
 
 priv fn ts_is_shadowed_at(shadows: Map<str, Vec<(u64, u64)>>, name: str, idx: u64) -> bool {
@@ -1434,11 +1494,13 @@ priv fn ts_pop_blocks(i: u64, mut block_stack: Vec<TsBlock>) {
 // - Excludes property accesses (`.name` / `?.name`)
 // - Excludes non-shorthand object literal keys (`{ name: value }`) while keeping shorthand `{ name }`,
 //   ternaries (`ok ? name : other`), destructuring `{ prop: name }`, and type annotations (`x: Name`)
-// - Excludes parameter declarations and parameter-shadowed function/arrow/catch bodies
+// - Excludes parameter declarations and value-parameter-shadowed function/arrow/catch bodies
+//   (value parameters never shadow TypeScript type imports or type positions)
 // Returns `(has_direct_eval, shadows)`.
-priv fn ts_collect_import_uses(ts: [JsTok], ends: [u64], import_mask: [bool], imp_names: Set<str>, mut used: Set<str>) -> (bool, Map<str, Vec<(u64, u64)>>) {
+priv fn ts_collect_import_uses(is_ts: bool, ts: [JsTok], ends: [u64], import_mask: [bool], val_imp_names: Set<str>, mut used: Set<str>) -> (bool, Map<str, Vec<(u64, u64)>>) {
     let decl_mask = Vec.filled<bool>(ts.len(), false)
     let obj_key_mask = Vec.filled<bool>(ts.len(), false)
+    let in_obj_top = Vec.filled<bool>(ts.len(), false)
     let no_single_arrow = Vec.filled<bool>(ts.len(), false)
     let shadows = Map.new<str, Vec<(u64, u64)>>()
     let block_stack: Vec<TsBlock> = [TsBlock { open: 0, close: ts.len(), in_class: false, in_obj: false, base_pdepth: 0 }]
@@ -1449,6 +1511,7 @@ priv fn ts_collect_import_uses(ts: [JsTok], ends: [u64], import_mask: [bool], im
     for i in 0..ts.len() {
         ts_pop_blocks(i, mut block_stack)
         let cur_blk = block_stack[block_stack.len() - 1]
+        in_obj_top[i] = cur_blk.in_obj && pdepth == cur_blk.base_pdepth
         let t = ts[i]
         if tok_punct(t, "{") && ends[i] < ts.len() {
             let close = ends[i]
@@ -1473,7 +1536,7 @@ priv fn ts_collect_import_uses(ts: [JsTok], ends: [u64], import_mask: [bool], im
                 let bound_names: Vec<str> = []
                 ts_collect_param_bindings(ts, ends, i + 1, close, mut bound_names, mut decl_mask)
                 for bname in bound_names {
-                    ts_add_shadow_span(mut shadows, imp_names, bname, bstart, bend)
+                    ts_add_shadow_span(mut shadows, val_imp_names, bname, bstart, bend)
                 }
             }
             continue
@@ -1481,8 +1544,8 @@ priv fn ts_collect_import_uses(ts: [JsTok], ends: [u64], import_mask: [bool], im
         if t.kind != JTK_IDENT || import_mask[i] { continue }
         let after_dot = i > 0 && tok_non_str_one(ts[i - 1], [".", "?."])
         if after_dot { continue }
-        if ts_is_direct_eval_at(ts, ends, i) &&
-           ts_param_body_span(ts, ends, i + 1, cur_blk.in_class, cur_blk.in_obj).is_none() {
+        if ts_direct_eval_call_open(ts, ends, i) is .Some(call_open) &&
+           ts_param_body_span(ts, ends, call_open, cur_blk.in_class, cur_blk.in_obj).is_none() {
             has_direct_eval = true
         }
         if t.text == "class" {
@@ -1496,9 +1559,9 @@ priv fn ts_collect_import_uses(ts: [JsTok], ends: [u64], import_mask: [bool], im
             let bs = i + 2
             if tok_punct(ts[bs], "{") && ends[bs] < ts.len() {
                 let _ = fn_braces.insert(bs)
-                ts_add_shadow_span(mut shadows, imp_names, t.text, bs, ends[bs] + 1)
+                ts_add_shadow_span(mut shadows, val_imp_names, t.text, bs, ends[bs] + 1)
             } else {
-                ts_add_shadow_span(mut shadows, imp_names, t.text, bs, ts_arrow_expr_end(ts, ends, bs))
+                ts_add_shadow_span(mut shadows, val_imp_names, t.text, bs, ts_arrow_expr_end(ts, ends, bs))
             }
             continue
         }
@@ -1511,13 +1574,16 @@ priv fn ts_collect_import_uses(ts: [JsTok], ends: [u64], import_mask: [bool], im
         if import_mask[idx] || ts[idx].kind != JTK_IDENT { continue }
         if decl_mask[idx] || obj_key_mask[idx] { continue }
         if idx > 0 && tok_non_str_one(ts[idx - 1], [".", "?."]) { continue }
-        if ts_is_shadowed_at(shadows, ts[idx].text, idx) { continue }
+        if ts_is_shadowed_at(shadows, ts[idx].text, idx) &&
+           !(is_ts && ts_is_type_pos_at(ts, idx, in_obj_top[idx])) {
+            continue
+        }
         used.insert(ts[idx].text.clone())
     }
     (has_direct_eval, move shadows)
 }
 
-priv fn ts_check_unused_imports(cfg: Config, path: str, src: [u8], ts: [JsTok], comments: [JsComment], vue_template: str, extra_used: Set<str>, mut out: Report) {
+priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], ts: [JsTok], comments: [JsComment], vue_template: str, extra_used: Set<str>, mut out: Report) {
     if path.ends_with(".d.ts") { return }
     let imports: Vec<TsImport> = []
     let import_mask = Vec.filled<bool>(ts.len(), false)
@@ -1580,18 +1646,20 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, src: [u8], ts: [JsTok], 
         i = stmt_end
     }
     if imports.is_empty() { return }
-    let imp_names = Set.new<str>()
-    for imp in imports { imp_names.insert(imp.name.clone()) }
+    let val_imp_names = Set.new<str>()
+    for imp in imports {
+        if !imp.is_type { val_imp_names.insert(imp.name.clone()) }
+    }
     let f = Facts {}
     let ends = js_delimiters(ts, mut f)
     let used = Set.new<str>()
-    let (has_eval_tok, shadows) = ts_collect_import_uses(ts, ends, import_mask, imp_names, mut used)
+    let (has_eval_tok, shadows) = ts_collect_import_uses(is_ts, ts, ends, import_mask, val_imp_names, mut used)
     let has_eval_tpl = collect_template_idents(src, ts, import_mask, shadows, mut used)
     let has_direct_eval = has_eval_tok || has_eval_tpl
     collect_jsdoc_type_idents(comments, mut used)
     let jsx = path.ends_with(".jsx") || path.ends_with(".tsx")
     if jsx || ts_has_jsx_syntax(ts) {
-        collect_jsx_pragma_idents(comments, mut used)
+        collect_jsx_pragma_idents(src, comments, mut used)
     }
     for imp in imports {
         if imp.name.starts_with("_") { continue }
@@ -1630,7 +1698,7 @@ priv fn ts_scan_block(cfg: Config, path: str, is_ts: bool, src: [u8], start_line
         ts_record_truncated(cfg, path, lex.tokens.len(), lex.line, mut out)
         return
     }
-    ts_check_unused_imports(cfg, path, src, lex.tokens, lex.comments, vue_template, extra_used, mut out)
+    ts_check_unused_imports(cfg, path, is_ts, src, lex.tokens, lex.comments, vue_template, extra_used, mut out)
 }
 
 priv fn ts_collect_script_idents(src: [u8], start_line: u32, mut used: Set<str>) {

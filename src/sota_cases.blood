@@ -2876,6 +2876,196 @@ priv fn stress7_py_comp_utf8_and_lexer_edges() -> bool
     true
 }
 
+priv fn astra_guard_big_jsx_header() -> str {
+    let out = std.bytes.Bytes.with_capacity(6144)
+    out.push_bytes("/*\n")
+    for _ in 0..90 {
+        out.push_bytes(" * Copyright header padding line for large license block comments.\n")
+    }
+    out.push_bytes(" * @JSX createElement\n * @jsxfrag Frag\n */\n")
+    lossy(out)
+}
+
+priv fn astra_guard_many_debuggers(count: u64, indent: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(count * 12)
+    for _ in 0..count {
+        out.push_bytes(indent)
+        out.push_bytes("debugger;\n")
+    }
+    lossy(out)
+}
+
+priv fn stress7_astra_arrow_and_type_shadow() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // 1. Concise arrow expression scope terminates at `:` (never shadows ternary fallback).
+    for keep in [
+        "import { dead, extra } from \"./dep.js\";\nexport const v = false ? dead => dead : dead;\nexport const k = extra;\n",
+        "import { dead, extra } from \"./dep.js\";\nexport const v = false ? (dead) => dead : dead;\nexport const k = extra;\n",
+        "import { dead, extra } from \"./dep.js\";\nexport const v = false ? dead => (ok ? dead : 1) : dead;\nexport const k = extra;\n",
+        "import { dead, extra } from \"./dep.js\";\nexport const v = false ? dead => ok ? dead : 1 : dead;\nexport const k = extra;\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ternary.ts", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/ternary.ts", keep) != keep { return false }
+    }
+    for bad in [
+        "import { dead } from \"./dep.js\";\nexport const f = dead => ok ? dead : 1;\n",
+        "import { dead } from \"./dep.js\";\nexport const v = false ? dead => dead : 1;\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ternary_bad.ts", bad, mut r)
+        if r.findings.len() != 1 || r.findings[0].rule != "TS_UNUSED_IMPORT" || r.findings[0].symbol != "dead" {
+            return false
+        }
+    }
+    let r_con = Report {}
+    check_source(ts_cfg, "src/con_tern.ts", "export const f = false ? console => console.log(\"x\") : () => console.log(\"real\");\n", mut r_con)
+    if !contains_rule(r_con, "TS_DEBUG_LEFTOVER") { return false }
+
+    // 2. Value parameters MUST NOT shadow TS type imports or type positions.
+    for keep in [
+        "import type { User } from \"./types.js\";\nexport function f(User: string) { const result: User = User; return result; }\n",
+        "import { type User } from \"./types.js\";\nexport function f(User: string) { const result: User = User; return result; }\n",
+        "import { User, other } from \"./types.js\";\nexport function f(User: string) { const result: User = User; return [result, other]; }\n",
+        "import { User, other } from \"./types.js\";\nexport function f(User: string) { return [User as User, other]; }\n",
+        "import { User, other } from \"./types.js\";\nexport function f(User: string) { const xs: Array<User> = []; return [xs, User, other]; }\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/type_shadow.ts", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/type_shadow.ts", keep) != keep { return false }
+    }
+    for bad in [
+        "import type { User } from \"./types.js\";\nexport function f(User: string) { return 1; }\n",
+        "import { name } from \"./pkg.js\";\nexport function f(name: string) { return { a: name }; }\n",
+        "import { name } from \"./pkg.js\";\nexport function f(name: string) { return ok ? 1 : name; }\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/type_shadow_bad.ts", bad, mut r)
+        if !contains_rule(r, "TS_UNUSED_IMPORT") { return false }
+    }
+    true
+}
+
+priv fn stress7_astra_jsx_eval_and_prologue() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // 3. Case-insensitive `@JSX` / `@jsxfrag` pragmas beyond 4,096 B header comment.
+    let big_hdr = astra_guard_big_jsx_header()
+    if big_hdr.len() <= 5120 { return false }
+    let big_jsx = "${big_hdr}import { createElement, Frag, Card } from \"./lib.js\";\nexport const view = <><Card /></>;\n"
+    let big_jsx_prune = "${big_hdr}import { createElement, dead, Frag, Card } from \"./lib.js\";\nexport const view = <><Card /></>;\n"
+    let line_ci = "// @JSX createElement\n// @JSXFRAG Frag\nimport { createElement, Frag, Card } from \"./lib.js\";\nexport const view = <><Card /></>;\n"
+    for keep in [big_jsx.clone(), line_ci] {
+        let r = Report {}
+        check_source(ts_cfg, "src/big.tsx", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/big.tsx", keep) != keep { return false }
+    }
+    if fix_ts(ts_cfg, "src/big.tsx", big_jsx_prune) != big_jsx { return false }
+
+    // 4. Parenthesized direct eval (`(eval)("dead")`, `((eval))("dead")`, and template interpolations).
+    for keep in [
+        "import { dead, extra } from \"./dep.mjs\";\nconsole.info((eval)(\"dead\"), extra);\n",
+        "import { dead, extra } from \"./dep.mjs\";\nconsole.info(((eval))(\"dead\"), extra);\n",
+        r#"import { dead } from "./dep.mjs";
+console.info(`${(eval)("dead")}`);
+"#,
+        r#"import { dead } from "./dep.mjs";
+console.info(`${((eval))("dead")}`);
+"#,
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/peval.mjs", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/peval.mjs", keep) != keep { return false }
+    }
+    for bad in [
+        "import { dead } from \"./dep.mjs\";\nconsole.info((0, eval)(\"dead\"));\n",
+        "import { dead } from \"./dep.mjs\";\nconsole.info((obj.eval)(\"dead\"));\n",
+        "import { dead } from \"./dep.mjs\";\nconsole.info(new (eval)(\"dead\"));\n",
+        r#"import { dead } from "./dep.mjs";
+console.info(`${(0, eval)("dead")}`);
+"#,
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/peval_bad.mjs", bad, mut r)
+        if !contains_rule(r, "TS_UNUSED_IMPORT") { return false }
+    }
+
+    // 5. 130+ consecutive `debugger;` statements before `"use strict";` (no 128-stmt cap).
+    let dbg130_top = "${astra_guard_many_debuggers(130, "")}\"use strict\";\nconsole.info((function(){return this === undefined})());\n"
+    let dbg130_fn = "function check() {\n${astra_guard_many_debuggers(130, "  ")}  \"use strict\";\n  return this === undefined;\n}\nconsole.info(check());\n"
+    for keep in [dbg130_top, dbg130_fn] {
+        let r = Report {}
+        check_source(ts_cfg, "src/strict130.cjs", keep, mut r)
+        if r.findings.len() != 130 || !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/strict130.cjs", keep) != keep { return false }
+    }
+    true
+}
+
+priv fn stress7_astra_autofix_guard_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    if !stress7_astra_arrow_and_type_shadow() || !stress7_astra_jsx_eval_and_prologue() {
+        return false
+    }
+    // Live `blint fix` + `tsc` + `node` verification of all 5 Astra QA autofix-guard repros!
+    let tmp = std.r#test.TempDir.with_prefix("blint-s7-astra5")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let ternary_src = "import { dead, extra } from \"./dep.js\";\nexport const v = false ? dead => dead : dead;\nconsole.info(v, extra);\n"
+    let type_shadow_src = "import type { User } from \"./types.js\";\nexport function f(User: string) { const result: User = User; return result; }\nconsole.info(f(\"ok\"));\n"
+    let big_jsx_src = "${astra_guard_big_jsx_header()}import { createElement, Frag, Card } from \"./lib.js\";\nconsole.info(<><Card /></>);\n"
+    let paren_eval_src = "import { dead, extra } from \"./eval_dep.mjs\";\nconsole.info((eval)(\"dead\"), ((eval))(\"dead\"), extra);\n"
+    let strict130_src = "${astra_guard_many_debuggers(130, "")}\"use strict\";\nconsole.info((function(){return this === undefined})());\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("dep.ts", "export const dead = \"ternary-live\";\nexport const extra = \"ok\";\n"),
+        ("ternary.ts", ternary_src.clone()),
+        ("types.ts", "export type User = string;\n"),
+        ("type_shadow.ts", type_shadow_src.clone()),
+        ("lib.ts", "export const Frag = \"frag\";\nexport function createElement(tag: unknown, _p?: unknown, ...ch: unknown[]) { return typeof tag === \"function\" ? (tag as () => string)() : String(tag) + \":\" + ch.join(\",\"); }\nexport function Card() { return \"card-ok\"; }\n"),
+        ("big_jsx.tsx", big_jsx_src.clone()),
+        ("eval_dep.mjs", "export const dead = \"paren-eval-live\";\nexport const extra = \"ok\";\n"),
+        ("paren_eval.mjs", paren_eval_src.clone()),
+        ("strict130.cjs", strict130_src.clone()),
+    ])?
+    let .Some(before130) = run_cmd_stdout(root, "node", ["./strict130.cjs"]) else { return false }
+    provide { std.sys.Stdio.Capture } {
+        // Exits 1 because `strict130.cjs` keeps its `TS_DEBUG_LEFTOVER` diagnostics (autofix safely skipped).
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 1 { return false }
+    }
+    if (pinned(root, "ternary.ts", 65536) ?? "") != ternary_src { return false }
+    if (pinned(root, "type_shadow.ts", 65536) ?? "") != type_shadow_src { return false }
+    if (pinned(root, "big_jsx.tsx", 65536) ?? "") != big_jsx_src { return false }
+    if (pinned(root, "paren_eval.mjs", 65536) ?? "") != paren_eval_src { return false }
+    if (pinned(root, "strict130.cjs", 65536) ?? "") != strict130_src { return false }
+    let .Some(peval_out) = run_cmd_stdout(root, "node", ["./paren_eval.mjs"]) else { return false }
+    if peval_out.trim() != "paren-eval-live paren-eval-live ok" { return false }
+    let .Some(after130) = run_cmd_stdout(root, "node", ["./strict130.cjs"]) else { return false }
+    if before130.trim() != "false" || after130.trim() != "false" { return false }
+    if has_tsc_on_path() {
+        for (mode, out_dir) in [("true", "dist_true"), ("false", "dist_false")] {
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--strict", "--jsx", "react", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+                "--target", "ES2022", "--verbatimModuleSyntax", mode.clone(),
+                "--outDir", "${out_dir}_strict", "types.ts", "type_shadow.ts", "lib.ts", "big_jsx.tsx",
+            ]) else { return false }
+            let .Some(ts_out) = run_cmd_stdout(root, "node", ["./${out_dir}_strict/type_shadow.js"]) else { return false }
+            if ts_out.trim() != "ok" { return false }
+            let .Some(jsx_out) = run_cmd_stdout(root, "node", ["./${out_dir}_strict/big_jsx.js"]) else { return false }
+            if jsx_out.trim() != "frag:card-ok" { return false }
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--noImplicitAny", "false", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+                "--target", "ES2022", "--verbatimModuleSyntax", mode.clone(),
+                "--outDir", out_dir.clone(), "dep.ts", "ternary.ts",
+            ]) else { return false }
+            let .Some(tern_out) = run_cmd_stdout(root, "node", ["./$out_dir/ternary.js"]) else { return false }
+            if tern_out.trim() != "ternary-live ok" { return false }
+        }
+    }
+    true
+}
+
 priv fn sota_cold_stress6_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
@@ -2884,7 +3074,7 @@ priv fn sota_cold_stress6_regressions() -> bool
         stress6_large_token_truncation()? && stress6_blood_catch_suppression() &&
         stress6_import_defer_and_py_tuple_defaults() &&
         stress7_jsx_eval_directive_autofix()? && stress7_binding_aware_unused_imports() &&
-        stress7_py_comp_utf8_and_lexer_edges()?
+        stress7_py_comp_utf8_and_lexer_edges()? && stress7_astra_autofix_guard_regressions()?
 }
 
 priv fn sota_cold_stress5_regressions() -> bool
@@ -3096,6 +3286,48 @@ test "Cold Stress Test #7: binding-aware unused import precision (.prop, { key: 
 }
 test "Cold Stress Test #7: Python comprehension mutable defaults, invalid UTF-8 check/--fix consistency, and JS lexer edges" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress7_py_comp_utf8_and_lexer_edges()? }
+}
+test "Astra QA Audit: concise arrow scope terminates at ternary colon" {
+    let ts_cfg = Config { packs: ["ts"] }
+    let keep = "import { dead, extra } from \"./dep.js\";\nexport const v = false ? dead => dead : dead;\nexport const k = extra;\n"
+    let r = Report {}
+    check_source(ts_cfg, "src/t.ts", keep, mut r)
+    assert r.findings.is_empty() && fix_ts(ts_cfg, "src/t.ts", keep) == keep
+}
+test "Astra QA Audit: value parameter never shadows TypeScript type imports or type positions" {
+    let ts_cfg = Config { packs: ["ts"] }
+    let keep = "import type { User } from \"./types.js\";\nexport function f(User: string) { const result: User = User; return result; }\n"
+    let r = Report {}
+    check_source(ts_cfg, "src/u.ts", keep, mut r)
+    assert r.findings.is_empty() && fix_ts(ts_cfg, "src/u.ts", keep) == keep
+}
+test "Astra QA Audit: case-insensitive @JSX/@jsxfrag pragmas in >5 KiB header comments" {
+    let ts_cfg = Config { packs: ["ts"] }
+    let keep = "${astra_guard_big_jsx_header()}import { createElement, Frag, Card } from \"./lib.js\";\nexport const view = <><Card /></>;\n"
+    let r = Report {}
+    check_source(ts_cfg, "src/j.tsx", keep, mut r)
+    assert r.findings.is_empty() && fix_ts(ts_cfg, "src/j.tsx", keep) == keep
+}
+test "Astra QA Audit: parenthesized direct eval preserves value imports" {
+    let ts_cfg = Config { packs: ["ts"] }
+    for keep in [
+        "import { dead, extra } from \"./dep.mjs\";\nconsole.info((eval)(\"dead\"), extra);\n",
+        "import { dead, extra } from \"./dep.mjs\";\nconsole.info(((eval))(\"dead\"), extra);\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/e.mjs", keep, mut r)
+        assert r.findings.is_empty() && fix_ts(ts_cfg, "src/e.mjs", keep) == keep
+    }
+}
+test "Astra QA Audit: 130+ consecutive debugger statements before use strict stay guarded" {
+    let ts_cfg = Config { packs: ["ts"] }
+    let keep = "${astra_guard_many_debuggers(130, "")}\"use strict\";\nconsole.info((function(){return this === undefined})());\n"
+    let r = Report {}
+    check_source(ts_cfg, "src/d.cjs", keep, mut r)
+    assert r.findings.len() == 130 && fix_ts(ts_cfg, "src/d.cjs", keep) == keep
+}
+test "Astra QA Audit: combined autofix-guard regressions with live tsc and node" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress7_astra_autofix_guard_regressions()? }
 }
 test "Cold Stress Test #6 & #7: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }

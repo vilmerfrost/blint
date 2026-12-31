@@ -52,6 +52,8 @@ priv struct JsComment {
     pub line: u32,
     pub text: str,
     pub standalone: bool = true,
+    pub start: u32 = 0,
+    pub end: u32 = 0,
 }
 
 priv fn js_line_prefix_blank(raw: [u8], pos: u64) -> bool {
@@ -383,7 +385,7 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
                 pos = pos + 1u64
             }
             let cend = pos
-            comments.push(JsComment { line, text: slice_to_str(raw, cstart, cend).trim(), standalone })
+            comments.push(JsComment { line, text: slice_to_str(raw, cstart, cend).trim(), standalone, start: cstart.to_u32(), end: cend.to_u32() })
             continue
         }
 
@@ -405,9 +407,8 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
             }
             if cend == n { return JsLex { tokens, comments, line, ok: false, truncated: false } }
             let standalone = js_line_prefix_blank(raw, open_pos) && js_line_suffix_blank(raw, pos)
-            let max_comment: u64 = if cend - cstart > 160u64 && has(raw[cstart..cend], "@jsx") { 4096u64 } else { 160u64 }
-            let cap_end = if cend - cstart > max_comment { cstart + max_comment } else { cend }
-            comments.push(JsComment { line: cline, text: slice_to_str(raw, cstart, cap_end).trim(), standalone })
+            let cap_end = if cend - cstart > 160u64 { cstart + 160u64 } else { cend }
+            comments.push(JsComment { line: cline, text: slice_to_str(raw, cstart, cap_end).trim(), standalone, start: cstart.to_u32(), end: cend.to_u32() })
             continue
         }
 
