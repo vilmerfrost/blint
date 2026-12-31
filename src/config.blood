@@ -10,6 +10,8 @@ struct Config {
     exclude: Vec<regex.Matcher> = [],
     recursiveExcludes: Vec<u64> = [],
     severity: Map<str, str> = Map.new(),
+    jsxFactory: str = "",
+    jsxFragmentFactory: str = "",
 }
 
 priv fn invalid() -> NoAnswer { NoAnswer { why: "invalid blint.toml or unsupported pattern" } }

@@ -156,7 +156,7 @@ priv fn review_apply_fixes(opt: Options) -> Vec<Edit>
         }
         if f.rel != path || !std.bytes.is_valid_utf8(f.bytes) || std.bytes.find_byte(f.bytes, 0, f.bytes.len(), 0) < f.bytes.len() { continue }
         let source = std.text.from_utf8_lossy(f.bytes)
-        let (fixed, next_allowed) = fix_file_content_scoped(cfg, path, source, .Some(move added))
+        let (fixed, next_allowed) = fix_file_content_scoped_in_repo(opt.repo, cfg, path, source, .Some(move added))
         if fixed == source { continue }
         if !opt.preview { replace_checked_scoped(cfg, opt.repo, path, f, fixed, next_allowed)? }
         edits.append_move(receipts(path, source, fixed, opt.preview))
@@ -280,31 +280,37 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
         out.coverage.omitted = 1
         return out
     }
+    let file_cfg = if js_path(path) && enabled(cfg, "ts") { apply_tsconfig_jsx(opt.repo, path, cfg) } else { cfg.clone() }
+    let file_policy = if !file_cfg.jsxFactory.is_empty() || !file_cfg.jsxFragmentFactory.is_empty() {
+        "$policy\njsx=${file_cfg.jsxFactory}:${file_cfg.jsxFragmentFactory}"
+    } else {
+        policy.clone()
+    }
     if fixable && opt.fix {
         if f.rel != path || !std.bytes.is_valid_utf8(f.bytes) || has_nul {
-            emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", "Refused linked or non-text input for --fix"), path, "")
+            emit(mut out, file_cfg, path, 1, "UNSAFE_INPUT", ("HIGH", "Refused linked or non-text input for --fix"), path, "")
             return out
         }
         let source = std.text.from_utf8_lossy(f.bytes)
-        let fixed = fix_file_content(cfg, path, source)
+        let fixed = fix_file_content_in_repo(opt.repo, file_cfg, path, source)
         if fixed != source {
-            if !opt.preview { replace_checked(cfg, opt.repo, path, f, fixed)? }
+            if !opt.preview { replace_checked(file_cfg, opt.repo, path, f, fixed)? }
             let active_src = if opt.preview { source.clone() } else { fixed.clone() }
-            let result = checked_file(cfg, path, active_src, (opt.cache.clone(), policy.clone()))?
+            let result = checked_file(file_cfg, path, active_src, (opt.cache.clone(), file_policy.clone()))?
             if opt.handle { result.input_hash = short_hash(active_src) }
             result.edits = receipts(path, source, fixed, opt.preview)
             if result.coverage.omitted == 0 { result.coverage.scanned = 1 }
             if blood { mark_rules(mut result, "blood") }
-            if js_path(path) && enabled(cfg, "ts") {
+            if js_path(path) && enabled(file_cfg, "ts") {
                 mark_rules(mut result, "ts")
-                ts_links_scan(opt.repo, cfg, path, active_src, mut result)
+                ts_links_scan(opt.repo, file_cfg, path, active_src, mut result)
             }
-            if path.ends_with(".vue") && enabled(cfg, "vue") { mark_rules(mut result, "vue") }
-            if markdown(path) && enabled(cfg, "docs") {
+            if path.ends_with(".vue") && enabled(file_cfg, "vue") { mark_rules(mut result, "vue") }
+            if markdown(path) && enabled(file_cfg, "docs") {
                 mark_rules(mut result, "docs")
-                docs_scan(opt.repo, facts, cfg, path, active_src, 0, mut result)
+                docs_scan(opt.repo, facts, file_cfg, path, active_src, 0, mut result)
             }
-            if enabled(cfg, "secrets") { mark_rule(mut result, "HARDCODED_SECRET"); mark_rule(mut result, "SECRET_REFERENCE") }
+            if enabled(file_cfg, "secrets") { mark_rule(mut result, "HARDCODED_SECRET"); mark_rule(mut result, "SECRET_REFERENCE") }
             return result
         }
     }
@@ -315,7 +321,7 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
         let .Some(raw) = normalize(move f.bytes) else { return out }
         std.text.from_utf8_lossy(raw)
     }
-    let result = checked_file(cfg, path, src, (opt.cache.clone(), policy.clone()))?
+    let result = checked_file(file_cfg, path, src, (opt.cache.clone(), file_policy.clone()))?
     if result.coverage.omitted == 0 { result.coverage.scanned = 1 }
     if opt.handle { result.input_hash = short_hash(src) }
     if blood { mark_rules(mut result, "blood") }

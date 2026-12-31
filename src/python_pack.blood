@@ -158,6 +158,20 @@ priv fn py_mutable_default_kind(d: [u8], t: Ast, node_id: u32) -> str {
     py_mutable_default_kind_at(d, t, node_id, 0)
 }
 
+priv fn py_is_clock_param(pname: str) -> bool {
+    let lo = py_strip_leading_underscores(pname)
+    if lo.is_empty() { return false }
+    is_one(lo, [
+        "clock", "clock_fn", "get_clock", "system_clock", "wall_clock", "monotonic_clock",
+        "clock_source", "time_source", "time_provider",
+        "now", "now_fn", "get_now", "utc_now", "now_utc", "utcnow",
+        "current_time", "current_ts", "current_timestamp", "current_date",
+        "time_fn", "time_func", "get_time", "timer", "timer_fn",
+        "monotonic", "monotonic_fn", "perf_counter",
+        "today", "today_fn", "get_today", "date_fn", "as_of", "reference_time", "ref_time",
+    ])
+}
+
 priv fn py_fn_has_clock_param(d: [u8], t: Ast, def_node: Node) -> bool {
     let child = def_node.first
     while child != NIL {
@@ -169,14 +183,14 @@ priv fn py_fn_has_clock_param(d: [u8], t: Ast, def_node: Node) -> bool {
                 if pn.kind == N_PARAM {
                     if pn.op == 2 { return true }
                     let pname = lossy(text_of(d, pn)).lower()
-                    if pname.contains("clock") || pname.contains("now") || pname.contains("time") ||
-                       pname.contains("today") || pname.contains("date") || pname.contains("monotonic") {
+                    if py_is_clock_param(pname) {
                         return true
                     }
                     let has_default = pn.next != NIL && t.nodes[pn.next.to_u64()].role == R_DEFAULT
-                    if has_default && is_one(pname, [
+                    if has_default && is_one(py_strip_leading_underscores(pname), [
                         "ts", "at", "since", "until", "ended_at", "created_at", "started_at",
-                        "updated_at", "recorded_at", "checked_at", "measured_at"
+                        "updated_at", "recorded_at", "checked_at", "measured_at",
+                        "timestamp", "now_ts", "date",
                     ]) {
                         return true
                     }

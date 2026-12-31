@@ -170,7 +170,7 @@ priv fn collect_raw_js_idents(raw: [u8], mut used: Set<str>) {
 // Collect all JS/TS identifiers referenced inside `${...}` interpolations
 // of backtick template literals (including arbitrarily nested templates).
 // Returns true if a direct `eval(...)` call occurs inside any template expression.
-priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, src: [u8], ts: [JsTok], import_mask: [bool], outer_type_mask: [bool], shadows: Map<str, Vec<(u64, u64)>>, mut used: Set<str>, mut type_used: Set<str>) -> (bool, bool) {
+priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, src: [u8], ts: [JsTok], import_mask: [bool], outer_type_mask: [bool], shadows: Map<str, Vec<(u64, u64)>>, mut used: Set<str>, mut type_used: Set<str>) -> (bool, bool, bool) {
     let queue: Vec<(str, u64, bool)> = []
     for idx in 0..ts.len() {
         if idx < import_mask.len() && import_mask[idx] { continue }
@@ -183,6 +183,7 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
     }
     let has_eval = false
     let has_jsx = false
+    let has_frag = false
     let has_shadows = !shadows.is_empty()
     while !queue.is_empty() {
         let (tpl, tok_idx, in_type_tpl) = queue.pop() ?? ("", 0u64, false)
@@ -201,7 +202,9 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
                 let has_eval_ident = false
                 let has_shadowed_ident = false
                 if !in_type_tpl {
-                    if ts_has_jsx_syntax(ets) { has_jsx = true }
+                    let (ej, ef_frag) = ts_jsx_syntax_flags(ets)
+                    if ej { has_jsx = true }
+                    if ef_frag { has_frag = true }
                     for et in ets {
                         if et.kind == JTK_IDENT {
                             if et.text == "eval" { has_eval_ident = true }
@@ -259,7 +262,7 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
             p += 1
         }
     }
-    (has_eval, has_jsx)
+    (has_eval, has_jsx, has_frag)
 }
 
 priv fn collect_style_vbind_idents(raw: [u8], mut used: Set<str>) {
@@ -1332,6 +1335,7 @@ priv struct TsImport {
     name: str,
     line: u64,
     is_type: bool,
+    source: str = "",
 }
 
 priv fn ts_scan_ident_at(raw: [u8], start: u64) -> Option<str> {
@@ -1371,12 +1375,12 @@ priv fn ts_is_jsx_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0bu8 || b == 0x0cu8
 }
 
-// Extract root factory/fragment identifiers from `@jsx <ident>` and `@jsxFrag <ident>`
+// Extract root factory and fragment identifiers from `@jsx <ident>` and `@jsxFrag <ident>`
 // pragmas case-insensitively across single-line and multiline docblock comments
 // (e.g. `@JSX\n render`, `@jsx\n * React.createElement` -> `React`, `@jsxfrag Fragment`).
 // Scans raw source comment slices directly with no length cap.
 // Ignores `@jsxRuntime` and `@jsxImportSource`.
-priv fn collect_jsx_pragma_idents(src: [u8], comments: [JsComment], mut used: Set<str>) {
+priv fn collect_jsx_pragma_idents(src: [u8], comments: [JsComment], mut factory_pragmas: Set<str>, mut frag_pragmas: Set<str>) {
     for c in comments {
         let cs = c.start.to_u64()
         let ce = c.end.to_u64()
@@ -1389,7 +1393,8 @@ priv fn collect_jsx_pragma_idents(src: [u8], comments: [JsComment], mut used: Se
             let left_ok = at == 0 || !is_ident_cont(raw[at - 1])
             let after = at + 4
             if left_ok {
-                if starts_at_ci(raw, after, "frag") { after += 4 }
+                let is_frag = false
+                if starts_at_ci(raw, after, "frag") { is_frag = true; after += 4 }
                 if after < raw.len() && ts_is_jsx_ws(raw[after]) {
                     let k = after
                     let saw_nl = false
@@ -1407,7 +1412,8 @@ priv fn collect_jsx_pragma_idents(src: [u8], comments: [JsComment], mut used: Se
                         }
                     }
                     if ts_scan_ident_at(raw, k) is .Some(root) {
-                        used.insert(move root)
+                        if is_frag { frag_pragmas.insert(move root) }
+                        else { factory_pragmas.insert(move root) }
                     }
                 }
             }
@@ -1416,13 +1422,97 @@ priv fn collect_jsx_pragma_idents(src: [u8], comments: [JsComment], mut used: Se
     }
 }
 
-priv fn ts_has_jsx_syntax(ts: [JsTok]) -> bool {
+priv fn ts_jsx_syntax_flags(ts: [JsTok]) -> (bool, bool) {
+    let has_jsx = false
+    let has_frag = false
     for i in 0..ts.len() {
         if i + 1 >= ts.len() { break }
-        if tok_op(ts[i], "<") && (tok_op(ts[i + 1], "/") || tok_op(ts[i + 1], ">")) { return true }
-        if tok_op(ts[i], "/") && tok_op(ts[i + 1], ">") { return true }
+        if tok_op(ts[i], "<") && tok_op(ts[i + 1], ">") {
+            has_jsx = true
+            has_frag = true
+        } else if tok_op(ts[i], "<") && tok_op(ts[i + 1], "/") {
+            has_jsx = true
+            if i + 2 < ts.len() && tok_op(ts[i + 2], ">") {
+                has_frag = true
+            }
+        } else if tok_op(ts[i], "/") && tok_op(ts[i + 1], ">") {
+            has_jsx = true
+        }
+        if has_jsx && has_frag { break }
     }
-    false
+    (has_jsx, has_frag)
+}
+
+priv fn ts_is_h_factory_source(src: str) -> bool {
+    is_one(src, ["preact", "vue", "snabbdom", "hyperapp"]) ||
+        src.starts_with("preact/") || src.starts_with("vue/") ||
+        src.starts_with("snabbdom/") || src.starts_with("hyperapp/")
+}
+
+priv fn ts_root_ident(s: str) -> str {
+    let dot = std.bytes.find_byte(s, 0, s.len(), '.')
+    let head = s[0..dot].trim()
+    if head.is_empty() { return "" }
+    ts_scan_ident_at(head, 0) ?? ""
+}
+
+priv fn parse_tsconfig_jsx(raw: str) -> (str, str) {
+    let (ts, _, _, ok) = lex_js(raw, 1, MAX_TOKENS)
+    if !ok { return ("", "") }
+    let f = Facts {}
+    let ends = js_delimiters(ts, mut f)
+    let factory = ""
+    let frag = ""
+    let i: u64 = 0
+    while i < ts.len() {
+        if ts[i].kind == JTK_STR && ts[i].text == "compilerOptions" &&
+           i + 2 < ts.len() && tok_punct(ts[i + 1], ":") && tok_punct(ts[i + 2], "{") && ends[i + 2] < ts.len() {
+            let close = ends[i + 2]
+            let k = i + 3
+            while k < close {
+                if ts[k].kind == JTK_STR && k + 2 < close && tok_punct(ts[k + 1], ":") && ts[k + 2].kind == JTK_STR {
+                    if ts[k].text == "jsxFactory" {
+                        factory = ts_root_ident(ts[k + 2].text)
+                    } else if ts[k].text == "jsxFragmentFactory" {
+                        frag = ts_root_ident(ts[k + 2].text)
+                    }
+                    k += 3
+                    continue
+                }
+                if tok_non_str_one(ts[k], ["{", "[", "("]) && k < ends.len() && ends[k] < close {
+                    k = ends[k] + 1
+                    continue
+                }
+                k += 1
+            }
+            break
+        }
+        i += 1
+    }
+    (move factory, move frag)
+}
+
+priv fn apply_tsconfig_jsx(root: str, path: str, cfg: Config) -> Config needs { std.sys.Fs } {
+    if root.is_empty() || !(path.ends_with(".tsx") || path.ends_with(".jsx")) { return cfg.clone() }
+    if !cfg.jsxFactory.is_empty() && !cfg.jsxFragmentFactory.is_empty() { return cfg.clone() }
+    let dir = std.path.parent(path) ?? ""
+    for _ in 0..32 {
+        for name in ["tsconfig.json", "jsconfig.json"] {
+            let rel = if dir.is_empty() { name.clone() } else { "$dir/$name" }
+            if (try pinned(root, rel, 262144)) is .Ok(raw) {
+                let (fac, frag) = parse_tsconfig_jsx(raw)
+                let out = cfg.clone()
+                if out.jsxFactory.is_empty() { out.jsxFactory = move fac }
+                if out.jsxFragmentFactory.is_empty() { out.jsxFragmentFactory = move frag }
+                return out
+            }
+        }
+        if dir.is_empty() { break }
+        let next = std.path.parent(dir) ?? ""
+        if next == dir { break }
+        dir = move next
+    }
+    cfg.clone()
 }
 
 // Validate that `ts[start..close_p]` is a non-empty chain of TypeScript `as <Type>`
@@ -2072,7 +2162,11 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
         if ts_is_import_type_modifier(ts, j, from_idx) { stmt_is_type = true; j += 1 }
         else if ts_is_import_phase_modifier(ts, j, from_idx) { j += 1 }
         let stmt_end = from_idx + 1
-        if stmt_end < ts.len() && ts[stmt_end].kind == JTK_STR { stmt_end += 1 }
+        let mod_spec = ""
+        if stmt_end < ts.len() && ts[stmt_end].kind == JTK_STR {
+            mod_spec = ts[stmt_end].text.clone()
+            stmt_end += 1
+        }
         if stmt_end < ts.len() && tok_punct(ts[stmt_end], ";") { stmt_end += 1 }
         for m in stmt_start..stmt_end { import_mask[m] = true }
         // Extract local binding names between `j` and `from_idx`
@@ -2086,7 +2180,7 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
                     if ts_is_named_item_type_modifier(ts, p, from_idx) { item_type = true; p += 1 }
                     if p < from_idx && ts[p].kind == JTK_STR && p + 2 < from_idx &&
                        tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
-                        imports.push(TsImport { name: ts[p + 2].text.clone(), line: ts[p + 2].line.to_u64(), is_type: item_type })
+                        imports.push(TsImport { name: ts[p + 2].text.clone(), line: ts[p + 2].line.to_u64(), is_type: item_type, source: mod_spec.clone() })
                         p += 3
                     } else if p < from_idx && ts[p].kind == JTK_IDENT {
                         let local = ts[p].text.clone()
@@ -2098,15 +2192,15 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
                         } else {
                             p += 1
                         }
-                        imports.push(TsImport { name: move local, line: iline, is_type: item_type })
+                        imports.push(TsImport { name: move local, line: iline, is_type: item_type, source: mod_spec.clone() })
                     } else { p += 1 }
                 }
                 if p < from_idx { p += 1 }
             } else if tok_op(tok, "*") && p + 2 < from_idx && tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
-                imports.push(TsImport { name: ts[p + 2].text.clone(), line: ts[p + 2].line.to_u64(), is_type: stmt_is_type })
+                imports.push(TsImport { name: ts[p + 2].text.clone(), line: ts[p + 2].line.to_u64(), is_type: stmt_is_type, source: mod_spec.clone() })
                 p += 3
             } else if tok.kind == JTK_IDENT {
-                imports.push(TsImport { name: tok.text.clone(), line: tok.line.to_u64(), is_type: stmt_is_type })
+                imports.push(TsImport { name: tok.text.clone(), line: tok.line.to_u64(), is_type: stmt_is_type, source: mod_spec.clone() })
                 p += 1
             } else {
                 p += 1
@@ -2127,7 +2221,7 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
     let used = Set.new<str>()
     let type_used = Set.new<str>()
     let (has_eval_tok, shadows, type_mask) = ts_collect_import_uses(is_ts, jsx, has_type_imp, ts, ends, import_mask, val_imp_names, mut used, mut type_used)
-    let (has_eval_tpl, has_jsx_tpl) = collect_template_idents(is_ts, jsx, has_type_imp, src, ts, import_mask, type_mask, shadows, mut used, mut type_used)
+    let (has_eval_tpl, has_jsx_tpl, has_frag_tpl) = collect_template_idents(is_ts, jsx, has_type_imp, src, ts, import_mask, type_mask, shadows, mut used, mut type_used)
     let has_direct_eval = has_eval_tok || has_eval_tpl
     let jsdoc_used = Set.new<str>()
     collect_jsdoc_type_idents(src, comments, mut jsdoc_used)
@@ -2135,17 +2229,51 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
         used.insert(jid.clone())
         type_used.insert(jid.clone())
     }
-    let has_jsx = has_jsx_tpl || ts_has_jsx_syntax(ts)
+    let (has_jsx_tok, has_frag_tok) = ts_jsx_syntax_flags(ts)
+    let has_jsx = has_jsx_tpl || has_jsx_tok
+    let has_frag = has_frag_tpl || has_frag_tok
+    let pragma_factory = Set.new<str>()
+    let pragma_frag = Set.new<str>()
     if has_jsx {
-        collect_jsx_pragma_idents(src, comments, mut used)
+        collect_jsx_pragma_idents(src, comments, mut pragma_factory, mut pragma_frag)
+    }
+    let jsx_exempt = Set.new<str>()
+    let has_pragma_factory = !pragma_factory.is_empty()
+    let has_pragma_frag = !pragma_frag.is_empty()
+    if has_jsx {
+        for pf in pragma_factory.items_view() { jsx_exempt.insert(pf.clone()) }
+        if has_frag {
+            for pfr in pragma_frag.items_view() { jsx_exempt.insert(pfr.clone()) }
+        }
+        if jsx && !has_pragma_factory {
+            if !cfg.jsxFactory.is_empty() {
+                jsx_exempt.insert(cfg.jsxFactory.clone())
+            } else {
+                jsx_exempt.insert("React")
+            }
+            if has_frag && !has_pragma_frag {
+                if !cfg.jsxFragmentFactory.is_empty() {
+                    jsx_exempt.insert(cfg.jsxFragmentFactory.clone())
+                } else {
+                    jsx_exempt.insert("Fragment")
+                }
+            }
+        }
     }
     if !vue_template.is_empty() && vue_template.contains("\\u") {
         collect_raw_js_idents(vue_template, mut used)
     }
+    let has_react_val = val_imp_names.contains("React")
     for imp in imports {
         if imp.name.starts_with("_") { continue }
         if has_direct_eval && !imp.is_type { continue }
-        if jsx && has_jsx && !imp.is_type && is_one(imp.name, ["React", "h", "Fragment"]) { continue }
+        if has_jsx && !imp.is_type {
+            if jsx_exempt.contains(imp.name) { continue }
+            if jsx && !has_pragma_factory && cfg.jsxFactory.is_empty() &&
+               imp.name == "h" && !has_react_val && ts_is_h_factory_source(imp.source) {
+                continue
+            }
+        }
         let is_used = if is_ts && imp.is_type { type_used.contains(imp.name) } else { used.contains(imp.name) }
         if is_used || extra_used.contains(imp.name) { continue }
         if !vue_template.is_empty() {
@@ -2208,7 +2336,7 @@ priv fn ts_collect_script_idents(src: [u8], start_line: u32, mut used: Set<str>)
         if !import_mask[idx] && ts[idx].kind == JTK_IDENT { used.insert(ts[idx].text.clone()) }
     }
     let unused_type_set = Set.new<str>()
-    let (_, _) = collect_template_idents(false, false, false, src, ts, import_mask, [], Map.new(), mut used, mut unused_type_set)
+    let (_, _, _) = collect_template_idents(false, false, false, src, ts, import_mask, [], Map.new(), mut used, mut unused_type_set)
     collect_jsdoc_type_idents(src, comments, mut used)
 }
 

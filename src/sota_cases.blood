@@ -4164,13 +4164,14 @@ priv fn stress10_jsx_factory_gating_unit() -> bool {
         if !matched { return false }
     }
     // Positive controls: files with actual JSX syntax keep their implicit and pragma factory imports.
+    let h_cfg = Config { packs: ["ts"], jsxFactory: "h" }
     for (p, keep) in [
-        ("src/el_self.tsx", "import { h } from \"./jsx\";\nexport const el = <div />;\n"),
-        ("src/el_comp.tsx", "import { h } from \"./jsx\";\nexport const el = <App />;\n"),
+        ("src/el_self.tsx", "import { h } from \"preact\";\nexport const el = <div />;\n"),
+        ("src/el_comp.tsx", "import { h } from \"preact\";\nexport const el = <App />;\n"),
         ("src/el_pair.tsx", "import React from \"react\";\nexport const el = <div>hi</div>;\n"),
-        ("src/el_frag.tsx", "import { h, Fragment } from \"./jsx\";\nexport const el = <>hi</>;\n"),
-        ("src/el_jsx.jsx", "import { h } from \"./jsx\";\nexport const el = <Card />;\n"),
-        ("src/el_tpl.tsx", r#"import { h } from "./jsx";
+        ("src/el_frag.tsx", "import { h, Fragment } from \"preact\";\nexport const el = <>hi</>;\n"),
+        ("src/el_jsx.jsx", "import { h } from \"preact\";\nexport const el = <Card />;\n"),
+        ("src/el_tpl.tsx", r#"import { h } from "preact";
 export const s = `${String(<div />)}`;
 "#),
     ] {
@@ -4178,6 +4179,10 @@ export const s = `${String(<div />)}`;
         check_source(ts_cfg, p, keep, mut r)
         if !r.findings.is_empty() || fix_ts(ts_cfg, p, keep) != keep { return false }
     }
+    let hr = Report {}
+    let h_local = "import { h } from \"./jsx\";\nexport const el = <div />;\n"
+    check_source(h_cfg, "src/el_cfg_h.tsx", h_local, mut hr)
+    if !hr.findings.is_empty() || fix_ts(h_cfg, "src/el_cfg_h.tsx", h_local) != h_local { return false }
     true
 }
 
@@ -4356,7 +4361,8 @@ priv fn stress10_cold_stress10_regressions() -> bool
     let clean_ts = "export const keep = 1;\nconsole.log(\"debug\");\n"
     let model_ts = "export function h(tag: unknown) { return tag; }\nexport function Card() { return \"ok\"; }\n"
     let page_tsx = "import { h } from \"./model.js\";\nexport const x = 1;\n"
-    let jsx_live_tsx = "import { h, Card } from \"./model.js\";\nexport const el = <Card />;\n"
+    let jsx_live_tsx = "import { h, Card } from \"../model.js\";\nexport const el = <Card />;\n"
+    let jsx_tsconfig = "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"noUnusedLocals\":true,\"jsx\":\"react\",\"jsxFactory\":\"h\",\"module\":\"NodeNext\",\"moduleResolution\":\"NodeNext\",\"target\":\"ES2022\"},\"include\":[\"jsx_live.tsx\",\"../model.ts\"]}\n"
     bsafe.fixture.write_fixture_tree(root, [
         ("package.json", "{\"type\":\"module\"}\n"),
         ("client.js", client_js.clone()),
@@ -4364,7 +4370,8 @@ priv fn stress10_cold_stress10_regressions() -> bool
         ("clean.ts", clean_ts),
         ("model.ts", model_ts),
         ("page.tsx", move page_tsx),
-        ("jsx_live.tsx", jsx_live_tsx.clone()),
+        ("jsx_sub/tsconfig.json", jsx_tsconfig),
+        ("jsx_sub/jsx_live.tsx", jsx_live_tsx.clone()),
     ])?
     let .Some(before_js) = run_cmd_stdout(root, "node", ["./client.js"]) else { return false }
     if before_js.trim() != "[\"event\"]" { return false }
@@ -4376,12 +4383,12 @@ priv fn stress10_cold_stress10_regressions() -> bool
     if (pinned(root, "client.js", 4096) ?? "") != client_js { return false }
     if (pinned(root, "client.ts", 4096) ?? "") != client_ts { return false }
     if (pinned(root, "clean.ts", 4096) ?? "") != "export const keep = 1;\n" { return false }
-    if (pinned(root, "jsx_live.tsx", 4096) ?? "") != jsx_live_tsx { return false }
+    if (pinned(root, "jsx_sub/jsx_live.tsx", 4096) ?? "") != jsx_live_tsx { return false }
 
     let .Some(after_js) = run_cmd_stdout(root, "node", ["./client.js"]) else { return false }
     if after_js.trim() != "[\"event\"]" { return false }
 
-    // `blint check --pack ts` flags `h` in `page.tsx` and stays clean on `jsx_live.tsx`.
+    // `blint check --pack ts` flags `h` in `page.tsx` and stays clean on `jsx_sub/jsx_live.tsx`.
     provide { std.sys.Stdio.Capture } {
         let rc = run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])?
         let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
@@ -4398,7 +4405,7 @@ priv fn stress10_cold_stress10_regressions() -> bool
         let .Some(ts_out) = run_cmd_stdout(root, "node", ["./dist/client.js"]) else { return false }
         if ts_out.trim() != "[\"event\"]" { return false }
 
-        // Confirm TS compiler agrees: `page.tsx` fails with TS6133 while `jsx_live.tsx` compiles cleanly.
+        // Confirm TS compiler agrees: `page.tsx` fails with TS6133 while `jsx_sub/jsx_live.tsx` compiles cleanly.
         let bad_tsc = std.sys.command("tsc")
         bad_tsc.cwd = root.clone()
         bad_tsc.args = [
@@ -4413,11 +4420,316 @@ priv fn stress10_cold_stress10_regressions() -> bool
         }
         if !page_ts_err.contains("TS6133") { return false }
 
-        let .Some(_) = run_cmd_stdout(root, "tsc", [
-            "--strict", "--noEmit", "--noUnusedLocals", "--jsx", "react", "--jsxFactory", "h",
-            "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
-            "model.ts", "jsx_live.tsx",
-        ]) else { return false }
+        let .Some(_) = run_cmd_stdout(root, "tsc", ["-p", "jsx_sub/tsconfig.json"]) else { return false }
+    }
+    true
+}
+
+priv fn stress11_eval_fn_console_guard_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    for keep in [
+        "eval(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\nif (!globalThis.hit) throw Error(\"missing effect\");\n",
+        "(0,eval)(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\nif (!globalThis.hit) throw Error(\"missing effect\");\n",
+        "(0, eval)(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\n",
+        "globalThis.eval(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\n",
+        "window.eval(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\n",
+        "globalThis[\"eval\"](\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\n",
+        "Reflect.get(globalThis, \"eval\")(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\n",
+        "new Function(\"console.log = () => { globalThis.hit = 1 }\")();\nconsole.log(\"mark\");\n",
+        "Function(\"console.log = () => { globalThis.hit = 1 }\")();\nconsole.log(\"mark\");\n",
+        "globalThis.Function(\"console.log = () => { globalThis.hit = 1 }\")();\nconsole.log(\"mark\");\n",
+        "globalThis[\"Function\"](\"console.log = () => { globalThis.hit = 1 }\")();\nconsole.log(\"mark\");\n",
+        "ev\\u0061l(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\n",
+        r#"const s = `${eval("console.log = () => { globalThis.hit = 1 }")}`;
+console.log("mark");
+console.info(s);
+"#,
+        r#"const s = `${new Function("console.log = () => { globalThis.hit = 1 }")()}`;
+console.log("mark");
+console.info(s);
+"#,
+    ] {
+        for p in ["src/dyn.js", "src/dyn.ts"] {
+            let r = Report {}
+            check_source(ts_cfg, p, keep, mut r)
+            if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+            if fix_ts(ts_cfg, p, keep) != keep { return false }
+        }
+    }
+    // Positive control: standalone file without eval/Function autofixes cleanly.
+    fix_ts(ts_cfg, "src/ok.ts", "console.log(\"debug\");\nexport const x = 1;\n") == "export const x = 1;\n"
+}
+
+priv fn stress11_imported_console_guard_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    for keep in [
+        "import \"./patch.mjs\";\nconsole.log(\"mark\");\nif (!globalThis.hit) throw Error(\"missing effect\");\n",
+        "import './patch.mjs';\nconsole.log(\"mark\");\n",
+        "import \"side-effect-pkg\";\nconsole.log(\"mark\");\n",
+        "require(\"./patch.cjs\");\nconsole.log(\"mark\");\n",
+        "const x = 1;\nrequire(\"./patch.cjs\");\nconsole.log(\"mark\");\nconsole.info(x);\n",
+        "await import(\"./patch.mjs\");\nconsole.log(\"mark\");\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/imp_side.js", keep, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/imp_side.js", keep) != keep { return false }
+    }
+    // Positive controls: normal named/type imports and assigned require without mutating target autofix cleanly.
+    for (src, exp) in [
+        ("import { foo } from \"./util\";\nconsole.log(\"debug\");\nexport const x = foo;\n",
+         "import { foo } from \"./util\";\nexport const x = foo;\n"),
+        ("import type { Foo } from \"./types\";\nconsole.log(\"debug\");\nexport type T = Foo;\n",
+         "import type { Foo } from \"./types\";\nexport type T = Foo;\n"),
+        ("const util = require(\"./util\");\nconsole.log(\"debug\");\nmodule.exports = util;\n",
+         "const util = require(\"./util\");\nmodule.exports = util;\n"),
+    ] {
+        if fix_ts(ts_cfg, "src/imp_clean.ts", src) != exp { return false }
+    }
+    true
+}
+
+priv fn stress11_unused_syms(cfg: Config, path: str, src: str) -> Set<str> {
+    let r = Report {}
+    check_source(cfg, path, src, mut r)
+    let syms = Set.new<str>()
+    for f in r.findings {
+        if f.rule == "TS_UNUSED_IMPORT" { syms.insert(f.symbol.clone()) }
+    }
+    syms
+}
+
+priv fn stress11_scoped_jsx_factory_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // Repro 1: classic JSX flags unused `h` and `Fragment`, keeps `React`.
+    let s1 = stress11_unused_syms(ts_cfg, "src/view.tsx", "import { React, h, Fragment } from \"./lib\";\nexport const view = <div />;\n")
+    if s1.len() != 2 || !s1.contains("h") || !s1.contains("Fragment") || s1.contains("React") { return false }
+    // Repro 2: explicit `@jsx h` flags unused `React`, keeps `h`.
+    let s2 = stress11_unused_syms(ts_cfg, "src/p_h.tsx", "/** @jsx h */\nimport { React, h } from \"./lib\";\nexport const view = <div />;\n")
+    if s2.len() != 1 || !s2.contains("React") || s2.contains("h") { return false }
+    // Explicit `@jsx h` + `@jsxFrag Frag` without `<>...</>` flags `React` and `Frag`, keeps `h`.
+    let s3 = stress11_unused_syms(ts_cfg, "src/p_no_frag.tsx", "/** @jsx h */\n/** @jsxFrag Frag */\nimport { React, h, Frag } from \"./lib\";\nexport const view = <div />;\n")
+    if s3.len() != 2 || !s3.contains("React") || !s3.contains("Frag") || s3.contains("h") { return false }
+    // Explicit `@jsx h` + `@jsxFrag Frag` with `<>...</>` flags only `React`, keeps `h` and `Frag`.
+    let s4 = stress11_unused_syms(ts_cfg, "src/p_frag.tsx", "/** @jsx h */\n/** @jsxFrag Frag */\nimport { React, h, Frag } from \"./lib\";\nexport const view = <><div /></>;\n")
+    if s4.len() != 1 || !s4.contains("React") || s4.contains("h") || s4.contains("Frag") { return false }
+    // Known `h` factory packages (`preact`, `vue`, `snabbdom`, `hyperapp`) exempt `h` without `React`.
+    for pkg in ["preact", "vue", "snabbdom", "hyperapp"] {
+        let syms = stress11_unused_syms(ts_cfg, "src/h_pkg.tsx", "import { h } from \"$pkg\";\nexport const view = <div />;\n")
+        if !syms.is_empty() { return false }
+    }
+    // `Fragment` from `preact` is exempted ONLY when `<>...</>` is present.
+    let s5 = stress11_unused_syms(ts_cfg, "src/pf1.tsx", "import { h, Fragment } from \"preact\";\nexport const view = <div />;\n")
+    if s5.len() != 1 || !s5.contains("Fragment") { return false }
+    let s6 = stress11_unused_syms(ts_cfg, "src/pf2.tsx", "import { h, Fragment } from \"preact\";\nexport const view = <>hi</>;\n")
+    if !s6.is_empty() { return false }
+    // `tsconfig.json` `jsxFactory` / `jsxFragmentFactory` parsing (including JSONC comments) and scoping.
+    let (fac1, frag1) = parse_tsconfig_jsx("// jsx cfg\n{\"compilerOptions\":{\"jsx\":\"react\",\"jsxFactory\":\"h\",\"jsxFragmentFactory\":\"Fragment\",}}\n")
+    if fac1 != "h" || frag1 != "Fragment" { return false }
+    let (fac2, frag2) = parse_tsconfig_jsx("{\"compilerOptions\":{\"jsxFactory\":\"React.createElement\",\"jsxFragmentFactory\":\"React.Fragment\"}}\n")
+    if fac2 != "React" || frag2 != "React" { return false }
+    let h_cfg = Config { packs: ["ts"], jsxFactory: "h", jsxFragmentFactory: "Fragment" }
+    let s7 = stress11_unused_syms(h_cfg, "src/cfg_h.tsx", "import { React, h, Fragment } from \"./lib\";\nexport const view = <div />;\n")
+    if s7.len() != 2 || !s7.contains("React") || !s7.contains("Fragment") || s7.contains("h") { return false }
+    let s8 = stress11_unused_syms(h_cfg, "src/cfg_hf.tsx", "import { React, h, Fragment } from \"./lib\";\nexport const view = <><div /></>;\n")
+    if s8.len() != 1 || !s8.contains("React") || s8.contains("h") || s8.contains("Fragment") { return false }
+    true
+}
+
+priv fn stress11_py_clock_param_unit() -> bool {
+    let py_cfg = Config { packs: ["python"] }
+    // Repro & substring false-negative traps: MUST flag `PY_DIRECT_CLOCK`!
+    for bad in [
+        "import time\ndef expired(deadline, timeout):\n    return time.time() > deadline + timeout\n",
+        "import time\ndef wait_check(timeout_s):\n    return time.time() > timeout_s\n",
+        "import time\ndef check_runtime(runtime, unknown, validate):\n    return time.time() > runtime + unknown + validate\n",
+        "from datetime import datetime\ndef update_record(update_count, candidate):\n    return datetime.now()\n",
+        "import time\ndef elapsed_since(ts):\n    return time.time() - ts\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "lib/expiry.py", bad, mut r)
+        if !contains_rule(r, "PY_DIRECT_CLOCK") { return false }
+    }
+    // Positive controls: exact clock-injection parameters MUST stay clean!
+    for good in [
+        "import time\ndef expired(deadline, *, clock=time.time):\n    return time.time() if clock is None else clock() > deadline\n",
+        "import time\ndef expired(deadline, now=None):\n    return (now or time.time()) > deadline\n",
+        "import time\ndef expired(deadline, now_fn=time.time):\n    return (time.time() if now_fn is None else now_fn()) > deadline\n",
+        "import time\ndef expired(deadline, time_fn=time.time):\n    return (time.time() if time_fn is None else time_fn()) > deadline\n",
+        "import time\ndef expired(deadline, clock_fn=time.monotonic):\n    return (time.monotonic() if clock_fn is None else clock_fn()) > deadline\n",
+        "import time\ndef expired(deadline, monotonic=time.monotonic):\n    return (time.monotonic() if monotonic is None else monotonic()) > deadline\n",
+        "import time\ndef expired(deadline, get_time=time.time):\n    return (time.time() if get_time is None else get_time()) > deadline\n",
+        "import time\ndef expired(deadline, timer=time.monotonic):\n    return (time.monotonic() if timer is None else timer()) > deadline\n",
+        "import time\ndef expired(deadline, time_source=time.time):\n    return (time.time() if time_source is None else time_source()) > deadline\n",
+        "import time\ndef expired(deadline, _clock=None):\n    return (time.time() if _clock is None else _clock()) > deadline\n",
+        "import time\ndef record(ts=None):\n    return ts if ts is not None else time.time()\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "lib/expiry_ok.py", good, mut r)
+        if contains_rule(r, "PY_DIRECT_CLOCK") { return false }
+    }
+    true
+}
+
+priv fn stress11_tsc_err_text(root: str, args: Vec<str>) -> Option<str>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.command("tsc")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30000000000
+    try {
+        let res = std.sys.Process.run(cmd)?
+        .Some("${res.stdout}\n${res.stderr}")
+    } catch {
+        std.sys.Nonzero { output } => .Some("${output.stdout}\n${output.stderr}"),
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn stress11_cold_stress11_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    if !stress11_eval_fn_console_guard_unit() || !stress11_imported_console_guard_unit() ||
+       !stress11_scoped_jsx_factory_unit() || !stress11_py_clock_param_unit() {
+        return false
+    }
+    let tmp = std.r#test.TempDir.with_prefix("blint-s11-live")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let eval_direct = "eval(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\nif (!globalThis.hit) throw Error(\"missing effect\");\nconsole.info(\"eval-direct-ok\");\n"
+    let eval_indirect = "(0,eval)(\"console.log = () => { globalThis.hit = 1 }\");\nconsole.log(\"mark\");\nif (!globalThis.hit) throw Error(\"missing effect\");\nconsole.info(\"eval-indirect-ok\");\n"
+    let fn_ctor = "new Function(\"console.log = () => { globalThis.hit = 1 }\")();\nconsole.log(\"mark\");\nif (!globalThis.hit) throw Error(\"missing effect\");\nconsole.info(\"fn-ctor-ok\");\n"
+    let patch_mjs = "console.log = () => { globalThis.hit = 1 };\nexport const helper = 7;\n"
+    let main_bare = "import \"./patch.mjs\";\nconsole.log(\"mark\");\nif (!globalThis.hit) throw Error(\"missing effect\");\nconsole.info(\"bare-import-ok\");\n"
+    let main_named_mut = "import { helper } from \"./patch.mjs\";\nconsole.log(\"mark\");\nif (!globalThis.hit || helper !== 7) throw Error(\"missing effect\");\nconsole.info(\"named-mut-ok\");\n"
+    let mid_mjs = "import { helper } from \"./patch.mjs\";\nexport const mid = helper;\n"
+    let main_2hop = "import { mid } from \"./mid.mjs\";\nconsole.log(\"mark\");\nif (!globalThis.hit || mid !== 7) throw Error(\"missing effect\");\nconsole.info(\"two-hop-ok\");\n"
+    let util_mjs = "export const foo = 42;\n"
+    let main_clean = "import { foo } from \"./util.mjs\";\nconsole.log(\"debug\");\nconsole.info(\"clean:\" + foo);\n"
+    let standalone_clean = "console.log(\"debug\");\nexport const ok = 1;\n"
+    let lib_ts = "declare global { namespace JSX { interface IntrinsicElements { div: unknown; } } }\nexport function Fragment() { return null; }\nexport const React = { createElement: (...a: unknown[]) => a, Fragment };\nexport const h = (...a: unknown[]) => a;\n"
+    let view_tsx = "import { React, h, Fragment } from \"./lib.js\";\nexport const view = <div />;\n"
+    let pragma_h_tsx = "/** @jsx h */\nimport { React, h } from \"./lib.js\";\nexport const view = <div />;\n"
+    let pragma_frag_tsx = "/** @jsx h */\n/** @jsxFrag Fragment */\nimport { React, h, Fragment } from \"./lib.js\";\nexport const view = <><div /></>;\n"
+    let pragma_frag_unused_tsx = "/** @jsx h */\n/** @jsxFrag Fragment */\nimport { h, Fragment } from \"./lib.js\";\nexport const view = <div />;\n"
+    let sub_tsconfig = "{\"compilerOptions\":{\"jsx\":\"react\",\"jsxFactory\":\"h\",\"jsxFragmentFactory\":\"Fragment\"}}\n"
+    let sub_view_h_tsx = "import { React, h, Fragment } from \"../lib.js\";\nexport const view = <><div /></>;\n"
+    let expired_py = "import time\ndef expired(deadline, timeout):\n    return time.time() > deadline + timeout\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("eval_direct.mjs", eval_direct.clone()),
+        ("eval_indirect.mjs", eval_indirect.clone()),
+        ("fn_ctor.mjs", fn_ctor.clone()),
+        ("patch.mjs", patch_mjs),
+        ("main_bare.js", main_bare.clone()),
+        ("main_named_mut.js", main_named_mut.clone()),
+        ("mid.mjs", mid_mjs),
+        ("main_2hop.js", main_2hop.clone()),
+        ("util.mjs", util_mjs),
+        ("main_clean.js", main_clean),
+        ("standalone_clean.ts", standalone_clean),
+        ("lib.ts", lib_ts),
+        ("view.tsx", view_tsx),
+        ("pragma_h.tsx", pragma_h_tsx),
+        ("pragma_frag.tsx", pragma_frag_tsx),
+        ("pragma_frag_unused.tsx", pragma_frag_unused_tsx),
+        ("preact_sub/tsconfig.json", sub_tsconfig),
+        ("preact_sub/view_h.tsx", sub_view_h_tsx),
+        ("expired.py", expired_py),
+    ])?
+
+    // 1. Live Node BEFORE `blint fix`: all 6 console-mutated scripts + clean control pass.
+    let node_cases: Vec<(str, str)> = [
+        ("eval_direct.mjs", "eval-direct-ok"),
+        ("eval_indirect.mjs", "eval-indirect-ok"),
+        ("fn_ctor.mjs", "fn-ctor-ok"),
+        ("main_bare.js", "bare-import-ok"),
+        ("main_named_mut.js", "named-mut-ok"),
+        ("main_2hop.js", "two-hop-ok"),
+        ("main_clean.js", "clean:42"),
+    ]
+    for (fname, expected_line) in node_cases {
+        let .Some(out) = run_cmd_stdout(root, "node", ["./$fname"]) else { return false }
+        if !out.contains(expected_line) { return false }
+    }
+
+    // 2. `blint check --pack ts,python --json` BEFORE `blint fix`: verify exact diagnostics.
+    let pre_json = ""
+    provide { std.sys.Stdio.Capture } {
+        let rc = run(["check", "--repo", root.clone(), "--pack", "ts,python", "--all", "--json"])?
+        pre_json = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if rc != 1 { return false }
+    }
+    let .Ok(pre_doc) = try std.json.decode<std.json.Value>(pre_json) else { return false }
+    let .Ok(pre_findings) = try pre_doc.get("findings") else { return false }
+    let .List { items: pre_items } = pre_findings else { return false }
+    let hits = Set.new<str>()
+    for idx in 0..pre_items.len() {
+        let item = pre_items[idx]
+        let fp = (item.get("path") ?? std.json.Value.Null).as_str() ?? ""
+        let rl = (item.get("rule") ?? std.json.Value.Null).as_str() ?? ""
+        let sy = (item.get("symbol") ?? std.json.Value.Null).as_str() ?? ""
+        hits.insert("$fp|$rl|$sy")
+    }
+    // Check Q2 #3 exact unused symbols:
+    if !hits.contains("view.tsx|TS_UNUSED_IMPORT|h") || !hits.contains("view.tsx|TS_UNUSED_IMPORT|Fragment") ||
+       hits.contains("view.tsx|TS_UNUSED_IMPORT|React") { return false }
+    if !hits.contains("pragma_h.tsx|TS_UNUSED_IMPORT|React") || hits.contains("pragma_h.tsx|TS_UNUSED_IMPORT|h") { return false }
+    if !hits.contains("pragma_frag.tsx|TS_UNUSED_IMPORT|React") ||
+       hits.contains("pragma_frag.tsx|TS_UNUSED_IMPORT|h") || hits.contains("pragma_frag.tsx|TS_UNUSED_IMPORT|Fragment") { return false }
+    if !hits.contains("pragma_frag_unused.tsx|TS_UNUSED_IMPORT|Fragment") ||
+       hits.contains("pragma_frag_unused.tsx|TS_UNUSED_IMPORT|h") { return false }
+    if !hits.contains("preact_sub/view_h.tsx|TS_UNUSED_IMPORT|React") ||
+       hits.contains("preact_sub/view_h.tsx|TS_UNUSED_IMPORT|h") ||
+       hits.contains("preact_sub/view_h.tsx|TS_UNUSED_IMPORT|Fragment") { return false }
+    // Check Q2 #4 Python `timeout` parameter still flags `PY_DIRECT_CLOCK`:
+    if !hits.contains("expired.py|PY_DIRECT_CLOCK|expired -> time.time()") { return false }
+
+    // 3. Live `tsc --noUnusedLocals --noEmit --jsx react` parity BEFORE `blint fix`:
+    if has_tsc_on_path() {
+        let .Some(e1) = stress11_tsc_err_text(root, ["--noUnusedLocals", "--noEmit", "--jsx", "react", "--module", "NodeNext", "--moduleResolution", "NodeNext", "lib.ts", "view.tsx"]) else { return false }
+        if !e1.contains("'h'") || !e1.contains("'Fragment'") || e1.contains("'React'") { return false }
+        let .Some(e2) = stress11_tsc_err_text(root, ["--noUnusedLocals", "--noEmit", "--jsx", "react", "--module", "NodeNext", "--moduleResolution", "NodeNext", "lib.ts", "pragma_h.tsx"]) else { return false }
+        if !e2.contains("'React'") || e2.contains("'h'") { return false }
+        let .Some(e3) = stress11_tsc_err_text(root, ["--noUnusedLocals", "--noEmit", "--jsx", "react", "--module", "NodeNext", "--moduleResolution", "NodeNext", "lib.ts", "pragma_frag.tsx"]) else { return false }
+        if !e3.contains("'React'") || e3.contains("'h'") || e3.contains("'Fragment'") { return false }
+        let .Some(e4) = stress11_tsc_err_text(root, ["--noUnusedLocals", "--noEmit", "--jsx", "react", "--module", "NodeNext", "--moduleResolution", "NodeNext", "lib.ts", "pragma_frag_unused.tsx"]) else { return false }
+        if !e4.contains("'Fragment'") || e4.contains("'h'") { return false }
+    }
+
+    // 4. Run `blint fix --repo root --pack ts --json`:
+    provide { std.sys.Stdio.Capture } {
+        let _ = run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])?
+    }
+    // All 6 eval / Function / imported-console-mutation scripts stay untouched and still pass live Node!
+    for (fname, orig) in [
+        ("eval_direct.mjs", eval_direct),
+        ("eval_indirect.mjs", eval_indirect),
+        ("fn_ctor.mjs", fn_ctor),
+        ("main_bare.js", main_bare),
+        ("main_named_mut.js", main_named_mut),
+        ("main_2hop.js", main_2hop),
+    ] {
+        if (pinned(root, fname, 4096) ?? "") != orig { return false }
+    }
+    for (fname, expected_line) in node_cases {
+        let .Some(out) = run_cmd_stdout(root, "node", ["./$fname"]) else { return false }
+        if !out.contains(expected_line) { return false }
+    }
+    // Positive controls autofix cleanly!
+    if (pinned(root, "main_clean.js", 4096) ?? "") != "import { foo } from \"./util.mjs\";\nconsole.info(\"clean:\" + foo);\n" { return false }
+    if (pinned(root, "standalone_clean.ts", 4096) ?? "") != "export const ok = 1;\n" { return false }
+    // Autofixed TSX files now compile cleanly under `tsc --noUnusedLocals --noEmit --jsx react`!
+    if has_tsc_on_path() {
+        for fixed_tsx in ["view.tsx", "pragma_h.tsx", "pragma_frag.tsx", "pragma_frag_unused.tsx"] {
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--noUnusedLocals", "--noEmit", "--jsx", "react",
+                "--module", "NodeNext", "--moduleResolution", "NodeNext",
+                "lib.ts", fixed_tsx.clone(),
+            ]) else { return false }
+        }
     }
     true
 }
@@ -4432,7 +4744,8 @@ priv fn sota_cold_stress6_regressions() -> bool
         stress7_jsx_eval_directive_autofix()? && stress7_binding_aware_unused_imports() &&
         stress7_py_comp_utf8_and_lexer_edges()? && stress7_astra_autofix_guard_regressions()? &&
         stress7_astra_recheck12_regressions()? && stress8_cold_stress8_regressions()? &&
-        stress9_cold_stress9_regressions()? && stress10_cold_stress10_regressions()?
+        stress9_cold_stress9_regressions()? && stress10_cold_stress10_regressions()? &&
+        stress11_cold_stress11_regressions()?
 }
 
 priv fn sota_cold_stress5_regressions() -> bool
@@ -4804,6 +5117,21 @@ test "Cold Stress Test #10 Q5: contradictory --check and --fix flags exit 2 in e
 test "Cold Stress Test #10: combined live blint check/fix, tsc, and node regressions" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress10_cold_stress10_regressions()? }
 }
-test "Cold Stress Test #6, #7, #8, #9 & #10: combined regression suite" {
+test "Cold Stress Test #11 P0: direct/indirect eval and Function bail out console autofix" {
+    assert stress11_eval_fn_console_guard_unit()
+}
+test "Cold Stress Test #11 P0: bare side-effect imports and require bail out console autofix" {
+    assert stress11_imported_console_guard_unit()
+}
+test "Cold Stress Test #11 Q2: scoped JSX factory exemptions match tsc and tsconfig.json" {
+    assert stress11_scoped_jsx_factory_unit()
+}
+test "Cold Stress Test #11 Q2: Python PY_DIRECT_CLOCK matches exact clock params, never timeout" {
+    assert stress11_py_clock_param_unit()
+}
+test "Cold Stress Test #11: combined live Node, tsc, and blint check/fix regressions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress11_cold_stress11_regressions()? }
+}
+test "Cold Stress Test #6, #7, #8, #9, #10 & #11: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }
 }

@@ -25,7 +25,7 @@ priv fn replace_checked_scoped(cfg: Config, root: str, path: str, original: bsaf
 {
     if original.rel != path || original.stat.nlink != 1 || !(original.stat.kind is .File) ||
        !cfg.fence.check_path(path).is_allowed() || path.starts_with("/") || path.split("/").contains("..") ||
-       fixed.len() > MAX_SOURCE_BYTES || fix_file_content_scoped(cfg, path, fixed, only_lines).0 != fixed { fail refuse() }
+       fixed.len() > MAX_SOURCE_BYTES || fix_file_content_scoped_in_repo(root, cfg, path, fixed, only_lines).0 != fixed { fail refuse() }
     let parts = path.split("/")
     let leaf = parts[parts.len() - 1]
     let dir = fix_parent(root, parts) catch { _ => fail refuse() }

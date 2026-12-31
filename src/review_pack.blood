@@ -31,8 +31,9 @@ priv fn pack_image(root: str, cfg: Config, facts: DocFacts, path: str, src: str)
         vue_pack_scan(cfg, path, src, mut r)
     }
     if js_path(path) && enabled(cfg, "ts") {
-        ts_pack_scan(cfg, path, src, mut r)
-        if !root.is_empty() { ts_links_scan(root, cfg, path, src, mut r) }
+        let ts_cfg = apply_tsconfig_jsx(root, path, cfg)
+        ts_pack_scan(ts_cfg, path, src, mut r)
+        if !root.is_empty() { ts_links_scan(root, ts_cfg, path, src, mut r) }
     }
     if python_path(path) && enabled(cfg, "python") {
         let py_cfg = Config { packs: ["python", "fail-open", "contracts"], severity: cfg.severity.clone() }

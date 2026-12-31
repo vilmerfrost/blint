@@ -250,10 +250,10 @@ priv fn ts_is_simple_unescaped_str_tok(src: [u8], t: JsTok) -> bool {
         std.bytes.find_byte(t.text, 0, t.text.len(), '\\') >= t.text.len()
 }
 
-priv fn ts_str_decodes_to_console(t: JsTok) -> bool {
+priv fn ts_str_decodes_to_console_or_eval(t: JsTok) -> bool {
     if t.kind != JTK_STR { return false }
     if std.bytes.find_byte(t.text, 0, t.text.len(), '\\') >= t.text.len() {
-        return t.text == "console"
+        return is_one(t.text, ["console", "eval", "Function"])
     }
     if t.text.len() > 96 { return false }
     let raw: [u8] = t.text
@@ -322,14 +322,27 @@ priv fn ts_str_decodes_to_console(t: JsTok) -> bool {
         out.push_byte(c)
         i += 2
     }
-    std.text.from_utf8_lossy(out.view_of()) == "console"
+    is_one(std.text.from_utf8_lossy(out.view_of()), ["console", "eval", "Function"])
 }
 
 priv fn ts_tpl_may_touch_console(text: str) -> bool {
     text.contains("console") || text.contains("\\u") ||
         text.contains("globalThis") || text.contains("window") ||
         text.contains("self") || text.contains("global") ||
-        text.contains("Reflect") || text.contains("Object")
+        text.contains("Reflect") || text.contains("Object") ||
+        text.contains("eval") || text.contains("Function")
+}
+
+priv fn ts_is_stmt_start(ts: [JsTok], i: u64) -> bool {
+    if i == 0 { return true }
+    let prev = ts[i - 1]
+    if tok_non_str_one(prev, [";", "{", "}", "void"]) { return true }
+    ts[i].line > prev.line && !is_next_continuation_tok(prev) &&
+        !tok_non_str_one(prev, [
+            "=", ":", "(", "[", ",", "return", "export", "default", "await", "yield", "throw",
+            "=>", "?", "&&", "||", "??", "+", "-", "*", "/", "%", "**", "!", "~",
+            "typeof", "delete", "new", "in", "of", "instanceof",
+        ])
 }
 
 // Strict allowlist for bare `console` occurrences (after unwrapping parens/casts):
@@ -531,7 +544,7 @@ priv fn ts_obj_or_reflect_touches_global(src: [u8], ts: [JsTok], ends: [u64], i:
     let arg2_end = ts_call_arg_end(ts, ends, arg2_start, close)
     let safe_other_key = arg2_end == arg2_start + 1 &&
         ts_is_simple_unescaped_str_tok(src, ts[arg2_start]) &&
-        ts[arg2_start].text != "console"
+        !is_one(ts[arg2_start].text, ["console", "eval", "Function"])
     !safe_other_key
 }
 
@@ -570,13 +583,17 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
     if mut_log && mut_debug { return }
     let has_console_tok = false
     let has_global_or_reflect = false
+    let has_dynamic_or_import = false
     let has_tpl_console = false
     for t in ts {
-        if tok_ident(t, "console") || ts_str_decodes_to_console(t) {
+        if tok_ident(t, "console") || ts_str_decodes_to_console_or_eval(t) {
             has_console_tok = true
         } else if ts_is_global_obj_ident(t) ||
                   (t.kind == JTK_IDENT && is_one(t.text, ["Object", "Reflect"])) {
             has_global_or_reflect = true
+        } else if tok_ident(t, "eval") || tok_ident(t, "Function") ||
+                  tok_kw(t, "import") || tok_ident(t, "require") {
+            has_dynamic_or_import = true
         } else if t.kind == JTK_STR && t.text.contains(r#"${"#) && ts_tpl_may_touch_console(t.text) {
             let st = t.start.to_u64()
             if st < src.len() && src[st] == '`' {
@@ -584,7 +601,7 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
             }
         }
     }
-    if !has_console_tok && !has_global_or_reflect && !has_tpl_console { return }
+    if !has_console_tok && !has_global_or_reflect && !has_dynamic_or_import && !has_tpl_console { return }
     let f = Facts {}
     let ends = js_delimiters(ts, mut f)
     let open_of = Vec.filled<u64>(ts.len(), ts.len())
@@ -595,15 +612,31 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
     let i: u64 = 0
     while i < ts.len() {
         if mut_log && mut_debug { return }
-        if tok_ident(ts[i], "import") && (i == 0 || !tok_non_str_one(ts[i - 1], [".", "?."])) &&
-           (i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"])) {
-            let from_idx = ts_find_import_from(ts, i + 1)
-            if from_idx < ts.len() {
-                let end = from_idx + 1
-                if end < ts.len() && ts[end].kind == JTK_STR { end += 1 }
-                if end < ts.len() && tok_punct(ts[end], ";") { end += 1 }
-                i = end
-                continue
+        if tok_kw(ts[i], "import") && (i == 0 || !tok_non_str_one(ts[i - 1], [".", "?."])) {
+            // Bare side-effect import `import "./patch.mjs"` may mutate `console` at module init.
+            if i + 1 < ts.len() && ts[i + 1].kind == JTK_STR {
+                mut_log = true
+                mut_debug = true
+                return
+            }
+            // Bare dynamic side-effect import `import("./patch.mjs")` / `await import("./patch.mjs")`.
+            if i + 1 < ts.len() && tok_punct(ts[i + 1], "(") {
+                let bare_dyn = ts_is_stmt_start(ts, i) ||
+                    (i > 0 && tok_kw(ts[i - 1], "await") && ts_is_stmt_start(ts, i - 1))
+                if bare_dyn {
+                    mut_log = true
+                    mut_debug = true
+                    return
+                }
+            } else if i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], [".", ":", "=", ",", ")", "]", "}"]) {
+                let from_idx = ts_find_import_from(ts, i + 1)
+                if from_idx < ts.len() {
+                    let end = from_idx + 1
+                    if end < ts.len() && ts[end].kind == JTK_STR { end += 1 }
+                    if end < ts.len() && tok_punct(ts[end], ";") { end += 1 }
+                    i = end
+                    continue
+                }
             }
         }
         if tok_kw(ts[i], "export") && (i == 0 || !tok_non_str_one(ts[i - 1], [".", "?."])) &&
@@ -645,10 +678,24 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
             i += 1
             continue
         }
+        // Direct/indirect `eval` and `Function` / `new Function` can mutate `console` dynamically.
+        if tok_ident(ts[i], "eval") || tok_ident(ts[i], "Function") {
+            mut_log = true
+            mut_debug = true
+            return
+        }
+        // Bare side-effect CommonJS `require("./patch.cjs")` may mutate `console` at load time.
+        if tok_ident(ts[i], "require") && (i == 0 || !tok_non_str_one(ts[i - 1], [".", "?."])) &&
+           i + 1 < ts.len() && tok_punct(ts[i + 1], "(") && ts_is_stmt_start(ts, i) {
+            mut_log = true
+            mut_debug = true
+            return
+        }
         if !has_console_tok && !has_global_or_reflect { i += 1; continue }
         // Any computed bracket access on `globalThis`/`window`/`self`/`global` (`globalThis[...]`,
         // `globalThis?.[...]`) is treated as potentially aliasing `console` unless the bracket
-        // holds a single simple unescaped quoted string literal whose value is not `"console"`.
+        // holds a single simple unescaped quoted string literal whose value is not `"console"`,
+        // `"eval"`, or `"Function"`.
         if ts_is_global_obj_ident(ts[i]) {
             let (_, ghi) = ts_unwrap_expr_span(ts, ends, i, i)
             let b = ghi + 1
@@ -657,7 +704,7 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
                 let bclose = ends[b]
                 let safe_other_key = bclose == b + 2 &&
                     ts_is_simple_unescaped_str_tok(src, ts[b + 1]) &&
-                    ts[b + 1].text != "console"
+                    !is_one(ts[b + 1].text, ["console", "eval", "Function"])
                 if !safe_other_key {
                     mut_log = true
                     mut_debug = true
@@ -684,10 +731,9 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
             i += 1
             continue
         }
-        // Any computed/keyed/assigned/reflective string `"console"` (including JS escapes)
-        // (`["console"]`, `{ "console": sink }`, `const k = "console"`, `Reflect?.get(g, "console")`)
-        // can alias or mutate `console`.
-        if ts_str_decodes_to_console(ts[i]) {
+        // Any computed/keyed/assigned/reflective string `"console"`, `"eval"`, or `"Function"`
+        // (including JS escapes) can alias or dynamically mutate `console`.
+        if ts_str_decodes_to_console_or_eval(ts[i]) {
             let skip_str = i > 0 && tok_non_str_one(ts[i - 1], ["module", "from"])
             if !skip_str {
                 let (slo, shi) = ts_unwrap_expr_span(ts, ends, i, i)
@@ -1314,7 +1360,170 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>, is_ts: bool, preser
     .None
 }
 
-priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) {
+priv fn ts_is_relative_spec(spec: str) -> bool {
+    spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
+}
+
+priv fn ts_collect_relative_imports_tokens(ts: [JsTok], mut specs: Vec<str>) {
+    let i: u64 = 0
+    while i < ts.len() {
+        let after_dot = i > 0 && tok_non_str_one(ts[i - 1], [".", "?."])
+        if !after_dot && tok_kw(ts[i], "import") {
+            if i + 1 < ts.len() && ts[i + 1].kind == JTK_STR {
+                if ts_is_relative_spec(ts[i + 1].text) { specs.push(ts[i + 1].text.clone()) }
+                i += 2
+                continue
+            }
+            if i + 2 < ts.len() && tok_punct(ts[i + 1], "(") && ts[i + 2].kind == JTK_STR {
+                if ts_is_relative_spec(ts[i + 2].text) { specs.push(ts[i + 2].text.clone()) }
+                i += 3
+                continue
+            }
+            if i + 1 < ts.len() && !tok_non_str_one(ts[i + 1], [".", ":", "=", ",", ")", "]", "}"]) {
+                let from_idx = ts_find_import_from(ts, i + 1)
+                if from_idx < ts.len() && from_idx + 1 < ts.len() && ts[from_idx + 1].kind == JTK_STR {
+                    if !ts_is_import_type_modifier(ts, i + 1, from_idx) && ts_is_relative_spec(ts[from_idx + 1].text) {
+                        specs.push(ts[from_idx + 1].text.clone())
+                    }
+                    i = from_idx + 2
+                    continue
+                }
+            }
+        } else if !after_dot && tok_kw(ts[i], "export") {
+            let from_idx = ts_find_import_from(ts, i + 1)
+            if from_idx < ts.len() && from_idx + 1 < ts.len() && ts[from_idx + 1].kind == JTK_STR {
+                let is_exp_type = i + 1 < from_idx && tok_kw(ts[i + 1], "type")
+                if !is_exp_type && ts_is_relative_spec(ts[from_idx + 1].text) {
+                    specs.push(ts[from_idx + 1].text.clone())
+                }
+                i = from_idx + 2
+                continue
+            }
+        } else if !after_dot && tok_ident(ts[i], "require") &&
+                  i + 2 < ts.len() && tok_punct(ts[i + 1], "(") && ts[i + 2].kind == JTK_STR {
+            if ts_is_relative_spec(ts[i + 2].text) { specs.push(ts[i + 2].text.clone()) }
+            i += 3
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn ts_collect_relative_imports(path: str, text: str) -> Vec<str> {
+    let specs: Vec<str> = []
+    if !text.contains("import") && !text.contains("require") && !text.contains("export") { return specs }
+    if !path.ends_with(".vue") {
+        let (ts, _, _, ok) = lex_js(text, 1, MAX_TOKENS)
+        if ok { ts_collect_relative_imports_tokens(ts, mut specs) }
+        return specs
+    }
+    let raw: [u8] = text
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        if tag.self_closing || tag.name != "script" { continue }
+        let body_start = c.pos
+        let end = body_start
+        while end < raw.len() {
+            end = std.bytes.find_byte(raw, end, raw.len(), '<')
+            if end == raw.len() { break }
+            let next = end + 8
+            if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+            end += 1
+        }
+        let (ts, _, _, ok) = lex_js(raw[body_start..end], 1, MAX_TOKENS)
+        if ok { ts_collect_relative_imports_tokens(ts, mut specs) }
+        vue_advance(raw, mut c, end)
+    }
+    specs
+}
+
+priv fn ts_resolve_relative_import(root: str, from_path: str, spec: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let dir = std.path.parent(from_path) ?? ""
+    let joined = if dir.is_empty() { spec.clone() } else { "$dir/$spec" }
+    let .Some(norm) = normalize_rel_path(joined) else { return .None }
+    let cands: Vec<str> = []
+    let has_ext = js_path(norm)
+    if has_ext {
+        cands.push(norm.clone())
+        let stem = strip_code_ext(norm)
+        if norm.ends_with(".js") { cands.push("$stem.ts"); cands.push("$stem.tsx") }
+        else if norm.ends_with(".mjs") { cands.push("$stem.mts") }
+        else if norm.ends_with(".cjs") { cands.push("$stem.cts") }
+        else if norm.ends_with(".jsx") { cands.push("$stem.tsx") }
+    } else {
+        if !norm.is_empty() {
+            for ext in [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue"] {
+                cands.push("$norm$ext")
+            }
+        }
+        let idx_base = if norm.is_empty() { "index" } else { "$norm/index" }
+        for ext in [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] {
+            cands.push("$idx_base$ext")
+        }
+    }
+    for cand in cands {
+        if (try pinned(root, cand, MAX_SOURCE_BYTES)) is .Ok(src) {
+            return .Some((cand.clone(), move src))
+        }
+    }
+    .None
+}
+
+priv fn ts_console_mutated_for_file(path: str, text: str, mut mut_log: bool, mut mut_debug: bool) {
+    if path.ends_with(".vue") {
+        let (ml, md) = vue_console_mutated_methods(text)
+        if ml { mut_log = true }
+        if md { mut_debug = true }
+        return
+    }
+    let (ts, _, _, ok) = lex_js(text, 1, MAX_TOKENS)
+    if ok { ts_console_mutated_in_tokens(text, ts, mut mut_log, mut mut_debug) }
+}
+
+priv fn ts_imported_console_mutated(root: str, path: str, text: str, mut mut_log: bool, mut mut_debug: bool) needs { std.sys.Fs } {
+    if root.is_empty() || (mut_log && mut_debug) { return }
+    let visited = Set.new<str>()
+    visited.insert(normalize_rel_path(path) ?? path.clone())
+    let queue: Vec<(str, str, u64)> = []
+    for sp in ts_collect_relative_imports(path, text) {
+        queue.push((path.clone(), sp.clone(), 1u64))
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        if mut_log && mut_debug { return }
+        let (cur_path, spec, hop) = queue[qi]
+        qi += 1
+        let .Some((target_path, target_src)) = ts_resolve_relative_import(root, cur_path, spec) else { continue }
+        if !visited.insert(target_path.clone()) { continue }
+        ts_console_mutated_for_file(target_path, target_src, mut mut_log, mut mut_debug)
+        if mut_log && mut_debug { return }
+        if hop < 2 && visited.len() < 32 {
+            for next_sp in ts_collect_relative_imports(target_path, target_src) {
+                queue.push((target_path.clone(), next_sp.clone(), hop + 1))
+            }
+        }
+    }
+}
+
+priv fn fix_ts_once_ext(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>, ext_mut_log: bool, ext_mut_debug: bool) -> (str, Option<Set<u64>>) {
     if !js_path(path) || text.len() > MAX_SOURCE_BYTES { return (text.clone(), only_lines.clone()) }
     let r = Report {}
     ts_pack_scan(cfg, path, text, mut r)
@@ -1334,13 +1543,13 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
     let is_ts_file = ts_source_path(path)
     let vue_ts_ranges: Vec<(u64, u64)> = if is_vue && !unused_by_line.is_empty() { vue_ts_script_ranges(text) } else { [] }
     let module_markers: u64 = 0
-    let mut_log = false
-    let mut_debug = false
+    let mut_log = ext_mut_log
+    let mut_debug = ext_mut_debug
     let skip_log = if is_vue {
         if !debug_lines.is_empty() {
             let (ml, md) = vue_console_mutated_methods(text)
-            mut_log = ml
-            mut_debug = md
+            if ml { mut_log = true }
+            if md { mut_debug = true }
         }
         ts_test_or_script_path(path)
     } else {
@@ -1420,16 +1629,20 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
 // Run to fixed point (bounded) so deleting a `console.log(...)` that was the sole
 // reference to an import (e.g. `import type { console } from './types'`) also cleans
 // up the newly unused import in the same pass and stays strictly idempotent.
-priv fn fix_ts_scoped(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) {
+priv fn fix_ts_scoped_ext(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>, ext_mut_log: bool, ext_mut_debug: bool) -> (str, Option<Set<u64>>) {
     let cur = text.clone()
     let allowed = only_lines.clone()
     for _ in 0..8 {
-        let (next, next_allowed) = fix_ts_once(cfg, path, cur, allowed)
+        let (next, next_allowed) = fix_ts_once_ext(cfg, path, cur, allowed, ext_mut_log, ext_mut_debug)
         if next == cur { return (move cur, move allowed) }
         cur = move next
         allowed = move next_allowed
     }
     (move cur, move allowed)
+}
+
+priv fn fix_ts_scoped(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) {
+    fix_ts_scoped_ext(cfg, path, text, only_lines, false, false)
 }
 
 priv fn fix_ts(cfg: Config, path: str, text: str) -> str {
@@ -1456,6 +1669,23 @@ priv fn fix_file_content_scoped(cfg: Config, path: str, text: str, only_lines: O
         return (move fixed, only_lines.clone())
     }
     (text.clone(), only_lines.clone())
+}
+
+priv fn fix_file_content_scoped_in_repo(root: str, cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) needs { std.sys.Fs } {
+    if js_path(path) && enabled(cfg, "ts") || path.ends_with(".vue") && enabled(cfg, "vue") {
+        let file_cfg = apply_tsconfig_jsx(root, path, cfg)
+        let ext_mut_log = false
+        let ext_mut_debug = false
+        if !root.is_empty() && (text.contains("console") || text.contains("\\u")) {
+            ts_imported_console_mutated(root, path, text, mut ext_mut_log, mut ext_mut_debug)
+        }
+        return fix_ts_scoped_ext(file_cfg, path, text, only_lines, ext_mut_log, ext_mut_debug)
+    }
+    fix_file_content_scoped(cfg, path, text, only_lines)
+}
+
+priv fn fix_file_content_in_repo(root: str, cfg: Config, path: str, text: str) -> str needs { std.sys.Fs } {
+    fix_file_content_scoped_in_repo(root, cfg, path, text, .None).0
 }
 
 priv fn fix_file_content(cfg: Config, path: str, text: str) -> str {
