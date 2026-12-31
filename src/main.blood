@@ -47,7 +47,7 @@ Equivalent to check --fix. Safe mechanical fixes for Blood/Markdown whitespace, 
 "#,
         "rules" => "Use this instead of guessing rule IDs. blint rules [--pack NAME] [--json]\n  blint rules --pack vue\n",
         "explain" => "Show why a rule matters, bad/good examples, false-positive guardrails, and fix guidance.\n  blint explain <RULE> [--json]\n  blint explain VUE_ICON_BUTTON_A11Y\n",
-        "torture-check" => "Use this instead of individual fixtures. blint torture-check --all runs all 56 cases including compiler advice, output bounds, docs, edits, review packs, handles, contracts, and polyglot packs. Requires blood on PATH.\n",
+        "torture-check" => "Use this instead of individual fixtures. blint torture-check --all runs all 57 cases including compiler advice, output bounds, docs, edits, review packs, handles, contracts, and polyglot packs. Requires blood on PATH.\n",
         _ => HELP,
     }
     if is_one(command, ["check", "review", "fix"]) { body.push(OUTPUT_HELP) }

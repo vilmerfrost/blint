@@ -56,7 +56,7 @@ priv struct JsComment {
 
 priv fn js_line_prefix_blank(raw: [u8], pos: u64) -> bool {
     let i = pos
-    while i > 0 && raw[i - 1] != '\n' {
+    while i > 0 && raw[i - 1] != '\n' && raw[i - 1] != '\r' {
         i -= 1
         let b = raw[i]
         if b != ' ' && b != '\t' {
@@ -69,9 +69,9 @@ priv fn js_line_prefix_blank(raw: [u8], pos: u64) -> bool {
 
 priv fn js_line_suffix_blank(raw: [u8], pos: u64) -> bool {
     let i = pos
-    while i < raw.len() && raw[i] != '\n' {
+    while i < raw.len() && raw[i] != '\n' && raw[i] != '\r' {
         let b = raw[i]
-        if b == ' ' || b == '\t' || b == '\r' { i += 1; continue }
+        if b == ' ' || b == '\t' { i += 1; continue }
         if b == '/' && i + 1 < raw.len() && raw[i + 1] == '/' { return true }
         return false
     }
@@ -128,7 +128,7 @@ priv fn js_binding_end(raw: [u8], start: u64, delimiter: u8, mut line: u32) -> u
                 if delimiter == '}' && !starts_at(raw, pos, "}}") { return raw.len() }
                 return pos
             }
-            let _ = stack.pop() ?? 0
+            pop_delim(mut stack)
         } else if top == '`' && starts_at(raw, pos, b"${") {
             stack.push('}')
             pos += 1
@@ -262,12 +262,63 @@ priv fn js_utf8_char_len(raw: [u8], pos: u64) -> u64 {
     1
 }
 
+priv struct JsLex {
+    pub tokens: Vec<JsTok>,
+    pub comments: Vec<JsComment>,
+    pub line: u32,
+    pub ok: bool,
+    pub truncated: bool,
+}
+
+// Return UTF-8 byte length (2..4) for a valid non-ASCII UTF-8 non-whitespace codepoint,
+// or 0 for ECMAScript Unicode WhiteSpace/LineTerminator codepoints and invalid/lone high bytes.
+priv fn js_unicode_ident_char_len(raw: [u8], pos: u64) -> u64 {
+    if pos >= raw.len() || raw[pos] < 0x80u8 { return 0 }
+    if js_unicode_ws_len(raw, pos) > 0 { return 0 }
+    let ch_len = js_utf8_char_len(raw, pos)
+    if ch_len >= 2 { ch_len } else { 0 }
+}
+
+priv fn js_hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    0
+}
+
+// Return byte length of a JS/TS Unicode identifier escape (`\uXXXX` or `\u{HEX+}`) at `pos`, or 0.
+priv fn js_unicode_escape_len(raw: [u8], pos: u64) -> u64 {
+    let n = raw.len()
+    if pos + 2 >= n || raw[pos] != '\\' || raw[pos + 1] != 'u' { return 0 }
+    if raw[pos + 2] == '{' {
+        let k = pos + 3
+        let cp: u64 = 0
+        while k < n && is_hex_digit(raw[k]) {
+            cp = (cp << 4) | js_hex_val(raw[k])
+            if cp > 0x10ffffu64 { return 0 }
+            k += 1
+        }
+        if k > pos + 3 && k < n && raw[k] == '}' { return (k + 1) - pos }
+        return 0
+    }
+    if pos + 5 < n && is_hex_digit(raw[pos + 2]) && is_hex_digit(raw[pos + 3]) &&
+       is_hex_digit(raw[pos + 4]) && is_hex_digit(raw[pos + 5]) {
+        return 6
+    }
+    0
+}
+
 priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsComment>, u32, bool) {
+    let res = lex_js_full(raw, line_offset, limit)
+    (move res.tokens, move res.comments, res.line, res.ok)
+}
+
+priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
     let tokens: Vec<JsTok> = []
     let comments: Vec<JsComment> = []
     let n = raw.len()
     if n > MAX_SOURCE_BYTES {
-        return (tokens, comments, line_offset, false)
+        return JsLex { tokens, comments, line: line_offset, ok: false, truncated: true }
     }
 
     let pos: u64 = 0
@@ -277,7 +328,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
     }
     while pos < n {
         if tokens.len() >= limit {
-            return (tokens, comments, line, false)
+            return JsLex { tokens, comments, line, ok: false, truncated: true }
         }
         let b = raw[pos]
         if b == ' ' || b == '\t' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 {
@@ -295,9 +346,31 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 pos = pos + ws_len
                 continue
             }
-            let ch_len = js_utf8_char_len(raw, pos)
-            tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + ch_len), line, start: pos.to_u32(), end: (pos + ch_len).to_u32() })
-            pos = pos + ch_len
+            let u_len = js_unicode_ident_char_len(raw, pos)
+            if u_len == 0 {
+                tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + 1u64), line, start: pos.to_u32(), end: (pos + 1u64).to_u32() })
+                pos = pos + 1u64
+                continue
+            }
+            let start = pos
+            pos = pos + u_len
+            while pos < n {
+                let c = raw[pos]
+                if is_ident_cont(c) {
+                    pos = pos + 1u64
+                } else if c >= 0x80u8 {
+                    let clen = js_unicode_ident_char_len(raw, pos)
+                    if clen == 0 { break }
+                    pos = pos + clen
+                } else if c == '\\' {
+                    let elen = js_unicode_escape_len(raw, pos)
+                    if elen == 0 { break }
+                    pos = pos + elen
+                } else {
+                    break
+                }
+            }
+            tokens.push(JsTok { kind: JTK_IDENT, text: slice_to_str(raw, start, pos), line, start: start.to_u32(), end: pos.to_u32() })
             continue
         }
 
@@ -306,11 +379,10 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
             let standalone = js_line_prefix_blank(raw, pos)
             let cstart = pos + 2u64
             pos = pos + 2u64
-            while pos < n && raw[pos] != '\n' && !js_unicode_lt(raw, pos) {
+            while pos < n && raw[pos] != '\n' && raw[pos] != '\r' && !js_unicode_lt(raw, pos) {
                 pos = pos + 1u64
             }
             let cend = pos
-            if cend > cstart && raw[cend - 1u64] == '\r' { cend = cend - 1u64 }
             comments.push(JsComment { line, text: slice_to_str(raw, cstart, cend).trim(), standalone })
             continue
         }
@@ -331,7 +403,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 }
                 pos = pos + 1u64
             }
-            if cend == n { return (tokens, comments, line, false) }
+            if cend == n { return JsLex { tokens, comments, line, ok: false, truncated: false } }
             let standalone = js_line_prefix_blank(raw, open_pos) && js_line_suffix_blank(raw, pos)
             let cap_end = if cend - cstart > 160u64 { cstart + 160u64 } else { cend }
             comments.push(JsComment { line: cline, text: slice_to_str(raw, cstart, cap_end).trim(), standalone })
@@ -368,7 +440,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                     continue
                 }
                 if c == '\n' {
-                    return (tokens, comments, line, false)
+                    return JsLex { tokens, comments, line, ok: false, truncated: false }
                 }
                 if c == q {
                     send = pos
@@ -377,7 +449,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 }
                 pos = pos + 1u64
             }
-            if send == n { return (tokens, comments, line, false) }
+            if send == n { return JsLex { tokens, comments, line, ok: false, truncated: false } }
             tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, sstart, send), line: sline, start: tok_start.to_u32(), end: pos.to_u32() })
             continue
         }
@@ -388,18 +460,38 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
             let tok_start = pos
             let tstart = pos + 1u64
             let tend = js_binding_end(raw, tstart, '`', mut line)
-            if tend == n { return (tokens, comments, line, false) }
+            if tend == n { return JsLex { tokens, comments, line, ok: false, truncated: false } }
             pos = tend + 1
             tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, tstart, tend), line: tline, start: tok_start.to_u32(), end: pos.to_u32() })
             continue
         }
 
-        // Identifier / keyword
-        if is_ident_start(b) {
+        // Identifier / keyword (ASCII, non-ASCII UTF-8, and \uXXXX / \u{HEX+} escapes)
+        let id_start_len: u64 = if is_ident_start(b) {
+            1u64
+        } else if b == '\\' {
+            js_unicode_escape_len(raw, pos)
+        } else {
+            0u64
+        }
+        if id_start_len > 0 {
             let start = pos
-            pos = pos + 1u64
-            while pos < n && is_ident_cont(raw[pos]) {
-                pos = pos + 1u64
+            pos = pos + id_start_len
+            while pos < n {
+                let c = raw[pos]
+                if is_ident_cont(c) {
+                    pos = pos + 1u64
+                } else if c >= 0x80u8 {
+                    let clen = js_unicode_ident_char_len(raw, pos)
+                    if clen == 0 { break }
+                    pos = pos + clen
+                } else if c == '\\' {
+                    let elen = js_unicode_escape_len(raw, pos)
+                    if elen == 0 { break }
+                    pos = pos + elen
+                } else {
+                    break
+                }
             }
             tokens.push(JsTok { kind: JTK_IDENT, text: slice_to_str(raw, start, pos), line, start: start.to_u32(), end: pos.to_u32() })
             continue
@@ -459,7 +551,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
         tokens.push(JsTok { kind: tk_kind, text: slice_to_str(raw, pos, pos + 1u64), line, start: pos.to_u32(), end: (pos + 1u64).to_u32() })
         pos = pos + 1u64
     }
-    (tokens, comments, line, true)
+    JsLex { tokens, comments, line, ok: true, truncated: false }
 }
 
 // ---------- JS/TS Helper Utilities ----------
@@ -570,7 +662,7 @@ priv fn parse_js_params(tokens: [JsTok], open_idx: u64, close_idx: u64) -> Vec<P
 
 
 priv const MAX_SOURCE_BYTES: u64 = 8388608
-priv const MAX_TOKENS: u64 = 500000
+priv const MAX_TOKENS: u64 = 1000000
 
 priv fn js_path(path: str) -> bool {
     for suffix in [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue"] {

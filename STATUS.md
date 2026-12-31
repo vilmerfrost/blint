@@ -12,7 +12,7 @@ and bgit 2.8.0.
   findings, including dirty and untracked files during check.
 
 Run the [verification commands](README.md#verify) on macOS arm64 and
-Linux x86_64. Expect 97 unit tests, 56 torture cases, no compiler lint
+Linux x86_64. Expect 103 unit tests, 57 torture cases, no compiler lint
 findings and no scan hazards. Case 38 requires at least 99% less output.
 Case 39 keeps compiler advice at exit 1. Case 45 prints the cold Blood
 self-check time. Aim for under one second cold and 100 ms warm for

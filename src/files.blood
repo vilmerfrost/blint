@@ -280,7 +280,7 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
             let result = checked_file(cfg, path, active_src, (opt.cache.clone(), policy.clone()))?
             if opt.handle { result.input_hash = short_hash(active_src) }
             result.edits = receipts(path, source, fixed, opt.preview)
-            result.coverage.scanned = 1
+            if result.coverage.omitted == 0 { result.coverage.scanned = 1 }
             if blood { mark_rules(mut result, "blood") }
             if js_path(path) && enabled(cfg, "ts") {
                 mark_rules(mut result, "ts")
@@ -303,7 +303,7 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
         std.text.from_utf8_lossy(raw)
     }
     let result = checked_file(cfg, path, src, (opt.cache.clone(), policy.clone()))?
-    result.coverage.scanned = 1
+    if result.coverage.omitted == 0 { result.coverage.scanned = 1 }
     if opt.handle { result.input_hash = short_hash(src) }
     if blood { mark_rules(mut result, "blood") }
     if enabled(cfg, "secrets") { mark_rule(mut result, "HARDCODED_SECRET"); mark_rule(mut result, "SECRET_REFERENCE") }
@@ -357,7 +357,14 @@ priv fn check_repo(opt: Options, cfg: Config, policy: str) -> Report
                 index += 1
             }
             out.coverage.scanned += part.coverage.scanned
-            if part.coverage.scanned == 0 { out.coverage.omitted += 1 }
+            if part.coverage.omitted > 0 {
+                out.coverage.omitted += part.coverage.omitted
+                if part.coverage.partial_reason is .Some(why) {
+                    out.coverage.partial_reason = .Some(why.clone())
+                }
+            } else if part.coverage.scanned == 0 {
+                out.coverage.omitted += 1
+            }
             for rule in part.rule_coverage {
                 mark_rule(mut out, rule)
             }
@@ -375,6 +382,11 @@ priv fn check_repo(opt: Options, cfg: Config, policy: str) -> Report
 }
 
 priv fn finish_scope(mut out: Report) {
-    if out.coverage.omitted > 0 { out.coverage.partial_reason = .Some("binary, oversized or unreadable inputs") }
-    else if out.coverage.excluded > 0 { out.coverage.partial_reason = .Some("policy, pack or directory exclusions") }
+    if out.coverage.omitted > 0 {
+        if out.coverage.partial_reason is .None {
+            out.coverage.partial_reason = .Some("binary, oversized or unreadable inputs")
+        }
+    } else if out.coverage.excluded > 0 {
+        out.coverage.partial_reason = .Some("policy, pack or directory exclusions")
+    }
 }

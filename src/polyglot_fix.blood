@@ -64,33 +64,73 @@ priv fn fix_docs(text: str) -> str {
 }
 
 // Strictly conservative purity check for `console.log(...)` / `console.debug(...)`:
-// ONLY allow primitive literals (string, raw template with zero `${...}`, number,
-// true/false/null/undefined), empty args, or plain local identifiers (no `.prop`,
-// `?.prop`, `[...]`, `...xs`, calls, operators, or assignments).
-priv fn is_pure_log_atom(has_bt: bool, t: JsTok) -> bool {
-    if t.kind == JTK_NUM { return true }
-    if t.kind == JTK_STR {
-        return !(has_bt && t.text.contains(r#"${"#))
-    }
-    if t.kind == JTK_IDENT {
-        return !is_one(t.text, ["new", "await", "yield", "delete", "function", "class", "import", "eval", "super"])
-    }
-    false
+// ONLY allow provably side-effect-free literals: numbers (including `-<num>`), string
+// literals, template literals without `${...}`, reserved boolean/null literals (`true`,
+// `false`, `null`), and literal-only arrays/objects whose keys are plain literals and
+// whose values are recursively pure literals (plus zero-arg `console.log()`).
+// NEVER auto-delete any identifier (including `undefined`), member access, or call:
+// evaluating an identifier can trigger TDZ ReferenceError or a globalThis getter!
+priv fn is_pure_log_str(src: str, t: JsTok) -> bool {
+    let st = t.start.to_u64()
+    let is_bt = st < src.len() && src.byte(st) == '`'
+    !(is_bt && t.text.contains(r#"${"#))
 }
 
-priv fn is_pure_log_args(raw_line: str, ts: [JsTok], start: u64, end: u64) -> bool {
-    if start == end { return true }
-    let has_bt = raw_line.contains("`")
-    let expect_arg = true
-    for k in start..end {
-        let t = ts[k]
-        if expect_arg {
-            if !is_pure_log_atom(has_bt, t) { return false }
-            expect_arg = false
-        } else {
-            if t.kind != JTK_PUNCT || t.text != "," { return false }
-            expect_arg = true
+priv fn is_pure_log_value(src: str, ts: [JsTok], ends: [u64], idx: u64, end: u64, depth: u64) -> Option<u64> {
+    if idx >= end || depth >= 16 { return .None }
+    let t = ts[idx]
+    if t.kind == JTK_NUM { return .Some(idx + 1) }
+    if tok_op(t, "-") && idx + 1 < end && ts[idx + 1].kind == JTK_NUM { return .Some(idx + 2) }
+    if t.kind == JTK_STR {
+        return if is_pure_log_str(src, t) { .Some(idx + 1) } else { .None }
+    }
+    if t.kind == JTK_IDENT && is_one(t.text, ["true", "false", "null"]) {
+        return .Some(idx + 1)
+    }
+    if tok_punct(t, "[") && ends[idx] < end {
+        let close = ends[idx]
+        let k = idx + 1
+        while k < close {
+            let .Some(next) = is_pure_log_value(src, ts, ends, k, close, depth + 1) else { return .None }
+            if next == close { break }
+            if !tok_punct(ts[next], ",") { return .None }
+            k = next + 1
         }
+        return .Some(close + 1)
+    }
+    if tok_punct(t, "{") && ends[idx] < end {
+        let close = ends[idx]
+        let k = idx + 1
+        while k < close {
+            let kt = ts[k]
+            let key_ok = if kt.kind == JTK_IDENT {
+                kt.text != "__proto__"
+            } else if kt.kind == JTK_NUM {
+                true
+            } else if kt.kind == JTK_STR {
+                let st = kt.start.to_u64()
+                !(st < src.len() && src.byte(st) == '`')
+            } else {
+                false
+            }
+            if !key_ok || k + 2 >= close || !tok_punct(ts[k + 1], ":") { return .None }
+            let .Some(next) = is_pure_log_value(src, ts, ends, k + 2, close, depth + 1) else { return .None }
+            if next == close { break }
+            if !tok_punct(ts[next], ",") { return .None }
+            k = next + 1
+        }
+        return .Some(close + 1)
+    }
+    .None
+}
+
+priv fn is_pure_log_args(src: str, ts: [JsTok], ends: [u64], start: u64, end: u64) -> bool {
+    let k = start
+    while k < end {
+        let .Some(next) = is_pure_log_value(src, ts, ends, k, end, 0) else { return false }
+        if next == end { return true }
+        if !tok_punct(ts[next], ",") { return false }
+        k = next + 1
     }
     true
 }
@@ -114,7 +154,7 @@ priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
     let close = ends[3]
     if close >= ts.len() || open >= t.len() { return false }
     if !(close + 1 == ts.len() || (close + 2 == ts.len() && tok_punct(ts[close + 1], ";"))) { return false }
-    is_pure_log_args(raw_line, ts, 4, close)
+    is_pure_log_args(t, ts, ends, 4, close)
 }
 
 priv fn is_safe_prev_delete_tok(ts: [JsTok], open_of: [u64], p: u64) -> bool {
@@ -477,9 +517,12 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>, is_ts: bool, preser
     while indent_end < raw_line.len() && is_one_byte(raw_line.byte(indent_end), " \t") { indent_end += 1 }
     let indent = raw_line[0..indent_end]
     // Handle `import [type] Default from '...'` or `import [type] * as NS from '...'`
+    // Leave phase-modified imports (`import defer * as NS`, `import source mod`) untouched so
+    // autofix never converts a deferred or source-phase import into an eager side-effect import.
     let j: u64 = 1
     let is_type = false
     if ts_is_import_type_modifier(ts, j, from_idx) { is_type = true; j += 1 }
+    else if ts_is_import_phase_modifier(ts, j, from_idx) { return .None }
     if j + 1 == from_idx && ts[j].kind == JTK_IDENT {
         if unused.contains(ts[j].text) {
             if is_type {

@@ -336,8 +336,10 @@ priv fn vue_scan_template(cfg: Config, path: str, raw: [u8], start_pos: u64, end
 }
 
 priv fn vue_scan_prop_mutations(cfg: Config, path: str, body: [u8], start_line: u32, mut out: Report) {
-    let (ts, comments, _, ok) = lex_js(body, start_line, MAX_TOKENS)
-    if !ok { return }
+    let lex = lex_js_full(body, start_line, MAX_TOKENS)
+    if !lex.ok && !lex.truncated { return }
+    let ts = lex.tokens
+    let comments = lex.comments
     let props_vars = Set.new<str>()
     for i in 0..ts.len() {
         if ts[i].kind != JTK_IDENT || !is_one(ts[i].text, ["const", "let", "var"]) { continue }
@@ -367,6 +369,9 @@ priv fn vue_scan_prop_mutations(cfg: Config, path: str, body: [u8], start_line: 
             emit_sym(mut out, cfg, path, line, "VUE_PROP_MUTATION", sym,
                 ("HIGH", "Direct mutation of defineProps field '$sym'."), "prop_mut:$sym", reason)
         }
+    }
+    if lex.truncated && out.coverage.omitted == 0 {
+        ts_record_truncated(cfg, path, ts.len(), lex.line, mut out)
     }
 }
 

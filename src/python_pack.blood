@@ -123,12 +123,13 @@ priv fn py_is_generic_error_msg(msg: str) -> bool {
     ])
 }
 
-priv fn py_mutable_default_kind(d: [u8], t: Ast, node_id: u32) -> str {
+priv fn py_mutable_default_kind_at(d: [u8], t: Ast, node_id: u32, depth: u64) -> str {
+    if node_id == NIL || depth >= 16 { return "" }
     let n = t.nodes[node_id.to_u64()]
     if n.kind == N_LIST { return "[]" }
     if n.kind == N_DICT { return "{}" }
     if n.kind == N_SET { return "{...}" }
-    if n.kind == N_CALL {
+    if n.kind == N_CALL && n.first != NIL {
         let func = t.nodes[n.first.to_u64()]
         if func.kind == N_NAME {
             let name = lossy(text_of(d, func))
@@ -142,7 +143,19 @@ priv fn py_mutable_default_kind(d: [u8], t: Ast, node_id: u32) -> str {
             }
         }
     }
+    if n.kind == N_TUPLE {
+        let ch = n.first
+        while ch != NIL {
+            let found = py_mutable_default_kind_at(d, t, ch, depth + 1)
+            if !found.is_empty() { return found }
+            ch = t.nodes[ch.to_u64()].next
+        }
+    }
     ""
+}
+
+priv fn py_mutable_default_kind(d: [u8], t: Ast, node_id: u32) -> str {
+    py_mutable_default_kind_at(d, t, node_id, 0)
 }
 
 priv fn py_fn_has_clock_param(d: [u8], t: Ast, def_node: Node) -> bool {

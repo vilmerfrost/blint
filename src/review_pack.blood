@@ -126,6 +126,13 @@ priv fn classify_pack(move prior: Report, move fresh: Report, hunks: [DiffHunk],
         out.findings.push(move hit)
     }
     for hit in move fresh.suppressed { hit.line += offset; out.suppressed.push(move hit) }
+    for w in move fresh.warnings { out.warnings.push(move w) }
+    if fresh.coverage.omitted > 0 {
+        out.coverage.omitted += fresh.coverage.omitted
+        if fresh.coverage.partial_reason is .Some(why) {
+            out.coverage.partial_reason = .Some(why.clone())
+        }
+    }
     for id in fresh.rule_coverage { mark_rule(mut out, id) }
 }
 

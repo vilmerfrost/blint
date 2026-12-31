@@ -305,6 +305,11 @@ priv fn comments_of(d: [u8]) -> Vec<Comment> {
     move out.comments
 }
 
+priv fn pop_indent(mut indents: Vec<u64>, mut alts: Vec<u64>) {
+    let _ = indents.pop() ?? 0
+    let _ = alts.pop() ?? 0
+}
+
 priv fn lex_into(d: [u8], from: u64, line0: u64, nested: bool, loose: bool, mut out: Lexed) fails { Bad } {
     let i = from
     let line = line0
@@ -368,8 +373,7 @@ priv fn lex_into(d: [u8], from: u64, line0: u64, nested: bool, loose: bool, mut 
                 out.toks.push(Tok { kind: T_INDENT, a: i.to_u32(), b: i.to_u32(), line: l, eline: l, key: 0 })
             }
             while col < indents[indents.len() - 1] {
-                let _ = indents.pop() ?? 0
-                let _ = alts.pop() ?? 0
+                pop_indent(mut indents, mut alts)
                 out.toks.push(Tok { kind: T_DEDENT, a: i.to_u32(), b: i.to_u32(), line: l, eline: l, key: 0 })
             }
             if col != indents[indents.len() - 1] || alt != alts[alts.len() - 1] { fail Bad { at: i } }

@@ -365,11 +365,18 @@ priv fn qa_autofix_safety() -> bool {
         "console.log(...xs)\n",
         "console.debug(a, ...xs)\n",
         "console.log(a + b)\n",
+        "console.log('debug', 123, ok)\n",
+        "console.debug(undefined)\n",
+        "console.log(x)\n",
+        "console.log(marker)\n",
+        "console.log({ x })\n",
+        "console.log([x])\n",
+        "console.log({ [k]: 1 })\n",
     ]
     for src in keep_untouched {
         if fix_ts(cfg, "app.js", src) != src { return false }
     }
-    let pure_src = "export function f(x: number, ok: boolean) {\n  console.log('debug', 123, ok)\n  console.debug(true, false, null, undefined)\n  console.log()\n  console.log(`raw`)\n  return x\n}\n"
+    let pure_src = "export function f(x: number, ok: boolean) {\n  console.log('debug', 123, -4.5)\n  console.debug(true, false, null)\n  console.log([1, 'a', true, null], { a: 1, \"b\": false })\n  console.log()\n  console.log(`raw`)\n  return x\n}\n"
     if fix_ts(cfg, "app.ts", pure_src) != "export function f(x: number, ok: boolean) {\n  return x\n}\n" { return false }
     if fix_ts(cfg, "app.js", "import { unused } from './lib.js'; export const live = 7;\n") != "import './lib.js'; export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.js", "import { unused } /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "import './lib.js'; export const live = 7;\n" { return false }
@@ -2462,6 +2469,206 @@ priv fn stress5_blood_precondition_ranges_and_arrays() -> bool {
     true
 }
 
+priv fn stress6_unicode_idents_and_bare_cr() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // Exact Astra repro: Unicode identifier `café` must stay intact when pruning unused sibling `dead`.
+    let cafe_src = "import { café, dead } from \"./lib.js\";\nconsole.info(café);\n"
+    let cafe_exp = "import { café } from \"./lib.js\";\nconsole.info(café);\n"
+    for path in ["src/app.ts", "src/app.js", "src/app.mjs"] {
+        let r = Report {}
+        check_source(ts_cfg, path, cafe_src, mut r)
+        if r.findings.len() != 1 || r.findings[0].rule != "TS_UNUSED_IMPORT" || r.findings[0].symbol != "dead" {
+            return false
+        }
+        if fix_ts(ts_cfg, path, cafe_src) != cafe_exp { return false }
+    }
+    // Aliased Unicode identifiers and \uXXXX / \u{...} escaped identifiers stay intact too.
+    for (src, exp) in [
+        ("import { café as résumé, dead } from \"./lib.js\";\nconsole.info(résumé);\n",
+         "import { café as résumé } from \"./lib.js\";\nconsole.info(résumé);\n"),
+        ("import { caf\\u00e9, dead } from \"./lib.js\";\nconsole.info(caf\\u00e9);\n",
+         "import { caf\\u00e9 } from \"./lib.js\";\nconsole.info(caf\\u00e9);\n"),
+        ("import { \\u{41}b, dead } from \"./lib.js\";\nconsole.info(\\u{41}b);\n",
+         "import { \\u{41}b } from \"./lib.js\";\nconsole.info(\\u{41}b);\n"),
+    ] {
+        if fix_ts(ts_cfg, "src/uni.ts", src) != exp { return false }
+    }
+    // Bare-CR (`\r`) terminates `//` comments so following `class C { debugger; }` is recognized cleanly.
+    for keep in [
+        "// note\rclass C { debugger; }\n",
+        "const x = 1; // note\rclass C { debugger; }\n",
+        "class Δ<T> { debugger; }\n",
+        "class \\u0041<T> { debugger; }\n",
+        "\u{feff}class C { debugger; }\n",
+        "export\u{a0}class C { debugger; }\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/cr.ts", keep, mut r)
+        if contains_rule(r, "TS_DEBUG_LEFTOVER") || fix_ts(ts_cfg, "src/cr.ts", keep) != keep { return false }
+    }
+    // Negative controls: bare-CR comment before real `debugger;`, and `Δclass`/`classΔ` identifiers.
+    for bad in [
+        "// note\rdebugger;\n",
+        "const Δclass = 1;\nΔclass\n{\n  debugger;\n}\n",
+        "const classΔ = 1;\nclassΔ\n{\n  debugger;\n}\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/cr_bad.ts", bad, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+    }
+    true
+}
+
+priv fn stress6_literal_only_console_log_autofix() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    let tdz_src = "try {\n  console.log(x);\n  const x = 1;\n} catch {\n  console.info(\"caught\");\n}\n"
+    let getter_src = "Object.defineProperty(globalThis, \"marker\", { get() { console.info(\"read\"); return 1; } });\nconsole.log(marker);\n"
+    for keep in [
+        tdz_src,
+        getter_src,
+        "export function f(a: number, b: number) {\n  console.log(a, b);\n}\n",
+        "export function f() {\n  console.log(undefined);\n}\n",
+        "export function f(x: number) {\n  console.log({ x });\n  console.log([x]);\n}\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/side.ts", keep, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/side.ts", keep) != keep { return false }
+    }
+    let pure = "export function f() {\n  console.log(\"debug\");\n  console.log(1, -2.5, true, false, null);\n  console.log([1, \"a\", null], { a: 1, \"b\": false });\n  console.log();\n  console.debug(`plain`);\n}\n"
+    fix_ts(ts_cfg, "src/pure.ts", pure) == "export function f() {\n}\n"
+}
+
+priv fn repeat_semis(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count + 16)
+    let chunk = ";;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;"
+    let left = count
+    while left >= 100 {
+        out.push_str(chunk)
+        left -= 100
+    }
+    while left > 0 {
+        out.push_byte(';')
+        left -= 1
+    }
+    lossy(out)
+}
+
+priv fn stress6_large_token_truncation() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let small_lex = lex_js_full("debugger;;;;;;;;;;;;;;;", 1, 10)
+    if !small_lex.truncated || small_lex.ok || small_lex.tokens.len() != 10 { return false }
+    let tmp = std.r#test.TempDir.with_prefix("blint-s6-large")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let cfg = Config { packs: ["ts"] }
+    let opt = Options { repo: tmp.path(), format: "json" }
+    // 1. Exact 500,001-token repro scans completely and catches `debugger;`.
+    let repro_500k = "debugger;${repeat_semis(499999)}"
+    bsafe.fixture.write_fixture_text(tmp.join("large.js")?, repro_500k)?
+    let r500 = check_repo(opt, cfg, "")?
+    if !contains_rule(r500, "TS_DEBUG_LEFTOVER") || r500.findings.is_empty() { return false }
+    // 2. Truly oversized (>MAX_TOKENS) file with `debugger;` at start catches BOTH `TS_DEBUG_LEFTOVER`
+    //    AND `PARSE_ERROR`, records `coverage.omitted == 1` with `"token_limit_exceeded"`, and warns.
+    let over_dbg = "debugger;${repeat_semis(1000005)}"
+    bsafe.fixture.write_fixture_text(tmp.join("large.js")?, over_dbg)?
+    let r_over = check_repo(opt, cfg, "")?
+    if !contains_rule(r_over, "TS_DEBUG_LEFTOVER") || !contains_rule(r_over, "PARSE_ERROR") { return false }
+    if r_over.coverage.omitted != 1 || !(r_over.coverage.partial_reason is .Some(why) && why == "token_limit_exceeded") {
+        return false
+    }
+    if r_over.warnings.is_empty() || !r_over.warnings[0].contains("token_limit_exceeded") { return false }
+    // 3. Truly oversized (>MAX_TOKENS) file WITHOUT `debugger;` is NEVER silently clean!
+    let over_clean = repeat_semis(1000005)
+    bsafe.fixture.write_fixture_text(tmp.join("large.js")?, over_clean)?
+    let r_clean = check_repo(opt, cfg, "")?
+    contains_rule(r_clean, "PARSE_ERROR") && r_clean.coverage.omitted == 1 &&
+        (r_clean.coverage.partial_reason is .Some(why2) && why2 == "token_limit_exceeded") &&
+        !r_clean.warnings.is_empty() && r_clean.warnings[0].contains("token_limit_exceeded")
+}
+
+priv fn stress6_blood_catch_suppression() -> bool {
+    let cfg = Config { packs: ["blood"] }
+    for ok_src in [
+        "fn f() {\n    try work() catch { _ => {} } // # blint-ok: ignore optional output\n}\n",
+        "fn f() {\n    try work() catch { _ => {} } // blint-ok: ignore optional output\n}\n",
+        "fn f() {\n    // # blint-ok: ignore optional output\n    try work() catch { _ => {} }\n}\n",
+        "fn f() {\n    try work() catch {\n        _ => {} // # blint-ok: ignore optional output\n    }\n}\n",
+    ] {
+        let r = Report {}
+        check_source(cfg, "src/lib.blood", ok_src, mut r)
+        if !r.findings.is_empty() || r.suppressed.len() != 1 || r.suppressed[0].rule != "BLOOD_SILENT_CATCH" {
+            return false
+        }
+    }
+    // Trailing suppression MUST NOT leak to the next catch; short reason MUST NOT suppress.
+    let no_leak = "fn f() {\n    try a() catch { _ => {} } // # blint-ok: first catch only\n    try b() catch { _ => {} }\n}\n"
+    let rl = Report {}
+    check_source(cfg, "src/lib.blood", no_leak, mut rl)
+    if rl.findings.len() != 1 || rl.findings[0].line != 3 || rl.suppressed.len() != 1 { return false }
+    let short_src = "fn f() {\n    try work() catch { _ => {} } // # blint-ok: short\n}\n"
+    let rs = Report {}
+    check_source(cfg, "src/lib.blood", short_src, mut rs)
+    rs.findings.len() == 1 && rs.suppressed.is_empty()
+}
+
+priv fn stress6_import_defer_and_py_tuple_defaults() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    for clean_ts in [
+        "import defer * as mod from \"./mod.js\";\nconsole.info(mod);\n",
+        "import source mod from \"./mod.wasm\";\nconsole.info(mod);\n",
+        "import defer * as console from \"./mod.js\";\nconsole.log(\"shadowed\");\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/mod.ts", clean_ts, mut r)
+        if !r.findings.is_empty() { return false }
+    }
+    // Unused deferred/source binding reports the real binding (not `defer`/`source`) and never rewrites to eager import.
+    let dead_defer = "import defer * as deadMod from \"./mod.js\";\nexport const x = 1;\n"
+    let rd = Report {}
+    check_source(ts_cfg, "src/dead.js", dead_defer, mut rd)
+    if rd.findings.len() != 1 || rd.findings[0].rule != "TS_UNUSED_IMPORT" || rd.findings[0].symbol != "deadMod" {
+        return false
+    }
+    if fix_ts(ts_cfg, "src/dead.js", dead_defer) != dead_defer { return false }
+    // Default bindings literally named `defer` / `source` still work.
+    for (src, sym) in [
+        ("import defer from \"./mod.js\";\nexport const x = 1;\n", "defer"),
+        ("import source from \"./mod.js\";\nexport const x = 1;\n", "source"),
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/def.ts", src, mut r)
+        if r.findings.len() != 1 || r.findings[0].symbol != sym { return false }
+    }
+    // Python nested mutable defaults inside tuple default values.
+    let py_cfg = Config { packs: ["python"] }
+    for bad_py in [
+        "def load(pair=([], 1)):\n    return pair\n",
+        "def load(pair=(1, {})):\n    return pair\n",
+        "def load(pair=(1, set())):\n    return pair\n",
+        "def load(pair=(list(), 1)):\n    return pair\n",
+        "def load(pair=(dict(), 1)):\n    return pair\n",
+        "def load(nested=((1, [2]), 3)):\n    return nested\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "app.py", bad_py, mut r)
+        if !contains_rule(r, "PY_MUTABLE_DEFAULT") { return false }
+    }
+    let clean_py = Report {}
+    check_source(py_cfg, "app.py", "def load(pair=(1, \"ok\", None, (2, 3))):\n    return pair\n", mut clean_py)
+    clean_py.findings.is_empty()
+}
+
+priv fn sota_cold_stress6_regressions() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    stress6_unicode_idents_and_bare_cr() && stress6_literal_only_console_log_autofix() &&
+        stress6_large_token_truncation()? && stress6_blood_catch_suppression() &&
+        stress6_import_defer_and_py_tuple_defaults()
+}
+
 priv fn sota_cold_stress5_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
@@ -2647,4 +2854,22 @@ test "Astra QA Re-Check #8: UTF-8 BOM and ECMAScript Unicode whitespace around c
         assert contains_rule(r, "TS_DEBUG_LEFTOVER")
         assert fix_ts(ts_cfg, "src/ws_bad.ts", bad) != bad
     }
+}
+test "Cold Stress Test #6: Unicode identifiers and bare-CR comment terminators" {
+    assert stress6_unicode_idents_and_bare_cr()
+}
+test "Cold Stress Test #6: literal-only console.log autofix preserves TDZ and getter side effects" {
+    assert stress6_literal_only_console_log_autofix()
+}
+test "Cold Stress Test #6: token-limit truncation reports omitted, warning, and prefix findings" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress6_large_token_truncation()? }
+}
+test "Cold Stress Test #6: Blood wildcard catch honors blint-ok suppression without leaking" {
+    assert stress6_blood_catch_suppression()
+}
+test "Cold Stress Test #6: TS import defer/source and Python nested tuple mutable defaults" {
+    assert stress6_import_defer_and_py_tuple_defaults()
+}
+test "Cold Stress Test #6: combined regression suite" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }
 }
