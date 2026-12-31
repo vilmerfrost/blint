@@ -143,15 +143,17 @@ priv fn review_apply_fixes(opt: Options) -> Vec<Edit>
         let path = df.new_path
         if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") || fenced(path) || !selected(cfg, path) { continue }
         if !can_fix_path(cfg, path) { continue }
+        let added = added_lines(df)
+        if added.is_empty() { continue }
         let f = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, opt.repo, path, MAX_SOURCE_BYTES) catch {
             bsafe.pinned.PinnedError.NotFound => continue,
             _ => fail refuse(),
         }
         if f.rel != path || !std.bytes.is_valid_utf8(f.bytes) || std.bytes.find_byte(f.bytes, 0, f.bytes.len(), 0) < f.bytes.len() { continue }
         let source = std.text.from_utf8_lossy(f.bytes)
-        let fixed = fix_file_content(cfg, path, source)
+        let (fixed, next_allowed) = fix_file_content_scoped(cfg, path, source, .Some(move added))
         if fixed == source { continue }
-        if !opt.preview { replace_checked(cfg, opt.repo, path, f, fixed)? }
+        if !opt.preview { replace_checked_scoped(cfg, opt.repo, path, f, fixed, next_allowed)? }
         edits.append_move(receipts(path, source, fixed, opt.preview))
     }
     edits

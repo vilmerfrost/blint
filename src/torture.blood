@@ -289,7 +289,8 @@ priv fn torture() -> u8 needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, std
         "exit-zero compiler advice", "docs and changed links", "scope coverage", "line receipts",
         "review packs and handles", "route freshness", "vacuous preconditions and cold check",
         "Vue script setup visibility and symbols", "non-empty collection loops and guards",
-        "polyglot Vue TS Python packs", "cross-file PR contracts", "explain follow_ups and polyglot fix"]
+        "polyglot Vue TS Python packs", "cross-file PR contracts", "explain follow_ups and polyglot fix",
+        "QA regressions (auto-fix, shifts, contracts, privacy, polish)"]
     let passed: u64 = 0
     for i in 0..names.len() {
         let ok = match i {
@@ -306,7 +307,8 @@ priv fn torture() -> u8 needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, std
             37 => bounded_output()?, 38 => compiler_case()?, 39 => docs_case()?, 40 => scope_case()?, 41 => receipt_case()?,
             42 => review_packs_case()?, 43 => route_case(), 44 => timed_preconditions()?,
             45 => sota_vue_visibility_and_symbols()?, 46 => sota_vacuous_nonempty_loops(),
-            47 => sota_polyglot_packs()?, 48 => sota_cross_file_contracts()?, _ => sota_explain_followups_and_fix()?,
+            47 => sota_polyglot_packs()?, 48 => sota_cross_file_contracts()?,
+            49 => sota_explain_followups_and_fix()?, _ => sota_qa_regressions()?,
         }
         if ok { passed += 1 }
         let status = if ok { "PASS" } else { "FAIL" }

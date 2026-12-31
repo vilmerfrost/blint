@@ -273,20 +273,107 @@ priv fn extract_cli_flags(src: str) -> Set<str> {
     flags
 }
 
-priv fn scan_repo_for_route(cfg: Config, target_path: str, src: str, rem: RemovedRoute, mut out: Report) {
-    if target_path == rem.source_file || !src.contains(rem.route) { return }
-    let line: u64 = 0
-    for s in src.lines() {
-        line += 1
-        let t = s.trim()
-        if t.starts_with("//") || t.starts_with("#") || t.starts_with("*") || t.starts_with("<!--") { continue }
-        if s.contains("'${rem.route}'") || s.contains("\"${rem.route}\"") || s.contains("`${rem.route}`") ||
-           s.contains("'${rem.route}?") || s.contains("\"${rem.route}?") || s.contains("`${rem.route}?") ||
-           s.contains("`${rem.route}/") {
+priv fn route_matches_literal(val: str, route: str) -> bool {
+    val == route || val.starts_with("$route?") || val.starts_with("$route/")
+}
+
+priv fn scan_js_tokens_for_route(cfg: Config, target_path: str, body: [u8], start_line: u32, rem: RemovedRoute, mut seen_lines: Set<u64>, mut out: Report) {
+    let (ts, _, _, ok) = lex_js(body, start_line, MAX_TOKENS)
+    if !ok { return }
+    for t in ts {
+        if t.kind != JTK_STR { continue }
+        let val = t.text.trim()
+        if !route_matches_literal(val, rem.route) { continue }
+        let line = t.line.to_u64()
+        if seen_lines.insert(line) {
             emit_sym(mut out, cfg, target_path, line, "PR_API_ROUTE_DRIFT", rem.route,
                 ("CRITICAL", "Calls removed API route '${rem.route}' (removed in ${rem.source_file})."),
                 "route:${rem.route}:$target_path:$line", "")
         }
+    }
+}
+
+priv fn py_strip_str_literal(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let i: u64 = 0
+    while i < s.len() && is_one_byte(s.byte(i), "rRuUbBfF") { i += 1 }
+    if i >= s.len() { return .None }
+    let q = s.byte(i)
+    if q != '"' && q != '\'' { return .None }
+    let triple = i + 2 < s.len() && s.byte(i + 1) == q && s.byte(i + 2) == q
+    let pad = if triple { 3u64 } else { 1u64 }
+    if s.len() < i + pad * 2 { return .None }
+    .Some(s[i + pad..s.len() - pad].clone())
+}
+
+priv fn scan_repo_for_route(cfg: Config, target_path: str, src: str, rem: RemovedRoute, mut out: Report) {
+    if target_path == rem.source_file || !src.contains(rem.route) { return }
+    let seen_lines = Set.new<u64>()
+    if python_path(target_path) {
+        let source = src.replace("\r\n", "\n").replace("\r", "\n")
+        let parsed = lex(source, if source.starts_with("\u{feff}") { 3 } else { 0 }, source.len(), 1, false)
+        if !parsed.ok || parsed.toks.len() > MAX_TOKENS { return }
+        for t in parsed.toks {
+            if t.kind != T_STR && t.kind != T_FSTR { continue }
+            let raw = source[t.a.to_u64()..t.b.to_u64()]
+            let .Some(val) = py_strip_str_literal(raw) else { continue }
+            if !route_matches_literal(val.trim(), rem.route) { continue }
+            let line = t.line.to_u64()
+            if seen_lines.insert(line) {
+                emit_sym(mut out, cfg, target_path, line, "PR_API_ROUTE_DRIFT", rem.route,
+                    ("CRITICAL", "Calls removed API route '${rem.route}' (removed in ${rem.source_file})."),
+                    "route:${rem.route}:$target_path:$line", "")
+            }
+        }
+        return
+    }
+    if target_path.ends_with(".vue") {
+        let raw: [u8] = src
+        let c = VueCursor {}
+        if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+        while c.pos < raw.len() {
+            if starts_at(raw, c.pos, "<!--") {
+                let end = find(raw, c.pos + 4, "-->")
+                vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+                continue
+            }
+            if raw[c.pos] != '<' {
+                if raw[c.pos] == '\n' { c.line += 1 }
+                c.pos += 1
+                continue
+            }
+            let tag_line = c.line.to_u64()
+            c.pos += 1
+            if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+            let tstart = c.pos
+            c.pos = vue_tag_end(raw, tstart)
+            let name = slice_to_str(raw, tstart, c.pos)
+            let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+            for a in tag.attrs {
+                if route_matches_literal(a.value.trim(), rem.route) && seen_lines.insert(a.line) {
+                    emit_sym(mut out, cfg, target_path, a.line, "PR_API_ROUTE_DRIFT", rem.route,
+                        ("CRITICAL", "Calls removed API route '${rem.route}' (removed in ${rem.source_file})."),
+                        "route:${rem.route}:$target_path:${a.line}", "")
+                }
+            }
+            if tag.self_closing || tag.name != "script" { continue }
+            let body_start = c.pos
+            let body_line = c.line
+            let end = body_start
+            while end < raw.len() {
+                end = std.bytes.find_byte(raw, end, raw.len(), '<')
+                if end == raw.len() { break }
+                let next = end + 8
+                if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+                end += 1
+            }
+            scan_js_tokens_for_route(cfg, target_path, raw[body_start..end], body_line, rem, mut seen_lines, mut out)
+            vue_advance(raw, mut c, end)
+        }
+        return
+    }
+    if js_path(target_path) {
+        scan_js_tokens_for_route(cfg, target_path, src, 1, rem, mut seen_lines, mut out)
     }
 }
 
@@ -351,30 +438,232 @@ priv fn path_contains_tag(src: str, pascal: str, kebab: str) -> bool {
     src.contains("<$pascal") || (!kebab.is_empty() && src.contains("<$kebab"))
 }
 
-priv fn scan_repo_for_export(cfg: Config, target_path: str, src: str, rem: RemovedExport, mut out: Report) {
-    if target_path == rem.source_file || !src.contains(rem.symbol) || !src.contains(rem.module_stem) { return }
-    let line: u64 = 0
-    for s in src.lines() {
-        line += 1
-        let t = s.trim()
-        if rem.is_python {
-            if !python_path(target_path) { return }
-            if (t.starts_with("from ") && has_word(t, rem.module_stem, true) && has_word(t, "import", true) && has_word(t, rem.symbol, true)) {
-                emit_sym(mut out, cfg, target_path, line, "PR_DANGLING_EXPORT_REF", rem.symbol,
-                    ("CRITICAL", "Imports removed symbol '${rem.symbol}' from '${rem.source_file}'."),
-                    "dangling:${rem.symbol}:$target_path:$line", "")
-            }
+priv fn normalize_rel_path(path: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if parts.is_empty() { return .None }
+            let _ = parts.pop() ?? ""
         } else {
-            if !js_path(target_path) { return }
-            if t.starts_with("import ") && has_word(t, rem.symbol, true) &&
-               (t.contains("/${rem.module_stem}'") || t.contains("/${rem.module_stem}\"") ||
-                t.contains("/${rem.module_stem}.") || t.contains("'./${rem.module_stem}'") || t.contains("\"./${rem.module_stem}\"")) {
-                emit_sym(mut out, cfg, target_path, line, "PR_DANGLING_EXPORT_REF", rem.symbol,
-                    ("CRITICAL", "Imports removed export '${rem.symbol}' from '${rem.source_file}'."),
-                    "dangling:${rem.symbol}:$target_path:$line", "")
-            }
+            parts.push(part.clone())
         }
     }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn strip_code_ext(path: str) -> str {
+    for ext in [".tsx", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".vue", ".pyi", ".ts", ".js", ".py"] {
+        if path.ends_with(ext) && path.len() > ext.len() {
+            return path[0..path.len() - ext.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn js_import_matches_file(importer_path: str, specifier: str, target_source_file: str) -> bool {
+    let target_norm = normalize_rel_path(target_source_file) ?? target_source_file.clone()
+    let target_no_ext = strip_code_ext(target_norm)
+    if specifier.starts_with("./") || specifier.starts_with("../") {
+        let dir = std.path.parent(importer_path) ?? ""
+        let joined = if dir.is_empty() { specifier.clone() } else { "$dir/$specifier" }
+        let .Some(resolved) = normalize_rel_path(joined) else { return false }
+        let res_no_ext = strip_code_ext(resolved)
+        return resolved == target_norm || res_no_ext == target_no_ext || "$res_no_ext/index" == target_no_ext
+    }
+    if specifier.starts_with("@/") || specifier.starts_with("~/") {
+        let clean = strip_code_ext(specifier[2..specifier.len()].clone())
+        return !clean.is_empty() && (target_no_ext == clean || target_no_ext.ends_with("/$clean"))
+    }
+    if specifier.contains("/") {
+        let clean = strip_code_ext(specifier)
+        return target_no_ext == clean || target_no_ext.ends_with("/$clean")
+    }
+    false
+}
+
+priv fn scan_js_block_for_export(cfg: Config, target_path: str, body: [u8], start_line: u32, rem: RemovedExport, mut out: Report) {
+    let (ts, _, _, ok) = lex_js(body, start_line, MAX_TOKENS)
+    if !ok { return }
+    let i: u64 = 0
+    while i < ts.len() {
+        if ts[i].kind != JTK_IDENT || ts[i].text != "import" { i += 1; continue }
+        if i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", "."]) { i += 1; continue }
+        let j = i + 1
+        if j < ts.len() && ts[j].text == "type" { j += 1 }
+        if j < ts.len() && ts[j].kind == JTK_STR { i = j + 1; continue }
+        let from_idx = ts.len()
+        let k = j
+        while k < ts.len() {
+            if ts[k].kind == JTK_IDENT && ts[k].text == "from" { from_idx = k; break }
+            if ts[k].text == ";" { break }
+            k += 1
+        }
+        if from_idx == ts.len() || from_idx + 1 >= ts.len() || ts[from_idx + 1].kind != JTK_STR {
+            i += 1
+            continue
+        }
+        let spec = ts[from_idx + 1].text
+        let stmt_end = from_idx + 2
+        if stmt_end < ts.len() && ts[stmt_end].text == ";" { stmt_end += 1 }
+        if js_import_matches_file(target_path, spec, rem.source_file) {
+            let p = j
+            while p < from_idx {
+                if ts[p].text == "{" {
+                    p += 1
+                    while p < from_idx && ts[p].text != "}" {
+                        if ts[p].text == "type" && p + 1 < from_idx && ts[p + 1].kind == JTK_IDENT { p += 1 }
+                        if ts[p].kind == JTK_IDENT {
+                            let imported = ts[p].text
+                            let iline = ts[p].line.to_u64()
+                            if imported == rem.symbol {
+                                emit_sym(mut out, cfg, target_path, iline, "PR_DANGLING_EXPORT_REF", rem.symbol,
+                                    ("CRITICAL", "Imports removed export '${rem.symbol}' from '${rem.source_file}'."),
+                                    "dangling:${rem.symbol}:$target_path:$iline", "")
+                            }
+                            if p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT { p += 3 }
+                            else { p += 1 }
+                        } else { p += 1 }
+                    }
+                } else if ts[p].text == "*" && p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                    p += 3
+                } else if ts[p].kind == JTK_IDENT {
+                    if ts[p].text == rem.symbol {
+                        let iline = ts[p].line.to_u64()
+                        emit_sym(mut out, cfg, target_path, iline, "PR_DANGLING_EXPORT_REF", rem.symbol,
+                            ("CRITICAL", "Imports removed export '${rem.symbol}' from '${rem.source_file}'."),
+                            "dangling:${rem.symbol}:$target_path:$iline", "")
+                    }
+                    p += 1
+                } else {
+                    p += 1
+                }
+            }
+        }
+        i = stmt_end
+    }
+}
+
+priv fn py_import_matches_file(importer_path: str, dots: u64, mod_parts: Vec<str>, target_source_file: str) -> bool {
+    let target_norm = normalize_rel_path(target_source_file) ?? target_source_file.clone()
+    let target_no_ext = strip_code_ext(target_norm)
+    let mod_rel = std.text.join(mod_parts, "/")
+    if dots > 0 {
+        let dir = std.path.parent(importer_path) ?? ""
+        let base_parts: Vec<str> = []
+        for seg in dir.split("/") { if !seg.is_empty() && seg != "." { base_parts.push(seg.clone()) } }
+        let up = dots - 1
+        if up > base_parts.len() { return false }
+        for _ in 0..up { let _ = base_parts.pop() ?? "" }
+        for mp in mod_parts { base_parts.push(mp.clone()) }
+        let resolved = std.text.join(base_parts, "/")
+        return resolved == target_no_ext || "$resolved/__init__" == target_no_ext
+    }
+    if mod_rel.is_empty() { return false }
+    target_no_ext == mod_rel || target_no_ext.ends_with("/$mod_rel")
+}
+
+priv fn scan_py_for_export(cfg: Config, target_path: str, src: str, rem: RemovedExport, mut out: Report) {
+    let ts = python_tokens(src)
+    if ts.is_empty() { return }
+    let i: u64 = 0
+    while i < ts.len() {
+        if ts[i].kind != JTK_IDENT || ts[i].text != "from" { i += 1; continue }
+        let j = i + 1
+        let dots: u64 = 0
+        while j < ts.len() && ts[j].text == "." { dots += 1; j += 1 }
+        let mod_parts: Vec<str> = []
+        while j < ts.len() && !(ts[j].kind == JTK_IDENT && ts[j].text == "import") && ts[j].text != ";" {
+            if ts[j].kind == JTK_IDENT { mod_parts.push(ts[j].text.clone()) }
+            j += 1
+        }
+        if j >= ts.len() || ts[j].text != "import" { i = j + 1; continue }
+        let matched = py_import_matches_file(target_path, dots, mod_parts, rem.source_file)
+        let k = j + 1
+        let paren = k < ts.len() && ts[k].text == "("
+        if paren { k += 1 }
+        while k < ts.len() {
+            if paren && ts[k].text == ")" { k += 1; break }
+            if !paren && ts[k].text == ";" { k += 1; break }
+            if ts[k].kind == JTK_IDENT {
+                let imported = ts[k].text
+                let iline = ts[k].line.to_u64()
+                if matched && imported == rem.symbol {
+                    emit_sym(mut out, cfg, target_path, iline, "PR_DANGLING_EXPORT_REF", rem.symbol,
+                        ("CRITICAL", "Imports removed symbol '${rem.symbol}' from '${rem.source_file}'."),
+                        "dangling:${rem.symbol}:$target_path:$iline", "")
+                }
+                if k + 2 < ts.len() && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT { k += 3 }
+                else { k += 1 }
+            } else { k += 1 }
+        }
+        i = k
+    }
+}
+
+priv fn scan_repo_for_export(cfg: Config, target_path: str, src: str, rem: RemovedExport, mut out: Report) {
+    if target_path == rem.source_file || !src.contains(rem.symbol) { return }
+    if rem.is_python {
+        if !python_path(target_path) { return }
+        scan_py_for_export(cfg, target_path, src, rem, mut out)
+        return
+    }
+    if !js_path(target_path) || !src.contains("import") { return }
+    if target_path.ends_with(".vue") {
+        let raw: [u8] = src
+        let c = VueCursor {}
+        if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+        while c.pos < raw.len() {
+            if starts_at(raw, c.pos, "<!--") {
+                let end = find(raw, c.pos + 4, "-->")
+                vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+                continue
+            }
+            if raw[c.pos] != '<' {
+                if raw[c.pos] == '\n' { c.line += 1 }
+                c.pos += 1
+                continue
+            }
+            let tag_line = c.line.to_u64()
+            c.pos += 1
+            if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+            let tstart = c.pos
+            c.pos = vue_tag_end(raw, tstart)
+            let name = slice_to_str(raw, tstart, c.pos)
+            let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+            if tag.self_closing || tag.name != "script" { continue }
+            let body_start = c.pos
+            let body_line = c.line
+            let end = body_start
+            while end < raw.len() {
+                end = std.bytes.find_byte(raw, end, raw.len(), '<')
+                if end == raw.len() { break }
+                let next = end + 8
+                if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+                end += 1
+            }
+            scan_js_block_for_export(cfg, target_path, raw[body_start..end], body_line, rem, mut out)
+            vue_advance(raw, mut c, end)
+        }
+        return
+    }
+    scan_js_block_for_export(cfg, target_path, src, 1, rem, mut out)
+}
+
+priv fn is_flag_char(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == '_' || c == '-'
+}
+
+priv fn has_cli_flag(s: str, flag: str) -> bool {
+    let at = find(s, 0, flag)
+    while at != NOPOS {
+        let left_ok = at == 0 || !is_flag_char(s.byte(at - 1))
+        let end = at + flag.len()
+        let right_ok = end >= s.len() || !is_flag_char(s.byte(end))
+        if left_ok && right_ok { return true }
+        at = find(s, at + 1, flag)
+    }
+    false
 }
 
 priv fn scan_doc_for_flag(cfg: Config, target_path: str, src: str, rem: RemovedFlag, mut out: Report) {
@@ -382,7 +671,7 @@ priv fn scan_doc_for_flag(cfg: Config, target_path: str, src: str, rem: RemovedF
     let line: u64 = 0
     for s in src.lines() {
         line += 1
-        if has_word(s, rem.flag[2..rem.flag.len()], true) && s.contains(rem.flag) {
+        if has_cli_flag(s, rem.flag) {
             emit_sym(mut out, cfg, target_path, line, "PR_DOC_FLAG_DRIFT", rem.flag,
                 ("MEDIUM", "Documents CLI flag '${rem.flag}' that was removed in ${rem.source_file}."),
                 "docflag:${rem.flag}:$target_path:$line", "")
@@ -431,7 +720,7 @@ priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out:
                 if !new_emits.contains(e) { remits.push(e.clone()) }
             }
             for (p, is_req) in new_props.entries() {
-                if is_req && !old_props.contains(p) { req_added.push(p.clone()) }
+                if is_req && !(old_props.get(p) ?? false) { req_added.push(p.clone()) }
             }
             if !rprops.is_empty() || !remits.is_empty() || !req_added.is_empty() {
                 let comp = file_stem(path)

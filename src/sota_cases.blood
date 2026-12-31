@@ -323,6 +323,215 @@ priv fn sota_explain_followups_and_fix() -> bool
         clean_md == "# Notes\n```sh\nkeep trailing   \n```\ntail\n"
 }
 
+// QA Regression #1, #2, #8c: safe JS auto-fix (braceless headers, side-effect args, same-line live code) & Markdown fenced CRLF.
+priv fn qa_autofix_safety() -> bool {
+    let cfg = Config { packs: ["ts"] }
+    let keep_untouched: Vec<str> = [
+        "if (cond)\n  console.log('a')\nelse\n  work()\n",
+        "if (cond)\n  debugger;\nelse\n  work()\n",
+        "for (const x of xs)\n  console.log(x)\n",
+        "while (cond)\n  console.log(1)\n",
+        "do\n  console.log(1)\nwhile (false)\n",
+        "const f = () =>\n  console.log(1)\n",
+        "function g() {\n  return\n    console.log(1)\n}\n",
+        "console.log(queue.pop())\n",
+        "console.debug(a = 1)\n",
+        "console.log(i++)\n",
+        "console.log(--i)\n",
+        "console.log(new Date())\n",
+        "console.log(await fetchData())\n",
+        "console.log(yield item)\n",
+        "console.log(delete obj.k)\n",
+        "console.log(`v=$${queue.pop()}`)\n",
+    ]
+    for src in keep_untouched {
+        if fix_ts(cfg, "app.js", src) != src { return false }
+    }
+    let pure_src = "export function f(x: number, obj: { name: string }) {\n  console.log('hi', x, obj.name)\n  console.debug(123)\n  return x\n}\n"
+    if fix_ts(cfg, "app.ts", pure_src) != "export function f(x: number, obj: { name: string }) {\n  return x\n}\n" { return false }
+    if fix_ts(cfg, "app.js", "import { unused } from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import deadDef from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import * as deadNs from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import { used, unused } from './lib.js'; export const live = used;\n") !=
+       "import { used } from './lib.js'; export const live = used;\n" { return false }
+    let md_crlf = "# Title   \r\n```sh\r\nkeep   \r\nline2\r\n```\r\ntail  "
+    fix_docs(md_crlf) == "# Title\n```sh\nkeep   \r\nline2\r\n```\ntail\n"
+}
+
+// QA Regression #3 & #4: line-shift fingerprint stability (TS/Vue/Py) and hunk-scoped `review --fix`.
+priv fn qa_line_shifts_and_review_fix() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-qa-shift")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let ts_src = "console.log(1)\nexport function f(x: any) { return x }\n"
+    let vue_src = "<template>\n  <button @click=\"go\"><TrashIcon /></button>\n</template>\n<script setup lang=\"ts\">\nconst props = defineProps<{ a: number }>()\nprops.a = 1\n</script>\n"
+    let py_src = "def f():\n    try:\n        return 1\n    except:\n        raise ValueError('Error')\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("a.ts", ts_src.clone()),
+        ("Card.vue", vue_src.clone()),
+        ("mod.py", py_src.clone()),
+    ])?
+    let _ = commit_fixture(root)?
+    // Shift every file down by 1 blank line; untouched findings MUST NOT be reported as `new`.
+    bsafe.fixture.write_fixture_tree(root, [
+        ("a.ts", "\n$ts_src"),
+        ("Card.vue", "\n$vue_src"),
+        ("mod.py", "\n$py_src"),
+    ])?
+    let shifted = review(Options { repo: root.clone(), base: "HEAD" })?
+    if !shifted.findings.is_empty() { return false }
+
+    // `review --fix` MUST only modify changed hunks, leaving pre-existing `console.log('old')` untouched.
+    let tmp2 = std.r#test.TempDir.with_prefix("blint-qa-rfix")?
+    defer std.r#test.TempDir.close(move tmp2)?
+    let root2 = tmp2.path()
+    let _ = git(root2, ["init", "-q", "-b", "main"])?
+    let fpath = tmp2.join("legacy.ts")?
+    std.sys.Fs.write_atomic(fpath, "console.log('old')\nexport const base = 1\n")?
+    let _ = commit_fixture(root2)?
+    std.sys.Fs.write_atomic(fpath, "console.log('old')\nexport const base = 1\nexport const added = 2\nconsole.log('new')\n")?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root2.clone(), "--base", "HEAD", "--fix", "--json"])? != 0 { return false }
+    }
+    lossy(std.sys.Fs.read(fpath)?) == "console.log('old')\nexport const base = 1\nexport const added = 2\n"
+}
+
+// QA Regression #5: all 6 public API & cross-file contract gaps.
+priv fn qa_contracts_and_api() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, NoAnswer }
+{
+    // 5a. Removing `reset` from `defineExpose({ reset })` while keeping `function reset()` MUST fire SIGNATURE_BREAK.
+    let expose_old = "<script setup lang=\"ts\">\ndefineExpose({ reset })\nfunction reset() {}\n</script>\n"
+    let expose_new = "<script setup lang=\"ts\">\nfunction reset() {}\n</script>\n"
+    let er = fixture("Card.vue", expose_old, expose_new)?
+    if er.findings.len() != 1 || er.findings[0].rule != "SIGNATURE_BREAK" || er.findings[0].symbol != "reset" {
+        return false
+    }
+
+    // 5b-5f: cross-file contracts in a real git repo
+    let tmp = std.r#test.TempDir.with_prefix("blint-qa-xfile")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("backend/api.py", "@app.get('/api/old')\ndef old_ep(res):\n    res.headers['Cache-Control'] = 'no-store'\n    return db.query()\n"),
+        ("frontend/commented.ts", "// fetch('/api/old')\n/* fetch('/api/old') */\n/*\nfetch('/api/old')\n*/\nexport const ok = 1 // fetch('/api/old')\n"),
+        ("frontend/caller.ts", "export const res = fetch('/api/old')\n"),
+        ("Card.vue", "<template><div /></template>\n<script setup lang=\"ts\">\ndefineProps<{ title?: string }>()\n</script>\n"),
+        ("Parent.vue", "<template><Card /></template>\n<script setup lang=\"ts\">\nimport Card from './Card.vue'\n</script>\n"),
+        ("a/helpers.ts", "export function f() { return 1 }\n"),
+        ("b/helpers.ts", "export function f() { return 2 }\n"),
+        ("b/use.ts", "import { f } from './helpers'\nexport const bv = f()\n"),
+        ("a/multi.ts", "import {\n  f,\n} from './helpers'\nexport const av = f()\n"),
+        ("cli.py", "FLAGS = ['--legacy-scan']\n"),
+        ("README.md", "Use `tool --legacy-scan-more` for extended mode.\n"),
+        ("GUIDE.md", "Use `tool --legacy-scan` for old mode.\n"),
+    ])?
+    let _ = commit_fixture(root)?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("backend/api.py", "@app.get('/api/new')\ndef new_ep(res):\n    res.headers['Cache-Control'] = 'no-store'\n    return db.query()\n"),
+        ("Card.vue", "<template><div /></template>\n<script setup lang=\"ts\">\ndefineProps<{ title: string }>()\n</script>\n"),
+        ("a/helpers.ts", "export function g() { return 1 }\n"),
+        ("cli.py", "FLAGS = ['--fast-scan']\n"),
+    ])?
+    let r = review(Options { repo: root.clone(), base: "HEAD" })?
+    let saw_caller_route = false
+    let saw_tight_prop = false
+    let saw_multiline_export = false
+    let saw_guide_flag = false
+    for h in r.findings {
+        if h.rule == "PR_API_ROUTE_DRIFT" && h.path == "frontend/commented.ts" { return false }
+        if h.rule == "PR_API_ROUTE_DRIFT" && h.path == "frontend/caller.ts" { saw_caller_route = true }
+        if h.rule == "PR_VUE_PROP_CONTRACT" && h.path == "Parent.vue" && h.symbol.contains("title") { saw_tight_prop = true }
+        if h.rule == "PR_DANGLING_EXPORT_REF" && h.path == "b/use.ts" { return false }
+        if h.rule == "PR_DANGLING_EXPORT_REF" && h.path == "a/multi.ts" && h.symbol == "f" { saw_multiline_export = true }
+        if h.rule == "PR_DOC_FLAG_DRIFT" && h.path == "README.md" { return false }
+        if h.rule == "PR_DOC_FLAG_DRIFT" && h.path == "GUIDE.md" && h.symbol == "--legacy-scan" { saw_guide_flag = true }
+    }
+    saw_caller_route && saw_tight_prop && saw_multiline_export && saw_guide_flag
+}
+
+// QA Regression #6, #7, #8a, #8b: vacuous mutation invalidation, home traversal privacy, follow-up quoting/skip, debugger non-statements.
+priv fn qa_vacuous_privacy_polish() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    // 6. Vacuous loops after mutation/reassignment MUST fail with VACUOUS_PRECONDITION_ASSERT.
+    let mut_cases: Vec<(str, str)> = [
+        ("test_m.py", "def test_clear():\n    items = [1]\n    items.clear()\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_pop():\n    items = [1]\n    items.pop()\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_remove():\n    items = [1]\n    items.remove(1)\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_del():\n    items = [1]\n    del items[0]\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_slice():\n    items = [1]\n    items = items[1:]\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_filter():\n    items = [1]\n    items = [i for i in items if i > 9]\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_cond(flag):\n    items = [1]\n    if flag:\n        items = []\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_cond_clear(flag):\n    items = [1]\n    if flag:\n        items.clear()\n    for x in items:\n        assert x\n"),
+        ("a.test.ts", "it('pop', () => { let items = [1]; items.pop(); for (const x of items) { expect(x).toBe(1); } });"),
+        ("a.test.ts", "it('filter', () => { let items = [1]; items = items.filter(Boolean); for (const x of items) { expect(x).toBe(1); } });"),
+    ]
+    for (p, src) in mut_cases {
+        let r = contract_hits(p, src)
+        if r.findings.len() != 1 || r.findings[0].rule != "VACUOUS_PRECONDITION_ASSERT" { return false }
+    }
+
+    // 8b. Non-statement `debugger` usages must NOT trigger TS_DEBUG_LEFTOVER, while real `debugger;` must.
+    let clean_dbg = Report {}
+    check_source(Config { packs: ["ts"] }, "a.ts",
+        "export const obj = { debugger: 'ok' }\nexport const a = obj.debugger\nexport const b = obj?.debugger\nexport const c = 'debugger'\n// debugger\n/* debugger */\n",
+        mut clean_dbg)
+    if !clean_dbg.findings.is_empty() { return false }
+    let real_dbg = Report {}
+    check_source(Config { packs: ["ts"] }, "a.ts", "export function f() { debugger; return 1 }\n", mut real_dbg)
+    if real_dbg.findings.len() != 1 || real_dbg.findings[0].rule != "TS_DEBUG_LEFTOVER" { return false }
+
+    // 7. Relative traversal home path redaction in symbol & --handle output (while normal src/home/ stays).
+    if redact_home_traversals("src/home/index.ts") != "src/home/index.ts" { return false }
+    let tmp = std.r#test.TempDir.with_prefix("blint-qa-priv")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("two words.ts", "// See [x](../../../../Users/QAPlaceholder99/fixtures/readme.md)\n// And [y](../../home/QAPlaceholder99/notes.md)\nexport const ok = 1\n"),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--handle"])? != 1 { return false }
+        let raw = (std.sys.Stdio.Capture.stdout_text() ?? "").trim()
+        if raw.contains("QAPlaceholder99") || raw.contains("Users/QAPlaceholder99") || raw.contains("home/QAPlaceholder99") {
+            return false
+        }
+        let .Ok(env) = try bsafe.handle.decode_envelope(raw) else { return false }
+        let .Ok(p) = try std.json.decode<HandleReport>(env.payload_json) else { return false }
+        if p.findings.len() != 2 || p.findings[0].symbol != "[HOME]" || p.findings[1].symbol != "[HOME]" { return false }
+        // 8a. Shell-quoted filename with spaces in follow_ups[]
+        let has_quoted = for cmd in p.follow_ups {
+            if cmd == "bcode read 'two words.ts' --lines 1..11" { break true }
+        } else { false }
+        if !has_quoted { return false }
+    }
+
+    // 8a. Detached patch targeting a non-existent file skips `bcode read` suggestion.
+    let patch_file = tmp.join("detached.diff")?
+    std.sys.Fs.write_atomic(patch_file, "--- a/ghost/missing.ts\n+++ b/ghost/missing.ts\n@@ -1 +1 @@\n-export function f() {}\n+export function f(x: number) {}\n")?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--diff", patch_file.clone()])? != 1 { return false }
+        let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !txt.contains("Explore deeper:") || txt.contains("bcode read ") { return false }
+    }
+    true
+}
+
+// Torture #51: Independent QA audit regression suite (all 8 items).
+priv fn sota_qa_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    qa_autofix_safety() && qa_line_shifts_and_review_fix()? && qa_contracts_and_api()? && qa_vacuous_privacy_polish()?
+}
+
 test "SOTA Vue script setup visibility and symbol names" { assert sota_vue_visibility_and_symbols()? }
 test "SOTA VACUOUS_PRECONDITION_ASSERT non-empty collections and guards" { assert sota_vacuous_nonempty_loops() }
 test "SOTA polyglot Vue, TS and Python packs" {
@@ -333,4 +542,14 @@ test "SOTA cross-file PR contract intelligence" {
 }
 test "SOTA explain, follow_ups and polyglot mechanical auto-fix" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_explain_followups_and_fix()? }
+}
+test "QA auto-fix safety and Markdown fenced CRLF preservation" { assert qa_autofix_safety() }
+test "QA review line-shift stability and hunk-scoped review --fix" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_line_shifts_and_review_fix()? }
+}
+test "QA public API and cross-file contract edge cases" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_contracts_and_api()? }
+}
+test "QA vacuous mutation invalidation, home traversal privacy, follow-ups and debugger" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_vacuous_privacy_polish()? }
 }

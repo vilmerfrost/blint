@@ -210,3 +210,29 @@ priv fn blood_scan(cfg: Config, path: str, text: str, mut out: Report) -> str {
     }
     lossy(result)
 }
+
+priv fn blood_fix_scoped(cfg: Config, text: str, only_lines: Option<Set<u64>>) -> str {
+    let lex = BloodLex {}
+    let scope = BloodScope {}
+    let out = Report {}
+    let result = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        line += 1
+        blood_line(mut lex, mut scope, text[start..end], line, cfg, "", mut out)
+        let can_edit = if only_lines is .Some(allowed) { allowed.contains(line) } else { true }
+        let newline = text.byte(at - 1) == '\n'
+        if !can_edit || !lex.strings.is_empty() || (!newline && text.byte(at - 1) == '\r') {
+            result.push_str(text[start..at])
+            continue
+        }
+        let stop = end
+        while stop > start && is_one_byte(text.byte(stop - 1), " \t") { stop -= 1 }
+        result.push_str(text[start..stop])
+        result.push_byte('\n')
+    }
+    lossy(result)
+}

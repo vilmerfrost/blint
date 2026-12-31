@@ -6,34 +6,49 @@ namespace blint
 // 3. TS / JS / Vue: standalone leftover `debugger;` and `console.log/debug(...)` lines,
 //    plus provably unused single-line ES imports (full line removal or named-specifier pruning).
 
-priv fn fix_docs(text: str) -> str {
+priv fn fix_docs_scoped(text: str, only_lines: Option<Set<u64>>) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 1)
     let fence = ""
     let at: u64 = 0
+    let line: u64 = 0
     while at < text.len() {
         let start = at
         let end = std.bytes.next_line(text, mut at)
+        line += 1
         let line_text = text[start..end]
         let trim = line_text.trim()
+        let can_edit = if only_lines is .Some(allowed) { allowed.contains(line) } else { true }
         if trim.starts_with("```") || trim.starts_with("~~~") {
             let run_end = doc_run_end(trim, 0)
             let rest = trim[run_end..trim.len()]
             if !fence.is_empty() {
                 if trim.starts_with(fence) && rest.trim().is_empty() { fence = "" }
-                out.push_str(line_text)
-                out.push_byte('\n')
+                if can_edit && fence.is_empty() {
+                    out.push_str(line_text)
+                    out.push_byte('\n')
+                } else {
+                    out.push_str(text[start..at])
+                }
                 continue
             }
             if trim.starts_with("~~~") || !rest.contains("`") {
                 fence = trim[0..run_end].clone()
-                out.push_str(line_text)
-                out.push_byte('\n')
+                if can_edit {
+                    out.push_str(line_text)
+                    out.push_byte('\n')
+                } else {
+                    out.push_str(text[start..at])
+                }
                 continue
             }
         }
         if !fence.is_empty() {
-            out.push_str(line_text)
-            out.push_byte('\n')
+            // Preserve all bytes (including CRLF and trailing spaces) inside fenced code blocks.
+            out.push_str(text[start..at])
+            continue
+        }
+        if !can_edit {
+            out.push_str(text[start..at])
             continue
         }
         let stop = end
@@ -44,8 +59,43 @@ priv fn fix_docs(text: str) -> str {
     lossy(out)
 }
 
+priv fn fix_docs(text: str) -> str {
+    fix_docs_scoped(text, .None)
+}
+
+// Verify arguments inside `console.log(...)` / `console.debug(...)` are side-effect-free
+// (literals, identifiers, property reads, pure operators — never calls, mutations, or keywords).
+priv fn is_pure_log_args(raw_line: str, ts: [JsTok], start: u64, end: u64) -> bool {
+    let has_bt = raw_line.contains("`")
+    for k in start..end {
+        let t = ts[k]
+        if is_one(t.text, ["=", "+=", "-=", "*=", "/=", "%=", "??=", "||=", "&&=", "++", "--", "=>"]) {
+            return false
+        }
+        if t.kind == JTK_IDENT && is_one(t.text, ["new", "await", "yield", "delete", "function", "class", "import", "eval"]) {
+            return false
+        }
+        if t.text == "(" {
+            // Only allow grouping parens, never function/method calls (`fn()`, `a.b()`, `a?.()`, `a[0]()`, `(f)()`).
+            if k > start && !is_one(ts[k - 1].text, [
+                ",", "(", "[", "{", ":", "?", "+", "-", "*", "/", "%", "**",
+                "==", "===", "!=", "!==", "<", "<=", ">", ">=", "&&", "||", "??", "!", "~", "..."
+            ]) {
+                return false
+            }
+        }
+        if has_bt && t.kind == JTK_STR {
+            if t.text.contains(r#"${"#) { return false }
+            if k > start && (ts[k - 1].kind == JTK_IDENT || is_one(ts[k - 1].text, [")", "]", "}"])) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 // Check if a single trimmed line is strictly a standalone `debugger;` or
-// `console.log(...)` / `console.debug(...)` statement with balanced delimiters.
+// pure `console.log(...)` / `console.debug(...)` statement with balanced delimiters.
 priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
     if raw_line.contains("blint-ok:") { return false }
     let t = raw_line.trim()
@@ -61,7 +111,123 @@ priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
     if ts[0].text != "console" || ts[1].text != "." || !is_one(ts[2].text, ["log", "debug"]) || ts[3].text != "(" { return false }
     let close = ends[3]
     if close >= ts.len() || open >= t.len() { return false }
-    close + 1 == ts.len() || (close + 2 == ts.len() && ts[close + 1].text == ";")
+    if !(close + 1 == ts.len() || (close + 2 == ts.len() && ts[close + 1].text == ";")) { return false }
+    is_pure_log_args(raw_line, ts, 4, close)
+}
+
+// Collect 1-based line numbers whose immediately preceding code token is a braceless
+// control-flow/arrow header or expression continuation where deleting the line would
+// corrupt JS syntax or semantics.
+priv fn collect_unsafe_delete_lines(src: [u8], start_line: u32, mut unsafe: Set<u64>) -> bool {
+    let (ts, _, _, ok) = lex_js(src, start_line, MAX_TOKENS)
+    if !ok { return false }
+    let f = Facts {}
+    let ends = js_delimiters(ts, mut f)
+    let open_of = Vec.filled<u64>(ts.len(), ts.len())
+    for i in 0..ts.len() {
+        if ends[i] < ts.len() { open_of[ends[i]] = i }
+    }
+    for i in 1..ts.len() {
+        if ts[i].line == ts[i - 1].line { continue }
+        let p = i - 1
+        let pt = ts[p]
+        let need_stmt = is_one(pt.text, [
+            "else", "do", "return", "throw", "yield", "await", "export", "default", "case",
+            "=>", "?", ":", "&&", "||", "??", ",", "=", "+=", "-=", "*=", "/=", "%=", "??=", "||=", "&&=",
+            "(", "[", "+", "-", "*", "/", "%", "**", "!", "~", ".", "?."
+        ])
+        if !need_stmt && pt.text == ")" {
+            let op = open_of[p]
+            if op >= ts.len() {
+                need_stmt = true
+            } else if op > 0 && is_one(ts[op - 1].text, ["if", "for", "while", "with"]) {
+                need_stmt = true
+            } else if op > 1 && ts[op - 1].text == "await" && ts[op - 2].text == "for" {
+                need_stmt = true
+            }
+        }
+        if need_stmt { unsafe.insert(ts[i].line.to_u64()) }
+    }
+    true
+}
+
+priv fn unsafe_delete_lines_for_file(path: str, text: str) -> (Set<u64>, bool) {
+    let unsafe = Set.new<u64>()
+    if !path.ends_with(".vue") {
+        let ok = collect_unsafe_delete_lines(text, 1, mut unsafe)
+        return (move unsafe, ok)
+    }
+    let raw: [u8] = text
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    let all_ok = true
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        if tag.self_closing || tag.name != "script" { continue }
+        let body_start = c.pos
+        let body_line = c.line
+        let end = body_start
+        while end < raw.len() {
+            end = std.bytes.find_byte(raw, end, raw.len(), '<')
+            if end == raw.len() { break }
+            let next = end + 8
+            if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+            end += 1
+        }
+        if !collect_unsafe_delete_lines(raw[body_start..end], body_line, mut unsafe) { all_ok = false }
+        vue_advance(raw, mut c, end)
+    }
+    (move unsafe, all_ok)
+}
+
+// Given the byte offset of `from` in an ES import statement, find the byte immediately
+// after the module string literal and its trailing `;`.
+priv fn import_stmt_end_byte(raw_line: str, from_at: u64) -> Option<u64> {
+    let n = raw_line.len()
+    let pos = from_at + 4
+    while pos < n && is_one_byte(raw_line.byte(pos), " \t") { pos += 1 }
+    if pos >= n { return .None }
+    let q = raw_line.byte(pos)
+    if q != '\'' && q != '"' { return .None }
+    pos += 1
+    while pos < n {
+        let c = raw_line.byte(pos)
+        if c == '\\' { pos += 2; continue }
+        if c == q { pos += 1; break }
+        pos += 1
+    }
+    if pos > n || raw_line.byte(pos - 1) != q { return .None }
+    while pos < n && is_one_byte(raw_line.byte(pos), " \t") { pos += 1 }
+    if pos >= n || raw_line.byte(pos) != ';' { return .None }
+    .Some(pos + 1)
+}
+
+priv fn strip_import_prefix(raw_line: str, indent: str, has_trailing: bool, search_from: u64) -> Option<str> {
+    if !has_trailing { return .Some("") }
+    let from_at = find_word(raw_line, search_from, "from", true)
+    if from_at == NOPOS { return .None }
+    let .Some(semi_end) = import_stmt_end_byte(raw_line, from_at) else { return .None }
+    let rest_start = semi_end
+    while rest_start < raw_line.len() && is_one_byte(raw_line.byte(rest_start), " \t") { rest_start += 1 }
+    let rest = raw_line[rest_start..raw_line.len()]
+    if rest.is_empty() { return .Some("") }
+    .Some("$indent$rest")
 }
 
 // Rewrite a single-line named import `import { a, b as c } from '...'` by dropping unused bindings.
@@ -76,18 +242,27 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     let ends = js_delimiters(ts, mut f)
     if !f.parsed { return .None }
     let from_idx = ts.len()
-    for i in 1..ts.len() { if ts[i].kind == JTK_IDENT && ts[i].text == "from" { from_idx = i; break } }
-    if from_idx == ts.len() { return .None }
+    for i in 1..ts.len() {
+        if ts[i].kind == JTK_IDENT && ts[i].text == "from" { from_idx = i; break }
+        if ts[i].text == ";" { break }
+    }
+    if from_idx == ts.len() || from_idx + 1 >= ts.len() || ts[from_idx + 1].kind != JTK_STR { return .None }
+    let stmt_end = from_idx + 2
+    if stmt_end < ts.len() && ts[stmt_end].text == ";" { stmt_end += 1 }
+    let has_trailing = stmt_end < ts.len()
+    let indent_end: u64 = 0
+    while indent_end < raw_line.len() && is_one_byte(raw_line.byte(indent_end), " \t") { indent_end += 1 }
+    let indent = raw_line[0..indent_end]
     // Handle `import Default from '...'` or `import * as NS from '...'`
     let j: u64 = 1
     let is_type = false
     if j < from_idx && ts[j].text == "type" { is_type = true; j += 1 }
     if j + 1 == from_idx && ts[j].kind == JTK_IDENT {
-        if unused.contains(ts[j].text) { return .Some("") }
+        if unused.contains(ts[j].text) { return strip_import_prefix(raw_line, indent, has_trailing, indent_end + 6) }
         return .None
     }
     if j + 3 == from_idx && ts[j].text == "*" && ts[j + 1].text == "as" && ts[j + 2].kind == JTK_IDENT {
-        if unused.contains(ts[j + 2].text) { return .Some("") }
+        if unused.contains(ts[j + 2].text) { return strip_import_prefix(raw_line, indent, has_trailing, indent_end + 6) }
         return .None
     }
     // Handle `import { A, B as C } from '...'` (pure named imports on one line)
@@ -112,11 +287,10 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
             } else { k += 1 }
         }
         if !dropped { return .None }
-        if kept.is_empty() { return .Some("") }
-        let indent_end: u64 = 0
-        while indent_end < raw_line.len() && is_one_byte(raw_line.byte(indent_end), " \t") { indent_end += 1 }
-        let indent = raw_line[0..indent_end]
-        let from_at = find(raw_line, 0, " from ")
+        let close_brace = std.bytes.find_byte(raw_line, indent_end, raw_line.len(), '}')
+        if close_brace >= raw_line.len() { return .None }
+        if kept.is_empty() { return strip_import_prefix(raw_line, indent, has_trailing, close_brace + 1) }
+        let from_at = find(raw_line, close_brace + 1, " from ")
         if from_at == NOPOS { return .None }
         let tail = raw_line[from_at..raw_line.len()]
         let type_kw = if is_type { "type " } else { "" }
@@ -125,8 +299,8 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     .None
 }
 
-priv fn fix_ts(cfg: Config, path: str, text: str) -> str {
-    if !js_path(path) || text.len() > MAX_SOURCE_BYTES { return text.clone() }
+priv fn fix_ts_scoped(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) {
+    if !js_path(path) || text.len() > MAX_SOURCE_BYTES { return (text.clone(), only_lines.clone()) }
     let r = Report {}
     ts_pack_scan(cfg, path, text, mut r)
     let debug_lines = Set.new<u64>()
@@ -139,33 +313,52 @@ priv fn fix_ts(cfg: Config, path: str, text: str) -> str {
             unused_by_line.insert(h.line, move set)
         }
     }
-    if debug_lines.is_empty() && unused_by_line.is_empty() { return text.clone() }
+    if debug_lines.is_empty() && unused_by_line.is_empty() { return (text.clone(), only_lines.clone()) }
+    let (unsafe_delete, lex_ok) = if debug_lines.is_empty() { (Set.new<u64>(), true) } else { unsafe_delete_lines_for_file(path, text) }
     let skip_log = ts_test_or_script_path(path)
     let out = std.bytes.Bytes.with_capacity(text.len())
+    let has_scope = only_lines.is_some()
+    let next_allowed = Set.new<u64>()
     let at: u64 = 0
     let line: u64 = 0
+    let out_line: u64 = 0
     while at < text.len() {
         let start = at
         let end = std.bytes.next_line(text, mut at)
         let term = text[end..at]
         let raw_line = text[start..end]
         line += 1
-        if debug_lines.contains(line) && is_safe_removable_debug_line(raw_line, skip_log) {
-            continue
-        }
-        if unused_by_line.get_view(line) is .Some(unused) {
-            if rewrite_import_line(raw_line, unused) is .Some(rewritten) {
-                if !rewritten.is_empty() {
-                    out.push_str(rewritten)
-                    out.push_str(term)
+        let can_edit = if only_lines is .Some(allowed) { allowed.contains(line) } else { true }
+        if can_edit {
+            let cur = raw_line.clone()
+            let deleted = false
+            if unused_by_line.get_view(line) is .Some(unused) {
+                for _ in 0..8 {
+                    let .Some(rewritten) = rewrite_import_line(cur, unused) else { break }
+                    if rewritten.is_empty() { deleted = true; break }
+                    cur = move rewritten
                 }
-                continue
             }
+            if !deleted && lex_ok && debug_lines.contains(line) && !unsafe_delete.contains(line) &&
+               is_safe_removable_debug_line(cur, skip_log) {
+                deleted = true
+            }
+            if deleted { continue }
+            out.push_str(cur)
+            out.push_str(term)
+            out_line += 1
+            if has_scope { next_allowed.insert(out_line) }
+            continue
         }
         out.push_str(raw_line)
         out.push_str(term)
+        out_line += 1
     }
-    lossy(out)
+    (lossy(out), if has_scope { .Some(move next_allowed) } else { .None })
+}
+
+priv fn fix_ts(cfg: Config, path: str, text: str) -> str {
+    fix_ts_scoped(cfg, path, text, .None).0
 }
 
 priv fn can_fix_path(cfg: Config, path: str) -> bool {
@@ -174,9 +367,19 @@ priv fn can_fix_path(cfg: Config, path: str) -> bool {
         markdown(path) && enabled(cfg, "docs")
 }
 
+priv fn fix_file_content_scoped(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) {
+    if path.ends_with(".blood") && enabled(cfg, "blood") {
+        let fixed = blood_fix_scoped(cfg, text, only_lines)
+        return (move fixed, only_lines.clone())
+    }
+    if js_path(path) && enabled(cfg, "ts") { return fix_ts_scoped(cfg, path, text, only_lines) }
+    if markdown(path) && enabled(cfg, "docs") {
+        let fixed = fix_docs_scoped(text, only_lines)
+        return (move fixed, only_lines.clone())
+    }
+    (text.clone(), only_lines.clone())
+}
+
 priv fn fix_file_content(cfg: Config, path: str, text: str) -> str {
-    if path.ends_with(".blood") && enabled(cfg, "blood") { return fix_blood(cfg, text) }
-    if js_path(path) && enabled(cfg, "ts") { return fix_ts(cfg, path, text) }
-    if markdown(path) && enabled(cfg, "docs") { return fix_docs(text) }
-    text.clone()
+    fix_file_content_scoped(cfg, path, text, .None).0
 }

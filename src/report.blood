@@ -72,6 +72,92 @@ priv fn fix_hint(rule: str) -> str {
     }
 }
 
+priv fn is_path_boundary(c: u8) -> bool {
+    c <= ' ' || is_one_byte(c, "'\"`()[]<>,;={}:")
+}
+
+priv fn path_sep_len(tok: [u8], pos: u64) -> u64 {
+    if pos >= tok.len() { return 0 }
+    if tok[pos] == '/' || tok[pos] == '\\' { return 1 }
+    if starts_at_ci(tok, pos, "%2f") || starts_at_ci(tok, pos, "%5c") { return 3 }
+    0
+}
+
+priv fn has_home_segment(tok: [u8], pos: u64, require_slash_after: bool) -> bool {
+    let after = if starts_at(tok, pos, "Users") { pos + 5 }
+        else if starts_at(tok, pos, "home") { pos + 4 }
+        else { return false }
+    let sep = path_sep_len(tok, after)
+    if sep == 0 { return false }
+    let p = after + sep
+    while p < tok.len() {
+        let extra = path_sep_len(tok, p)
+        if extra == 0 { break }
+        p += extra
+    }
+    let name_start = p
+    while p < tok.len() && path_sep_len(tok, p) == 0 { p += 1 }
+    if p == name_start { return false }
+    let name = tok[name_start..p]
+    if same(name, ".") || same(name, "..") { return false }
+    if require_slash_after && p >= tok.len() { return false }
+    true
+}
+
+priv fn is_home_traversal_token(tok: [u8]) -> bool {
+    if has_home_segment(tok, 0, true) { return true }
+    let has_parent = starts_at(tok, 0, "../") || starts_at(tok, 0, "..\\") ||
+        starts_at_ci(tok, 0, "..%2f") || starts_at_ci(tok, 0, "..%5c")
+    if !has_parent { return false }
+    let i: u64 = 0
+    while i < tok.len() {
+        let sep = path_sep_len(tok, i)
+        if sep > 0 {
+            let next = i + sep
+            while next < tok.len() {
+                let extra = path_sep_len(tok, next)
+                if extra == 0 { break }
+                next += extra
+            }
+            if has_home_segment(tok, next, false) { return true }
+            i = next
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn redact_home_traversals(text: str) -> str {
+    if !text.contains("Users") && !text.contains("home") { return text.clone() }
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let changed = false
+    let i: u64 = 0
+    while i < raw.len() {
+        if is_path_boundary(raw[i]) {
+            out.push_byte(raw[i])
+            i += 1
+            continue
+        }
+        let start = i
+        while i < raw.len() && !is_path_boundary(raw[i]) { i += 1 }
+        let tok = raw[start..i]
+        if is_home_traversal_token(tok) {
+            out.push_str("[HOME]")
+            changed = true
+        } else {
+            out.push_bytes(tok)
+        }
+    }
+    if !changed { return text.clone() }
+    lossy(out)
+}
+
+priv fn redact_text(s: str) -> str {
+    redact_home_traversals(bsafe.handle.strip_home_paths(bsafe.redact.redact(s)))
+}
+
 // Never include source literals, even when a redactor cannot classify a new credential format.
 priv fn emit(mut report: Report, cfg: Config, path: str, line: u64, rule: str,
              detail: (str, str), anchor: str, reason: str) {
@@ -83,12 +169,12 @@ priv fn emit_sym(mut report: Report, cfg: Config, path: str, line: u64, rule: st
     let (level, message) = detail
     let severity = if level == "CRITICAL" { level.clone() } else { cfg.severity.get(rule) ?? level.clone() }
     let hidden = severity != "CRITICAL" && char_count(reason.trim()) >= 8
-    let safe = bsafe.redact.redact(path)
-    let safe_sym = if symbol.is_empty() { "" } else { bsafe.redact.redact(symbol) }
+    let safe = redact_text(path)
+    let safe_sym = if symbol.is_empty() { "" } else { redact_text(symbol) }
     let hit = Finding {
         rule: rule.clone(), severity: move severity, path: move safe, line: std.num.max(1u64, line),
         symbol: move safe_sym,
-        evidence: bsafe.redact.redact("$message Fix: ${fix_hint(rule)}"),
+        evidence: redact_text("$message Fix: ${fix_hint(rule)}"),
         fingerprint: digest([path, rule, anchor]),
         state: if hidden { "suppressed" } else { "new" },
         reasonHash: if hidden { short_hash(reason.trim()) } else { "" },

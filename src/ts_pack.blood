@@ -78,9 +78,38 @@ priv fn ts_check_directives(cfg: Config, path: str, comments: [JsComment], mut o
         if char_count(rest) < 8 {
             let line = c.line.to_u64()
             emit_sym(mut out, cfg, path, line, "TS_UNJUSTIFIED_ANY", directive,
-                ("MEDIUM", "$directive used without a justification comment."), "$directive:$line", "")
+                ("MEDIUM", "$directive used without a justification comment."), "$directive:$t", "")
         }
     }
+}
+
+priv fn ts_line_snippet(ts: [JsTok], at: u64) -> str {
+    let target_line = ts[at].line
+    let first = at
+    while first > 0 && ts[first - 1].line == target_line { first -= 1 }
+    let parts: Vec<str> = []
+    let k = first
+    while k < ts.len() && ts[k].line == target_line && parts.len() < 16 {
+        parts.push(ts[k].text.clone())
+        k += 1
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn ts_is_debugger_stmt(ts: [JsTok], i: u64) -> bool {
+    if i > 0 {
+        let prev = ts[i - 1]
+        if is_one(prev.text, [".", "?."]) { return false }
+        if prev.line == ts[i].line && !is_one(prev.text, [";", "{", "}", ")", ":", "else", "do"]) {
+            return false
+        }
+    }
+    if i + 1 < ts.len() {
+        let next = ts[i + 1]
+        if is_one(next.text, [":", "(", "?", "as", "=", ","]) { return false }
+        if next.line == ts[i].line && !is_one(next.text, [";", "}"]) { return false }
+    }
+    true
 }
 
 priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, ts: [JsTok], comments: [JsComment], mut out: Report) {
@@ -91,25 +120,27 @@ priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, ts: [JsTok],
         if t.text == "?" { ternary_line = t.line }
         if t.kind != JTK_IDENT { continue }
         let line = t.line.to_u64()
-        // Check `debugger`
-        if t.text == "debugger" && (i == 0 || ts[i - 1].text != ".") {
+        // Check `debugger` statements only (never object keys, property accesses, strings, or comments).
+        if t.text == "debugger" && ts_is_debugger_stmt(ts, i) {
             let enc = ts_enclosing_symbol(ts, i)
             let sym = if enc.is_empty() { "debugger" } else { "debugger in $enc" }
             let reason = ts_comment_reason(comments, line)
+            let snip = ts_line_snippet(ts, i)
             emit_sym(mut out, cfg, path, line, "TS_DEBUG_LEFTOVER", sym,
-                ("MEDIUM", "Leftover 'debugger' statement."), "debugger:$line", reason)
+                ("MEDIUM", "Leftover 'debugger' statement."), "debugger:$sym:$snip", reason)
             continue
         }
         // Check `console.log(` / `console.debug(`
         if !skip_log && t.text == "console" && i + 3 < ts.len() && ts[i + 1].text == "." &&
            is_one(ts[i + 2].text, ["log", "debug"]) && ts[i + 3].text == "(" &&
-           (i == 0 || ts[i - 1].text != ".") {
+           (i == 0 || !is_one(ts[i - 1].text, [".", "?."])) {
             let call = "console.${ts[i + 2].text}"
             let enc = ts_enclosing_symbol(ts, i)
             let sym = if enc.is_empty() { call.clone() } else { "$call in $enc" }
             let reason = ts_comment_reason(comments, line)
+            let snip = ts_line_snippet(ts, i)
             emit_sym(mut out, cfg, path, line, "TS_DEBUG_LEFTOVER", sym,
-                ("LOW", "Leftover $call() call in production code."), "$call:$line", reason)
+                ("LOW", "Leftover $call() call in production code."), "$call:$sym:$snip", reason)
             continue
         }
         // Check `: any` and `as any` in TypeScript code
@@ -132,8 +163,9 @@ priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, ts: [JsTok],
             if enc.is_empty() { form.clone() } else { "$enc ($form)" }
         }
         let reason = ts_comment_reason(comments, line)
+        let snip = ts_line_snippet(ts, i)
         emit_sym(mut out, cfg, path, line, "TS_UNJUSTIFIED_ANY", sym,
-            ("MEDIUM", "Unjustified '$form' weakens TypeScript type safety."), "$form:$sym:$line", reason)
+            ("MEDIUM", "Unjustified '$form' weakens TypeScript type safety."), "$form:$sym:$snip", reason)
     }
 }
 

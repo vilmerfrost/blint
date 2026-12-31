@@ -146,7 +146,10 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts, hunks: [Dif
         if exists {
             let now = after.defs[matched[i]]
             let line = offset + now.line
-            if prev.publicApi && !prev.testCase && breaks(prev, now) {
+            if prev.publicApi && !prev.testCase && !now.publicApi {
+                emit_sym(mut out, cfg, path, line, "SIGNATURE_BREAK", now.key,
+                    ("CRITICAL", "Public definition '${now.key}' is no longer exposed or exported."), now.key, "")
+            } else if prev.publicApi && !prev.testCase && breaks(prev, now) {
                 emit_sym(mut out, cfg, path, line, "SIGNATURE_BREAK", now.key,
                     ("CRITICAL", "Public call contract narrowed for '${now.key}'."), now.key, "")
             }

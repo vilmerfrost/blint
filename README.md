@@ -442,7 +442,7 @@ blood build --release -o ./blint
 bsynth scan --repo . --json
 ```
 
-Expect 50/50 torture passes. Cases 46–50 check Vue `<script setup>` visibility and exact symbol reporting, non-empty collection loops and guards for `VACUOUS_PRECONDITION_ASSERT`, polyglot Vue/TS/Python packs (with diff noise isolation), cross-file PR contract intelligence (`PR_API_ROUTE_DRIFT`, `PR_VUE_PROP_CONTRACT`, `PR_DANGLING_EXPORT_REF`, `PR_DOC_FLAG_DRIFT`), `blint explain <RULE>`, `Explore deeper:` / `follow_ups[]`, and polyglot mechanical `--fix`. Cases 43–45 check review packs, receipts,
+Expect 51/51 torture passes. Cases 46–51 check Vue `<script setup>` visibility and exact symbol reporting, non-empty collection loops and guards (with mutation invalidation) for `VACUOUS_PRECONDITION_ASSERT`, polyglot Vue/TS/Python packs (with line-shift diff noise isolation), cross-file PR contract intelligence (`PR_API_ROUTE_DRIFT`, `PR_VUE_PROP_CONTRACT`, `PR_DANGLING_EXPORT_REF`, `PR_DOC_FLAG_DRIFT`), `blint explain <RULE>`, `Explore deeper:` / `follow_ups[]` (with shell quoting and disk checks), home traversal redaction, and safe hunk-scoped polyglot mechanical `--fix`. Cases 43–45 check review packs, receipts,
 freshness and vacuous test patterns. Case 45 reports cold self-check time
 against a one-second target. Run the suite from the package root with the
 binary named `./blint`. Cases 38–42 check at least 99% less stdout on 4,001 findings, exit-zero compiler advice, docs, coverage and edit receipts. Keep blood on PATH. Cases 34–37 cover glob parity, Blood rules,

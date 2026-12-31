@@ -130,7 +130,7 @@ priv fn py_check_raise_generic(d: [u8], py: Python, cfg: Config, path: str, n: N
     let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
     let sym = if fn_name.is_empty() { exc_name.clone() } else { "$fn_name -> $exc_name" }
     emit_sym(mut out, cfg, path, line, "PY_GENERIC_ERROR", sym,
-        ("LOW", "Generic unactionable $exc_name message lacks context or next step."), "$sym:$line", reason)
+        ("LOW", "Generic unactionable $exc_name message lacks context or next step."), "generic_err:$sym:$unquoted", reason)
 }
 
 priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
@@ -206,7 +206,7 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
                     let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
                     let sym = if cur_fn.is_empty() { "except:" } else { "$cur_fn (except:)" }
                     emit_sym(mut out, cfg, path, line, "PY_BARE_EXCEPT", sym,
-                        ("HIGH", "Bare 'except:' catches SystemExit and KeyboardInterrupt."), "bare_except:$line", reason)
+                        ("HIGH", "Bare 'except:' catches SystemExit and KeyboardInterrupt."), "bare_except:$sym", reason)
                 }
             }
             // Check silent exception swallowing if fail-open pack isn't already emitting it

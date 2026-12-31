@@ -56,7 +56,46 @@ priv fn severity_rank(level: str) -> u64 {
     }
 }
 
-priv fn build_follow_ups(p: Report) -> Vec<str> {
+priv fn is_safe_shell_word(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(is_alpha(c) || is_digit(c) || is_one_byte(c, "._/@:+-")) { return false }
+    }
+    true
+}
+
+priv fn shell_quote_arg(s: str) -> str {
+    if is_safe_shell_word(s) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\'' { out.push_str("'\\''") } else { out.push_byte(c) }
+    }
+    out.push_byte('\'')
+    lossy(out)
+}
+
+priv fn resolve_read_followup(report: Report, mut opt: Options) needs { std.sys.Fs } {
+    opt.verify_read_target = true
+    let page = detail_page(report, opt)
+    if page.findings.is_empty() { return }
+    let best: u64 = 0
+    let best_rank = severity_rank(page.findings[0].severity)
+    for i in 1..page.findings.len() {
+        let rank = severity_rank(page.findings[i].severity)
+        if rank < best_rank { best = i; best_rank = rank }
+    }
+    let top_path = page.findings[best].path
+    let exists = if !top_path.is_empty() && !top_path.starts_with("/") && !top_path.contains("[HOME]") {
+        (try bsafe.pinned.resolve_safe(bsafe.fence.FencePolicy {}, opt.repo, top_path)) is .Ok(target) &&
+            target.stat.kind is .File
+    } else { false }
+    opt.skip_read_followup = !exists
+}
+
+priv fn build_follow_ups(p: Report, opt: Options) -> Vec<str> {
     let cmds: Vec<str> = []
     if p.findings.is_empty() { return cmds }
     let best: u64 = 0
@@ -70,9 +109,13 @@ priv fn build_follow_ups(p: Report) -> Vec<str> {
     }
     let top = p.findings[best]
     cmds.push("blint explain ${top.rule}")
-    let from_line = if top.line > 5 { top.line - 5 } else { 1u64 }
-    let to_line = top.line + 10
-    cmds.push("bcode read ${display_path(top.path)} --lines $from_line..$to_line")
+    let can_read = !opt.skip_read_followup && (opt.verify_read_target || p.base != "patch")
+    if can_read {
+        let from_line = if top.line > 5 { top.line - 5 } else { 1u64 }
+        let to_line = top.line + 10
+        let quoted = shell_quote_arg(display_path(top.path))
+        cmds.push("bcode read $quoted --lines $from_line..$to_line")
+    }
     if !p.base.is_empty() && p.base != "patch" {
         cmds.push("blint review --base ${p.base} --rule ${top.rule} --json")
     } else if p.base == "patch" {
@@ -126,7 +169,7 @@ priv fn detail_page(r: Report, opt: Options) -> Report {
     }
     p.total = i - p.edit_count
     p.top_files = leaders(paths)
-    p.follow_ups = build_follow_ups(p)
+    p.follow_ups = build_follow_ups(p, opt)
     for hit in r.suppressed {
         if !opt.rule.is_empty() && hit.rule != opt.rule { continue }
         if i >= opt.cursor && i - opt.cursor < limit { p.suppressed.push(hit.clone()) }

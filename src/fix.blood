@@ -17,9 +17,15 @@ priv fn fix_parent(root: str, parts: [str]) -> std.os.DirFd needs { std.os.Libc 
 priv fn replace_checked(cfg: Config, root: str, path: str, original: bsafe.pinned.SafeFile, fixed: str)
     needs { std.sys.Fs, std.os.Libc } fails { NoAnswer }
 {
+    replace_checked_scoped(cfg, root, path, original, fixed, .None)?
+}
+
+priv fn replace_checked_scoped(cfg: Config, root: str, path: str, original: bsafe.pinned.SafeFile, fixed: str, only_lines: Option<Set<u64>>)
+    needs { std.sys.Fs, std.os.Libc } fails { NoAnswer }
+{
     if original.rel != path || original.stat.nlink != 1 || !(original.stat.kind is .File) ||
        !cfg.fence.check_path(path).is_allowed() || path.starts_with("/") || path.split("/").contains("..") ||
-       fixed.len() > MAX_SOURCE_BYTES || fix_file_content(cfg, path, fixed) != fixed { fail refuse() }
+       fixed.len() > MAX_SOURCE_BYTES || fix_file_content_scoped(cfg, path, fixed, only_lines).0 != fixed { fail refuse() }
     let parts = path.split("/")
     let leaf = parts[parts.len() - 1]
     let dir = fix_parent(root, parts) catch { _ => fail refuse() }

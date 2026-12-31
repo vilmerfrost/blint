@@ -266,7 +266,7 @@ priv fn vue_scan_template(cfg: Config, path: str, raw: [u8], start_pos: u64, end
             if has_v_if {
                 let sym = "${tag.name}[v-if+v-for]"
                 emit_sym(mut out, cfg, path, tag.line, "VUE_V_IF_WITH_V_FOR", sym,
-                    ("HIGH", "Element <${tag.name}> combines v-if and v-for on the same node."), "$sym:${tag.line}", reason)
+                    ("HIGH", "Element <${tag.name}> combines v-if and v-for on the same node."), "$sym:$vfor_expr", reason)
             }
             if !vue_has_key_attr(tag.attrs) {
                 let child_key = false
@@ -280,7 +280,7 @@ priv fn vue_scan_template(cfg: Config, path: str, raw: [u8], start_pos: u64, end
                     let item = vue_v_for_item(vfor_expr)
                     let sym = "${tag.name}[v-for=$item]"
                     emit_sym(mut out, cfg, path, tag.line, "VUE_V_FOR_KEY", sym,
-                        ("HIGH", "v-for on <${tag.name}> (item '$item') is missing a :key binding."), "$sym:${tag.line}", reason)
+                        ("HIGH", "v-for on <${tag.name}> (item '$item') is missing a :key binding."), "$sym:$vfor_expr", reason)
                 }
             }
         }
@@ -293,14 +293,14 @@ priv fn vue_scan_template(cfg: Config, path: str, raw: [u8], start_pos: u64, end
             if tag.self_closing {
                 if is_button {
                     emit_sym(mut out, cfg, path, tag.line, "VUE_ICON_BUTTON_A11Y", sym,
-                        ("HIGH", "Icon-only button $sym has no visible text or accessible label."), "$sym:${tag.line}", reason)
+                        ("HIGH", "Icon-only button $sym has no visible text or accessible label."), "a11y:$sym", reason)
                 }
             } else if vue_find_close(raw, c.pos, tag.name) is .Some(close_at) && close_at <= end_pos {
                 let (has_text, has_icon, _) = vue_inner_a11y(raw[c.pos..close_at])
                 if !has_text && (is_button || has_icon) {
                     let kind = if is_link { "Icon-only link" } else { "Icon-only button" }
                     emit_sym(mut out, cfg, path, tag.line, "VUE_ICON_BUTTON_A11Y", sym,
-                        ("HIGH", "$kind $sym has no visible text or accessible label."), "$sym:${tag.line}", reason)
+                        ("HIGH", "$kind $sym has no visible text or accessible label."), "a11y:$sym", reason)
                 }
             }
         }
@@ -342,7 +342,7 @@ priv fn vue_scan_prop_mutations(cfg: Config, path: str, body: [u8], start_line: 
         }
         if mutated {
             emit_sym(mut out, cfg, path, line, "VUE_PROP_MUTATION", sym,
-                ("HIGH", "Direct mutation of defineProps field '$sym'."), "$sym:$line", reason)
+                ("HIGH", "Direct mutation of defineProps field '$sym'."), "prop_mut:$sym", reason)
         }
     }
 }

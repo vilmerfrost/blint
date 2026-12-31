@@ -248,6 +248,70 @@ priv fn guarded_nonempty_var(ts: [JsTok], ends: [u64], i: u64, a: u64, b: u64, p
     ""
 }
 
+// Invalidate known-nonempty local variables when mutated (clear/pop/remove/del/slice/reassign).
+priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool, in_branch: bool, mut known: Set<str>) {
+    if k >= limit || ts[k].kind != JTK_IDENT { return }
+    let w = ts[k].text
+    if (py && w == "del") || (!py && w == "delete") {
+        let p = k + 1
+        while p < limit && !token_at(ts, p, ";") && (py || ts[p].line == ts[k].line) {
+            if ts[p].kind == JTK_IDENT && known.contains(ts[p].text) &&
+               (p == k + 1 || is_one(ts[p - 1].text, [",", "("])) {
+                let _ = known.remove(ts[p].text)
+            }
+            if is_one(ts[p].text, ["[", "{"]) && ends[p] < limit { p = ends[p] }
+            p += 1
+        }
+        return
+    }
+    if !known.contains(w) { return }
+    if k + 3 < limit && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT && token_at(ts, k + 3, "(") {
+        let m = ts[k + 2].text
+        let mutates = if py {
+            is_one(m, ["clear", "pop", "popitem", "remove", "discard",
+                       "difference_update", "intersection_update", "symmetric_difference_update"])
+        } else {
+            is_one(m, ["clear", "pop", "shift", "splice", "delete"])
+        }
+        if mutates { let _ = known.remove(w); return }
+    }
+    if !py && k + 2 < limit && sequence(ts, k + 1, [".", "length"]) {
+        let shrunk = (k + 3 < limit && is_one(ts[k + 3].text, ["=", "-=", "/=", "%=", "++", "--"])) ||
+            (k > 0 && is_one(ts[k - 1].text, ["++", "--"]))
+        if shrunk { let _ = known.remove(w); return }
+    }
+    if py && k + 1 < limit && token_at(ts, k + 1, "[") && ends[k + 1] < limit {
+        let close = ends[k + 1]
+        if close + 1 < limit && token_at(ts, close + 1, "=") && has_top_level_tok(ts, ends, k + 2, close, ":") {
+            let _ = known.remove(w)
+            return
+        }
+    }
+    let eq = k + 1
+    if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, limit) }
+    if eq < limit && is_one(ts[eq].text, ["-=", "&=", "^="]) {
+        let _ = known.remove(w)
+        return
+    }
+    if in_branch && eq + 1 < limit && token_at(ts, eq, "=") {
+        let rhs_end = eq + 1
+        while rhs_end < limit && !token_at(ts, rhs_end, ";") && (py || ts[rhs_end].line == ts[eq + 1].line) {
+            if ends[rhs_end] < limit { rhs_end = ends[rhs_end] }
+            rhs_end += 1
+        }
+        if !nonempty_iterable(ts, ends, eq + 1, rhs_end, known) {
+            let _ = known.remove(w)
+        }
+    }
+}
+
+priv fn invalidate_mutated_known(ts: [JsTok], ends: [u64], a: u64, b: u64, py: bool, mut known: Set<str>) {
+    if known.is_empty() { return }
+    for k in a..b {
+        check_mutation_at(ts, ends, k, b, py, true, mut known)
+    }
+}
+
 // A conditional-only test can finish without checking anything. Restrict
 // this diagnosis to tests with no independent, unconditional assertion.
 priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u64], start: u64, end: u64, mut out: Report) {
@@ -276,9 +340,22 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                 }
             }
         }
+        // Track plain JS/TS reassignments (`items = items.filter(...)`, `items = []`)
+        if !py && i + 2 < end && (i == start || token_at(ts, i - 1, ";") || token_at(ts, i - 1, "{") || token_at(ts, i - 1, "}") || ts[i - 1].line < ts[i].line) &&
+           !is_one(word, ["if", "for", "while", "function", "return", "const", "let", "var", "class", "try", "catch", "else", "import", "export", "throw", "delete"]) {
+            if token_at(ts, i + 1, "=") {
+                let rhs_end = i + 2
+                while rhs_end < end && !token_at(ts, rhs_end, ";") && ts[rhs_end].line == ts[i + 2].line {
+                    if ends[rhs_end] < end { rhs_end = ends[rhs_end] }
+                    rhs_end += 1
+                }
+                if nonempty_iterable(ts, ends, i + 2, rhs_end, known) { known.insert(word.clone()) }
+                else { let _ = known.remove(word) }
+            }
+        }
         // Track Python local assignments to non-empty literals: `cases = ("a", "b")`
         if py && i + 2 < end && (i == start || token_at(ts, i - 1, ";") || token_at(ts, i - 1, "{") || ts[i - 1].line < ts[i].line) &&
-           !is_one(word, ["if", "for", "while", "def", "return", "assert", "class", "with", "try", "except", "elif", "else", "from", "import"]) {
+           !is_one(word, ["if", "for", "while", "def", "return", "assert", "class", "with", "try", "except", "elif", "else", "from", "import", "del"]) {
             let eq = i + 1
             if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, end) }
             if eq + 1 < end && token_at(ts, eq, "=") {
@@ -291,6 +368,8 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                 else { let _ = known.remove(word) }
             }
         }
+        // Invalidate known non-empty variables on in-place mutation (`items.clear()`, `del items[0]`, etc.)
+        check_mutation_at(ts, ends, i, end, py, false, mut known)
         if is_one(word, ["def","function"]) {
             if py {
                 if py_suite(ts, ends, i+1) is .Some(pair) { i = std.num.max(i+1, pair.1); continue }
@@ -313,6 +392,7 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                 while arm < end {
                     let (a,b) = bounds
                     if b > end { return }
+                    invalidate_mutated_known(ts, ends, a, b, py, mut known)
                     let asserted = false
                     for j in a..b {
                         if !assertion_start(ts, j) { continue }

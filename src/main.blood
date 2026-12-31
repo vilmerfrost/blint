@@ -60,6 +60,7 @@ struct Options {
     fix: bool = false, preview: bool = false,
     repo: str = ".", base: str = "", diff: str = "", patch_text: str = "", settings: str = "",
     format: str = "text", cache: str = "", packName: str = "",
+    skip_read_followup: bool = false, verify_read_target: bool = false,
 }
 priv fn usage() -> NoAnswer { NoAnswer { why: HELP } }
 priv fn bad_value(flag: str, value: str, expected: str) -> NoAnswer {
@@ -219,6 +220,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, s
         rep
     }
     report.elapsed_ms = (std.sys.Clock.now() - started) / 1000000
+    resolve_read_followup(report, mut opt)
     let output = if opt.handle { handle_output(args[0], report, opt)? } else { present(report, opt) }
     std.sys.Stdio.write_out("$output\n")?
     if report.findings.is_empty() { 0 } else { 1 }
