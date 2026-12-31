@@ -12,58 +12,129 @@ priv fn added_lines(df: DiffFile) -> Set<u64> {
     added
 }
 
-// Use the checked-out text only when the hunk context matches. Detached
-// patches retain their own line numbers and never inspect unrelated text.
-priv fn review_pack(opt: Options, cfg: Config, facts: DocFacts, df: DiffFile, path: str, mut out: Report)
-    needs { std.sys.Fs }
-{
-    let docs = markdown(path) && enabled(cfg, "docs")
-    let blood = path.ends_with(".blood") && enabled(cfg, "blood")
-    if !docs && !blood { return }
-    let added = added_lines(df)
-    let fresh = Report {}
-    let prior = Report {}
-    let compared = false
-    if (try pinned(opt.repo, path, MAX_SOURCE_BYTES)) is .Ok(src) {
-        if reconstruct_before_from_after(src, df) is .Some(before) {
-            if docs { docs_scan(opt.repo, facts, cfg, path, src, 0, mut fresh) }
-            if blood {
-                let _ = blood_scan(cfg, path, before, mut prior)
-                let _ = blood_scan(cfg, path, src, mut fresh)
+// Apply the same lexical checks to both images. Credentials on added
+// lines are mandatory and have already been checked by review_file.
+priv fn pack_image(root: str, cfg: Config, facts: DocFacts, path: str, src: str) -> Report needs { std.sys.Fs } {
+    let r = Report {}
+    if markdown(path) && enabled(cfg, "docs") {
+        docs_scan(root, facts, cfg, path, src, 0, mut r)
+        mark_rules(mut r, "docs")
+    } else if path.ends_with(".blood") && enabled(cfg, "blood") {
+        let _ = blood_scan(cfg, path, src, mut r)
+        mark_rules(mut r, "blood")
+    }
+    if enabled(cfg, "contracts") && contract_path(path) { contract_scan(cfg, path, src, mut r) }
+    if cfg.explicitReview || cfg.reviewAll {
+        let packs: Vec<str> = []
+        if python_path(path) && enabled(cfg, "subprocess") { packs.push("subprocess"); mark_rules(mut r, "subprocess") }
+        if shell_path(path) && enabled(cfg, "shell-portable") { packs.push("shell-portable"); mark_rules(mut r, "shell-portable") }
+        if (python_path(path) || shell_path(path)) && enabled(cfg, "fail-open") {
+            packs.push("fail-open")
+            mark_rule(mut r, "IGNORED_EXIT")
+            if python_path(path) { mark_rule(mut r, "SILENT_EXCEPTION"); mark_rule(mut r, "PARSE_ERROR") }
+        }
+        if enabled(cfg, "secrets") { packs.push("secrets"); mark_rule(mut r, "SECRET_REFERENCE") }
+        if !packs.is_empty() {
+            let extra = Report {}
+            check_source(Config { packs, severity: cfg.severity.clone() }, path, src, mut extra)
+            // Change credentials and all-pack silent handlers have already
+            // been checked on added lines by review_file.
+            for hit in move extra.findings {
+                if hit.rule == "HARDCODED_SECRET" || cfg.reviewAll &&
+                    (is_one(hit.rule, ["SILENT_EXCEPTION","PARSE_ERROR"]) || shell_path(path) && hit.rule == "IGNORED_EXIT") { continue }
+                r.findings.push(move hit)
             }
-            compared = true
+            r.suppressed.append_move(move extra.suppressed)
         }
     }
-    if !compared {
-        for h in df.hunks {
-            let fragment = ""
-            for row in h.raw_lines {
-                if !row.starts_with("-") { fragment.push(row[1..row.len()]); fragment.push("\n") }
-            }
-            let offset = std.num.max(1u64, h.new_start.to_u64()) - 1
-            if docs { docs_scan(opt.repo, facts, cfg, path, fragment, offset, mut fresh) }
-            if blood {
-                let start = fresh.findings.len()
-                let _ = blood_scan(cfg, path, fragment, mut fresh)
-                for j in start..fresh.findings.len() {
-                    fresh.findings[j].line += offset
-                }
-            }
+    r
+}
+
+// Reserve exact old lines first. A duplicate inserted above an unchanged
+// occurrence must not steal its fingerprint.
+priv fn classify_pack(move prior: Report, move fresh: Report, hunks: [DiffHunk], fragment: bool, offset: u64, mut out: Report) {
+    let locations = Facts {}
+    let available = Map.new<str,u64>()
+    let total = Map.new<str,u64>()
+    for h in prior.findings {
+        locations.silent.push(h.line)
+        let key = "${h.line}:${h.fingerprint}"
+        available.insert(key.clone(), (available.get(key) ?? 0) + 1)
+        total.insert(h.fingerprint.clone(), (total.get(h.fingerprint) ?? 0) + 1)
+    }
+    let mapped = retained_handlers(locations, hunks, fragment)
+    for i in 0..fresh.findings.len() {
+        let h = fresh.findings[i]
+        let key = "${mapped.get(h.line) ?? 0}:${h.fingerprint}"
+        let count = available.get(key) ?? 0
+        if count == 0 { continue }
+        available.insert(key.clone(), count - 1)
+        total.insert(h.fingerprint.clone(), (total.get(h.fingerprint) ?? 1) - 1)
+        fresh.findings[i].state = "unchanged"
+    }
+    // Prefer replacements in the same edit over a separate insertion.
+    let replaced = Set.new<u64>()
+    for h in hunks {
+        let line = if fragment { 1u64 } else { h.new_start.to_u64() }
+        let removed = false
+        for row in h.raw_lines {
+            if row.starts_with("-") { removed = true; continue }
+            if row.starts_with(" ") { removed = false }
+            if removed { replaced.insert(line) }
+            line += 1
         }
     }
-    // Consume each old occurrence once. An inserted duplicate stays new.
-    let old = Map.new<str,u64>()
-    for h in prior.findings { old.insert(h.fingerprint.clone(), (old.get(h.fingerprint) ?? 0) + 1) }
+    for i in 0..fresh.findings.len() {
+        let h = fresh.findings[i]
+        if h.state != "new" || !replaced.contains(h.line) { continue }
+        let n = total.get(h.fingerprint) ?? 0
+        if n > 0 {
+            total.insert(h.fingerprint.clone(), n-1)
+            fresh.findings[i].state = "pre_existing"
+        }
+    }
     for hit in move fresh.findings {
-        if (docs || !compared) && !added.contains(hit.line) { continue }
-        let count = old.get(hit.fingerprint) ?? 0
-        if count > 0 {
-            hit.state = if added.contains(hit.line) { "pre_existing" } else { "unchanged" }
-            old.insert(hit.fingerprint.clone(), count - 1)
+        let n = total.get(hit.fingerprint) ?? 0
+        if hit.state == "new" && n > 0 {
+            hit.state = "pre_existing"
+            total.insert(hit.fingerprint.clone(), n - 1)
         }
+        hit.line += offset
         out.findings.push(move hit)
     }
-    mark_rules(mut out, if docs { "docs" } else { "blood" })
+    for hit in move fresh.suppressed { hit.line += offset; out.suppressed.push(move hit) }
+    for id in fresh.rule_coverage { mark_rule(mut out, id) }
+}
+
+priv fn review_pack(opt: Options, cfg: Config, facts: DocFacts, df: DiffFile, path: str, full: Option<str>, mut out: Report)
+    needs { std.sys.Fs }
+{
+    let portable = enabled(cfg, "secrets") || python_path(path) && enabled(cfg, "subprocess") ||
+        shell_path(path) && enabled(cfg, "shell-portable") || (python_path(path) || shell_path(path)) && enabled(cfg, "fail-open")
+    if !(markdown(path) && enabled(cfg, "docs") || path.ends_with(".blood") && enabled(cfg, "blood") ||
+         contract_path(path) && enabled(cfg, "contracts") || (cfg.explicitReview || cfg.reviewAll) && portable) { return }
+    let src = if full is .Some(text) { text.clone() } else { pinned(opt.repo, path, MAX_SOURCE_BYTES) ?? "" }
+    if reconstruct_before_from_after(src, df) is .Some(before) {
+        classify_pack(pack_image(opt.repo, cfg, facts, path, before), pack_image(opt.repo, cfg, facts, path, src),
+            df.hunks, false, 0, mut out)
+        return
+    }
+    // A detached patch may have no matching file. Compare each hunk in isolation.
+    for i in 0..df.hunks.len() {
+        let h = df.hunks[i]
+        let old = ""
+        let after = ""
+        for row in h.raw_lines {
+            if !row.starts_with("-") { after.push(row[1..row.len()]); after.push("\n") }
+            if !row.starts_with("+") { old.push(row[1..row.len()]); old.push("\n") }
+        }
+        if i+1 == df.hunks.len() {
+            if df.old_missing_lf && !old.is_empty() { old = old[0..old.len()-1].clone() }
+            if df.new_missing_lf && !after.is_empty() { after = after[0..after.len()-1].clone() }
+        }
+        classify_pack(pack_image(opt.repo, cfg, facts, path, old), pack_image(opt.repo, cfg, facts, path, after),
+            df.hunks[i..i+1], true, std.num.max(1u64, h.new_start.to_u64()) - 1, mut out)
+    }
 }
 
 priv fn review_compiler(opt: Options, cfg: Config, files: [DiffFile], mut out: Report)

@@ -1,8 +1,9 @@
 namespace blint
 
-const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.7.0).
+const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.8.0).
   blint check --repo . --pack all --json
-  blint review --base HEAD --format json
+  blint review --base main --pack blood,docs --json
+  blint check --pack contracts --handle
   blint fix --repo . --dry-run
   blint rules --pack docs
   blint torture-check --all
@@ -15,20 +16,23 @@ Text and JSON summarize over 25 results. --compact always summarizes. --limit pa
 --rule filters display only. Exit 1 covers all active findings. SARIF defaults to all results.
 Blood packages run blood lint, including exit-0 advice. --no-compiler-lint skips this step.
 Blood counts top-level fn through closing brace, warning above 450 lines and error above 500.
+Repeat --pack or separate names with commas on check and review. Use --handle for a scrubbed JSON receipt.
+The contracts pack checks stateful GET responses and vacuous tests. Run blint rules --pack contracts.
 Docs checks relative links and declared counts and flags. Run blint rules for IDs.
 "#
 priv fn help_for(command: str) -> str {
     let body = match command {
         "check" => r#"Use this instead of a full CI run for a local lint pass.
   blint check --repo . --pack blood --json
-  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open|blood|docs]
-        [--fix [--dry-run] | --check] [--cache-dir DIR]
+  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open|blood|docs|contracts]
+        [--fix [--dry-run] | --check] [--cache-dir DIR] [--handle]
 Use an existing trusted cache directory outside the checkout. See blint fix --help for edits.
 "#,
         "review" => r#"Use this instead of reading a whole diff to find broken contracts and lost tests.
-  blint review --repo . --base HEAD --pack blood
+  blint review --repo . --base HEAD --pack blood --json
+  blint review --base main --pack docs --pack contracts --handle
   git diff | blint review --diff -
-  review [--repo DIR] [--base REF | --diff PATCH|-] [--pack all|blood|docs]
+  review [--repo DIR] [--base REF | --diff PATCH|-] [--pack NAME[,NAME...]] [--handle]
 Git review stays under DIR. A clean feature branch uses a merge base. Edits use HEAD.
 Review checks credentials even on excluded paths. Compiler diagnostics cover the local package.
 "#,
@@ -37,7 +41,7 @@ Review checks credentials even on excluded paths. Compiler diagnostics cover the
 Equivalent to check --fix. Normalize trailing space, CRLF and final newline outside Blood literals.
 "#,
         "rules" => "Use this instead of guessing rule IDs. blint rules [--pack NAME] [--json]\n  blint rules --pack docs\n",
-        "torture-check" => "Use this instead of individual fixtures. blint torture-check --all runs all cases including compiler advice, output bounds, docs and edits. Requires blood on PATH.\n",
+        "torture-check" => "Use this instead of individual fixtures. blint torture-check --all runs all cases including compiler advice, output bounds, docs, edits, review packs, handles and contracts. Requires blood on PATH.\n",
         _ => HELP,
     }
     if is_one(command, ["check", "review", "fix"]) { body.push(OUTPUT_HELP) }
@@ -45,7 +49,7 @@ Equivalent to check --fix. Normalize trailing space, CRLF and final newline outs
 }
 
 struct Options {
-    compact: bool = false, all: bool = false, noCompiler: bool = false,
+    handle: bool = false, compact: bool = false, all: bool = false, noCompiler: bool = false,
     limit: u64 = 0, cursor: u64 = 0, rule: str = "",
     fix: bool = false, preview: bool = false,
     repo: str = ".", base: str = "", diff: str = "", patch_text: str = "", settings: str = "",
@@ -64,8 +68,10 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
     while i < args.len() {
         let flag = args[i]
         if args[0] == "rules" && !is_one(flag, ["--pack","--json"]) { fail bad_value("rules", flag, "--pack or --json") }
-        if is_one(flag, ["--json","--compact","--all","--no-compiler-lint"]) {
+        if flag == "--handle" && !is_one(args[0], ["check","review"]) { fail bad_value(flag, args[0], "check or review") }
+        if is_one(flag, ["--handle","--json","--compact","--all","--no-compiler-lint"]) {
             if !seen.insert(flag.clone()) { fail NoAnswer { why: "repeated flag $flag" } }
+            if flag == "--handle" { opt.handle = true }
             if flag == "--json" { opt.format = "json" }
             if flag == "--compact" { opt.compact = true }
             if flag == "--all" { opt.all = true }
@@ -83,7 +89,7 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
         if !is_one(flag, ["--repo","--format","--config","--base","--diff","--pack","--cache-dir","--cursor","--rule","--limit"]) {
             fail NoAnswer { why: "unknown flag $flag (try blint ${args[0]} --help)" }
         }
-        if !seen.insert(flag.clone()) { fail NoAnswer { why: "repeated flag $flag (specify it once)" } }
+        if !seen.insert(flag.clone()) && !(flag == "--pack" && is_one(args[0], ["check","review"])) { fail NoAnswer { why: "repeated flag $flag (specify it once)" } }
         if i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("--") {
             fail NoAnswer { why: "missing value for $flag (try blint ${args[0]} --help)" }
         }
@@ -111,9 +117,12 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
             "--base" => { if v.starts_with("-") { fail bad_value(flag, v, "a Git ref such as HEAD") }; opt.base = v.clone() },
             "--diff" => { opt.diff = v.clone() },
             "--pack" => {
-                if args[0] == "review" && !is_one(v, ["all","blood","docs"]) { fail bad_value(flag, v, "all, blood or docs") }
-                if !valid_pack(v) { fail bad_value(flag, v, "all, subprocess, secrets, shell-portable, fail-open, docs or blood") }
-                opt.packName = v.clone()
+                if v.contains(",") && !is_one(args[0], ["check","review"]) { fail bad_value(flag, v, "one pack") }
+                for name in v.split(",") {
+                    if !valid_pack(name) { fail bad_value(flag, name, "all, subprocess, secrets, shell-portable, fail-open, docs, contracts or blood") }
+                    if !opt.packName.is_empty() { opt.packName.push(",") }
+                    opt.packName.push(name)
+                }
             },
             "--cache-dir" => { opt.cache = v.clone() },
             _ => fail usage(),
@@ -125,12 +134,14 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
     if (opt.compact || opt.all) && (seen.contains("--cursor") || opt.limit > 0) || opt.all && opt.compact {
         fail NoAnswer { why: "choose --compact, --all or --limit with --cursor" }
     }
+    if opt.handle && seen.contains("--format") && opt.format != "json" { fail NoAnswer { why: "--handle requires JSON output" } }
+    if opt.handle { opt.format = "json" }
     if opt.preview { opt.cache = "" }
     opt
 }
 
 priv fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { NoAnswer, std.sys.IoError } {
-    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.7.0\n")?; return 0 }
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("blint 2.8.0\n")?; return 0 }
     if args.is_empty() { fail usage() }
     if is_one("--help", args) || is_one("-h", args) {
         std.sys.Stdio.write_out(help_for(args[0]))?
@@ -160,7 +171,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, s
         }
         let raw = settings(opt)?
         let cfg = config(raw)?
-        if !opt.packName.is_empty() { cfg.packs = [opt.packName.clone()] }
+        if !opt.packName.is_empty() { cfg.packs = opt.packName.split(",") }
         if opt.fix && !enabled(cfg, "blood") { fail NoAnswer { why: "--fix requires the blood pack" } }
         check_repo(opt, cfg, "$raw\n${opt.packName}")?
     } else {
@@ -173,7 +184,8 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, s
         review(opt)?
     }
     report.elapsed_ms = (std.sys.Clock.now() - started) / 1000000
-    std.sys.Stdio.write_out("${present(report, opt)}\n")?
+    let output = if opt.handle { handle_output(args[0], report, opt)? } else { present(report, opt) }
+    std.sys.Stdio.write_out("$output\n")?
     if report.findings.is_empty() { 0 } else { 1 }
 }
 

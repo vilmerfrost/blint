@@ -3,6 +3,7 @@ namespace blint
 priv fn rules_for(pack: str) -> Vec<str> {
     match pack {
         "blood" => ["BLOOD_FN_LINES", "BLOOD_HOST", "BLOOD_STAT", "BLOOD_SILENT_CATCH", "TRAILING_WHITESPACE", "CRLF", "FINAL_NEWLINE"],
+        "contracts" => ["ROUTE_FRESHNESS_CONTRACT", "VACUOUS_PRECONDITION_ASSERT"],
         "docs" => ["DOC_LINK", "DOC_COUNT", "DOC_FLAG"],
         "subprocess" => ["MISSING_TIMEOUT", "SHELL_TRUE", "FORMATTED_COMMAND", "PARSE_ERROR"],
         "secrets" => ["SECRET_FILE", "HARDCODED_SECRET", "SECRET_REFERENCE"],
@@ -15,7 +16,7 @@ priv fn rules_for(pack: str) -> Vec<str> {
 
 priv fn list_ids(pack: str) -> Vec<str> {
     let ids: Vec<str> = []
-    for name in ["blood","docs","subprocess","secrets","shell-portable","fail-open","review"] {
+    for name in ["blood","docs","contracts","subprocess","secrets","shell-portable","fail-open","review"] {
         if pack != "" && pack != "all" && pack != name { continue }
         for id in rules_for(name) { if !ids.contains(id) { ids.push(id.clone()) } }
         if name == "blood" { ids.push("BLOOD_COMPILER") }

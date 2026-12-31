@@ -1,0 +1,42 @@
+namespace blint
+
+// A clean and a dirty checkout can share a commit but have different inputs.
+priv fn handle_output(command: str, report: Report, opt: Options) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { NoAnswer }
+{
+    let payload = bsafe.handle.strip_home_paths(std.json.encode(detail_page(report, opt)))
+    let repo = short_hash(std.sys.Fs.resolve(opt.repo) ?? opt.repo.clone())
+    let tree = short_hash("${report.base}\0${report.input_hash}")
+    let receipt = bsafe.handle.HandleEnvelope {
+        kind: .Check, handle_id: "blint-${digest([command, repo, tree, payload])}",
+        repo_hash: repo, tree_hash: tree, created_epoch_ms: (std.sys.Clock.wall().ns / 1000000).to_u64(),
+        ok: report.findings.is_empty(), summary: "blint $command: ${report.findings.len()} active",
+        payload_json: move payload,
+    }
+    bsafe.handle.encode_envelope(receipt) catch {
+        err => fail NoAnswer { why: "cannot encode --handle: ${err.message()}" },
+    }
+}
+
+// V06 supplies only scheduling hints. Never authorize paths, reuse a
+// verdict or skip a disk read based on an index entry.
+priv fn index_hints(root: str) -> Option<bsafe.index.MergedIndexView> needs { std.sys.Fs } {
+    let dir = std.path.join(root, ".git/blood-index/v1")
+    let .Ok(snapshot) = try bsafe.index.read_snapshot(dir) else { return .None }
+    let key = bsafe.index.worktree_hash(std.sys.Fs.resolve(root) ?? root.clone())
+    let overlay = bsafe.index.read_overlay(dir, key) ?? bsafe.index.WorktreeOverlay.empty(key, snapshot.commit_sha)
+    (try bsafe.index.merge_snapshot_and_overlay(move snapshot, move overlay)).ok()
+}
+
+priv fn batch_end(paths: [str], at: u64, hints: Option<bsafe.index.MergedIndexView>) -> u64 {
+    let limit = std.num.min(at + 16, paths.len())
+    let .Some(index) = hints else { return limit }
+    let bytes: u64 = 0
+    for i in at..limit {
+        if index.file(paths[i]) is .Some(entry) {
+            bytes += std.num.min(entry.size_bytes, MAX_SOURCE_BYTES)
+            if bytes > MAX_SOURCE_BYTES && i > at { return i }
+        }
+    }
+    limit
+}

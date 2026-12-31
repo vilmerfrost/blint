@@ -226,7 +226,7 @@ priv fn review_file(cfg: Config, path: str, df: DiffFile, full: Option<str>, mut
     if df.is_binary || df.hunks.is_empty() { return }
     let syntax = secret_syntax(path)
     let inspect = selected(cfg, path)
-    let structured = inspect && (python_path(path) || js_path(path))
+    let structured = inspect && !cfg.explicitReview && (python_path(path) || js_path(path))
     let first = std.num.max(1u64, df.hunks[0].new_start.to_u64())
     let compared = false
     if structured && full is .Some(after) {
@@ -245,7 +245,7 @@ priv fn review_file(cfg: Config, path: str, df: DiffFile, full: Option<str>, mut
             let mark = raw.byte(0)
             if mark == '+' {
                 check_secret(mut out, cfg, path, line, s, true, syntax)
-                if inspect && syntax.shell { shell_check(mut out, cfg, path, line, s, true, false) }
+                if inspect && !cfg.explicitReview && syntax.shell { shell_check(mut out, cfg, path, line, s, true, false) }
             }
             if structured && !compared {
                 if mark != '+' { old.push(s); old.push("\n") }

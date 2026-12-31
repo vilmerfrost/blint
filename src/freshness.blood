@@ -1,0 +1,94 @@
+namespace blint
+
+priv fn freshness_policy(ts: [JsTok], start: u64, end: u64) -> bool {
+    for j in start..end {
+        let t = ts[j]
+        if t.kind == JTK_IDENT {
+            let name = t.text.lower()
+            if is_one(name, ["ttl","fresh","etag","cache_control","cachecontrol","max_age","maxage","no_cache","nocache","response_model"]) ||
+                name.starts_with("revalidat") { return true }
+        }
+        if t.kind != JTK_STR || j < 2 { continue }
+        let header = t.text.lower()
+        if !is_one(header, ["cache-control","etag","last-modified","expires"]) { continue }
+        if sequence(ts, j-2, ["headers","["]) && sequence(ts, j+1, ["]","="]) { return true }
+        if token_at(ts, j-1, "(") && is_one(ts[j-2].text, ["set","setHeader","header","append","Headers"]) && token_at(ts, j+1, ",") { return true }
+        if token_at(ts, j+1, ":") {
+            for k in j-std.num.min(j, 24u64)..j {
+                if ts[k].kind == JTK_IDENT && is_one(ts[k].text, ["headers","Headers","set","writeHead","Response","JSONResponse"]) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn state_read(ts: [JsTok], j: u64) -> bool {
+    if ts[j].kind != JTK_IDENT { return false }
+    let word = ts[j].text.lower()
+    if is_one(word, ["db","database","cache","redis","prisma","store","session","repository","repo","state","current_user","balance","cached","cached_status","cached_balance"]) { return true }
+    if !token_at(ts, j+1, "(") { return false }
+    for prefix in ["get_","fetch_","load_","read_","get","fetch","load","read"] {
+        if word.starts_with(prefix) && is_one(word[prefix.len()..word.len()], ["balance","session","state","status","user","account","auth","cached","profile"]) { return true }
+    }
+    word.starts_with("cached_") || word.starts_with("get_cached")
+}
+
+// Require a data source in the response expression, or a local that was
+// assigned from one. A DB call made only for logging is insufficient.
+priv fn serves_state(ts: [JsTok], ends: [u64], start: u64, end: u64, expression: bool) -> bool {
+    let derived = Set.new<str>()
+    let target = ""
+    let returning = false
+    let through: u64 = 0
+    for j in start..end {
+        let t = ts[j]
+        if j >= through && (token_at(ts, j, ";") || j > start && t.line != ts[j-1].line) {
+            target = ""
+            returning = false
+        }
+        if ends[j] < end { through = std.num.max(through, ends[j]+1) }
+        if t.kind != JTK_IDENT { continue }
+        if t.text == "return" || is_one(t.text, ["res","response","ctx","c","reply"]) &&
+           token_at(ts, j+1, ".") && j+2 < end && is_one(ts[j+2].text, ["json","send","body","status"]) {
+            returning = true
+            continue
+        }
+        if token_at(ts, j+1, "=") && !returning {
+            target = t.text.clone()
+            let _ = derived.remove(target)
+            continue
+        }
+        if token_at(ts, j+1, ":") { continue }
+        if !state_read(ts, j) && !derived.contains(t.text) { continue }
+        if returning || expression { return true }
+        if !target.is_empty() { derived.insert(target.clone()) }
+    }
+    false
+}
+
+priv fn route_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], i: u64, py: bool, mut out: Report) {
+    if i+4 >= ts.len() || ts[i+4].kind != JTK_STR || ends[i+3] >= ts.len() { return }
+    let url = ts[i+4].text.lower()
+    if !url.starts_with("/") { return }
+    for part in url.split("/") {
+        if is_one(part, ["health","healthz","livez","readyz","ping","version","metrics","readiness","liveness","static","assets"]) { return }
+    }
+    let close = ends[i+3]
+    let body: Option<(u64,u64)> = .None
+    if py {
+        if i == 0 || !token_at(ts, i-1, "@") { return }
+        let next = close+1
+        if token_at(ts, next, ";") { next += 1 }
+        if token_at(ts, next, "async") { next += 1 }
+        if !token_at(ts, next, "def") { return }
+        body = py_suite(ts, ends, next+2)
+    } else {
+        if i > 0 && token_at(ts, i-1, ".") || !token_at(ts, i+5, ",") { return }
+        body = js_body(ts, ends, i+6, close)
+    }
+    let .Some((start,end)) = body else { return }
+    if start >= end || end > ts.len() || freshness_policy(ts, i+5, end) { return }
+    if !serves_state(ts, ends, start, end, !py && token_at(ts, start-1, "=>")) { return }
+    emit(mut out, cfg, path, ts[i].line.to_u64(), "ROUTE_FRESHNESS_CONTRACT",
+        ("HIGH","GET handler returns mutable state without a freshness policy"), url, "")
+}

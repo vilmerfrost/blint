@@ -1,0 +1,198 @@
+namespace blint
+
+priv fn review_packs_case() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-packs")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init","-q","-b","main"])?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("guide.md", "[stay](gone)\n[old](lost)\n"),
+        ("lib.blood", "fn stay() {}  \nfn old() {}  \n"),
+        ("api.ts", "export function read() {}\n"),
+    ])?
+    let _ = commit_fixture(root)?
+    std.sys.Fs.write_atomic(tmp.join("guide.md")?, "[extra](gone)\n[stay](gone)\n[edited](lost)\n")?
+    std.sys.Fs.write_atomic(tmp.join("lib.blood")?, "fn extra() {}  \nfn stay() {}  \nfn edited() {}  \n")?
+    std.sys.Fs.write_atomic(tmp.join("api.ts")?, "export function read(required: string) {}\n")?
+    let _ = commit_fixture(root)?
+    for pack in ["blood","docs"] {
+        provide { std.sys.Stdio.Capture } {
+            if run(["review","--repo",root.clone(),"--base","HEAD~1","--pack",pack.clone(),"--json"])? != 1 { return false }
+            let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let .Ok(page) = try std.json.decode<Report>(raw) else { return false }
+            if page.counts.new != 1 || page.counts.pre_existing != 1 || page.counts.unchanged != 1 ||
+                page.findings.len() != 3 || page.findings[0].state != "new" || page.findings[1].state != "unchanged" ||
+                page.findings[2].state != "pre_existing" || page.findings[0].rule != (if pack == "blood" { "TRAILING_WHITESPACE" } else { "DOC_LINK" }) { return false }
+        }
+    }
+    for command in ["check","review"] {
+        let args: Vec<str> = [command.clone(),"--repo",root.clone(),"--pack","blood,docs","--pack","contracts","--handle"]
+        if command == "review" { args.push("--base"); args.push("HEAD~1") }
+        provide { std.sys.Stdio.Capture } {
+            if run(args)? != 1 { return false }
+            let raw = (std.sys.Stdio.Capture.stdout_text() ?? "").trim()
+            let .Ok(env) = try bsafe.handle.decode_envelope(raw) else { return false }
+            if env.ok || !(env.kind is .Check) || raw.contains(root) { return false }
+            let .Ok(page) = try std.json.decode<Report>(env.payload_json) else { return false }
+            if page.active_total != 6 || !contains_rule(page, "DOC_LINK") || !contains_rule(page, "TRAILING_WHITESPACE") { return false }
+        }
+    }
+    let report = Report {}
+    let base = "/home"
+    let fake = "$base/fixture-person/private"
+    report.warnings.push(fake)
+    let wire = handle_output("check", report, Options { repo: root.clone() })?
+    !wire.contains("fixture-person") && (try bsafe.handle.decode_envelope(wire)).is_ok()
+}
+
+priv fn contract_hits(path: str, src: str) -> Report {
+    let report = Report {}
+    check_source(Config { packs: ["contracts"] }, path, src, mut report)
+    report
+}
+
+priv fn route_case() -> bool {
+    for (path,src) in [
+        ("api.py", "@router.get('/balance')\nasync def account():\n    # Cache-Control: no-store\n    rows = await db.fetch()\n    return rows\n"),
+        ("api.ts", "app.get('/session', async (req,res) => { /* ttl */ const s = await redis.get(key); res.json(s); });"),
+        ("api.js", "router.get('/status', c => c.json(cache.get('now')))"),
+        ("api.py", "@app.get('/auth')\ndef read():\n    note = 'Cache-Control: no-store'\n    return get_session()\n")
+    ] {
+        let r = contract_hits(path, src)
+        if r.findings.len() != 1 || r.findings[0].rule != "ROUTE_FRESHNESS_CONTRACT" || r.findings[0].line != 1 { return false }
+    }
+    for (path,src) in [
+        ("api.py", "@app.get('/health')\ndef health(): return db.status()\n"),
+        ("api.ts", "router.get('/metrics', c => c.json(cache.get('metrics')))"),
+        ("api.js", "app.get('/version', (req,res) => res.json(db.version))"),
+        ("api.py", "@app.get('/balance', response_model=Balance)\ndef read(): return db.read()\n"),
+        ("api.py", "@router.get('/state')\ndef read(response):\n    response.headers['Cache-Control'] = 'no-store'\n    return cache.read()\n"),
+        ("api.py", "@app.get('/user')\ndef profile(dep=Depends(no_cache)): return db.user()\n"),
+        ("api.ts", "app.get('/status', c => { c.header('ETag', tag); return c.json(db.status()); });"),
+        ("api.js", "router.get('/session', (req,res) => { res.set('Cache-Control', 'no-store'); res.send(req.session); });"),
+        ("api.ts", "// app.get('/status', c => c.json(db.status))\nconst demo = \"app.get('/status', c => c.json(db.status))\";"),
+        ("api.py", "@router.get('/status')\ndef read():\n    db.log()\n    return {'status':'ok'}\n")
+    ] { if !contract_hits(path, src).findings.is_empty() { return false } }
+    true
+}
+
+priv fn precondition_case() -> bool {
+    for (path,src) in [
+        ("test.py","def test_rows():\n    for x in rows: assert x.ok\n"),
+        ("test.py","def test_flag():\n    if cond:\n        assert value\n"),
+        ("test.py","def test_flag():\n    if cond: assert value\n"),
+        ("test.py","def test_self(): assert x == x\n"),
+        ("test.py","def test_true(): assert True\n"),
+        ("test.py","def test_empty():\n    return\n    assert value\n"),
+        ("test.py","def test_skip(): pytest.skip('later')\n"),
+        ("a.ts","test('flag', () => { expect(true).toBe(true); });"),
+        ("a.jsx","it('skip', () => { return; expect(a).toEqual(b); });"),
+        ("a.tsx","it('rows', () => { for (const x of rows) { expect(x).toBe(1); } });"),
+        ("a.js","it('flag', () => { if (ok) { assert(value); } });"),
+        ("a.blood","test \"self\" { assert_eq(a, a) }\n"),
+        ("a.blood","test \"flag\" { assert true }\n")
+    ] {
+        let r = contract_hits(path, src)
+        if r.findings.len() != 1 || r.findings[0].rule != "VACUOUS_PRECONDITION_ASSERT" { return false }
+    }
+    for (path,src) in [
+        ("a.py","def test_rows():\n    assert len(rows) > 0\n    for x in rows: assert x.ok\n"),
+        ("a.py","def test_rows():\n    assert rows\n    for x in rows:\n        assert x.ok\n"),
+        ("a.py","def test_pair(): assert a == b\n"),
+        ("a.py","def test_list():\n    for x in [1,2]: assert x > 0\n"),
+        ("a.ts","it('fixed', () => { for (const x of [1,2]) { expect(x).toBeTruthy(); } });"),
+        ("a.blood","test \"fixed\" { for x in [1,2] { assert x > 0 } }\n"),
+        ("a.py","def test_guard():\n    if unavailable: pytest.skip('later')\n    assert a == b\n"),
+        ("a.py","def test_flag():\n    if flag: assert a\n    else: assert b\n"),
+        ("a.py","def test_ok():\n    # assert True\n    text = 'assert x == x'\n    assert a == b\n"),
+        ("a.ts","it('ok', () => { if (!ready) return; expect(a).toBe(b); });"),
+        ("a.ts","it('helper', () => { const helper = () => { return; }; expect(a).toBe(b); });"),
+        ("a.js","test('ok', () => { /* return */ const s = 'expect(true).toBe(true)'; assert(a === b); });"),
+        ("a.blood","test \"ok\" { assert a == b }\n"),
+        ("a.blood","test \"ok\" { assert x == x + 1 }\n")
+    ] { if !contract_hits(path, src).findings.is_empty() { return false } }
+    true
+}
+
+priv fn timed_preconditions() -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if !precondition_case() { return false }
+    let cmd = std.sys.command("./blint")
+    cmd.args = ["check","--repo",".","--pack","blood","--json"]
+    cmd.timeout_ns = 60000000000
+    let start = std.sys.Clock.now()
+    let result = std.sys.Process.run_status(cmd)?
+    let ms = (std.sys.Clock.now() - start) / 1000000
+    std.sys.Stdio.write_out("cold self-check $ms ms (target <1000 ms)\n")?
+    result.status == (std.sys.Exit.Code { code: 0 })
+}
+
+test "GET freshness contracts use handler-local evidence" { assert route_case() }
+test "conditional-only and tautological oracles across languages" { assert precondition_case() }
+test "review packs isolate rules and receipts decode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { assert review_packs_case()? }
+}
+
+test "packs accept lists and repetitions but reject empty and unknown names" {
+    for cmd in ["check","review"] {
+        assert options([cmd.clone(),"--pack","docs,blood","--pack","subprocess"])?.packName == "docs,blood,subprocess"
+        for bad in ["blood,",",docs","docs,,blood","docs,bogus"] {
+            assert (try options([cmd.clone(),"--pack",bad.clone()])).is_err()
+        }
+        assert (try options([cmd.clone(),"--handle","--format","sarif"])).is_err()
+    }
+}
+
+test "a stale shared overlay cannot hide dirty and untracked tests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("blint-hints")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let dir = tmp.join(".git/blood-index/v1")?
+        let key = bsafe.index.worktree_hash(std.sys.Fs.resolve(root)?)
+        let entry = bsafe.index.FileEntry { rel_path: "old.blood", size_bytes: 10, mtime_ns: 0,
+            content_hash: short_hash("old"), lang: .Blood, is_test: true, line_count: 1 }
+        bsafe.index.write_snapshot(dir, bsafe.index.CodeSnapshot { commit_sha: "base", tree_hash: "tree", built_epoch_ms: 1, files: [entry.clone()] })?
+        entry.size_bytes = 24
+        let overlay = bsafe.index.WorktreeOverlay.empty(key, "base")
+        overlay.modified_files.push(move entry)
+        bsafe.index.write_overlay(dir, overlay)?
+        let .Some(index) = index_hints(root) else { assert false; return }
+        let .Some(hint) = index.file("old.blood") else { assert false; return }
+        assert hint.size_bytes == 24
+        bsafe.fixture.write_fixture_tree(root, [
+            ("old.blood","test \"dirty\" { assert true }\n"),
+            ("extra.blood","test \"untracked\" { assert_eq(x, x) }\n")
+        ])?
+        let cfg = Config { packs: ["contracts"] }
+        let opt = Options { repo: root.clone() }
+        let dirty = check_repo(opt, cfg, "")?
+        assert dirty.findings.len() == 2 && dirty.findings[0].path == "extra.blood"
+        std.sys.Fs.write_atomic(bsafe.index.snapshot_path(dir), "broken")?
+        assert index_hints(root).is_none()
+        assert check_repo(opt, cfg, "")?.findings.len() == 2
+    }
+}
+
+test "detached reviews run the requested portable packs at patch line numbers" {
+    provide { std.sys.Host } {
+        let patch = "--- a/task.sh\n+++ b/task.sh\n@@ -13 +13 @@\n-echo ok\n+readlink -f file\n"
+        let opt = Options { diff: "-", patch_text: move patch, packName: "shell-portable" }
+        let r = review(opt)?
+        assert r.findings.len() == 1 && r.findings[0].rule == "READLINK_F" && r.findings[0].line == 13
+        opt.packName = "all"
+        assert contains_rule(review(opt)?, "READLINK_F")
+        opt.packName = "docs"
+        assert review(opt)?.findings.is_empty()
+        opt.packName = "subprocess"
+        opt.patch_text = "--- a/task.py\n+++ b/task.py\n@@ -7 +7,2 @@\n-pass\n+import subprocess\n+subprocess.run(args)\n"
+        assert contains_rule(review(opt)?, "MISSING_TIMEOUT")
+        opt.packName = "blood"
+        opt.noCompiler = true
+        opt.patch_text = "--- a/side.blood\n+++ b/side.blood\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n"
+        let eof = review(opt)?
+        assert eof.findings.len() == 1 && eof.findings[0].rule == "FINAL_NEWLINE" && eof.findings[0].state == "pre_existing"
+    }
+}

@@ -1,8 +1,9 @@
 namespace blint
 
-const PACKS: [str; 6] = ["docs", "blood", "subprocess", "secrets", "shell-portable", "fail-open"]
+const PACKS: [str; 7] = ["contracts", "docs", "blood", "subprocess", "secrets", "shell-portable", "fail-open"]
 struct Config {
     fence: bsafe.fence.CompiledFence = bsafe.fence.CompiledFence.new(bsafe.fence.FencePolicy {}),
+    explicitReview: bool = false, reviewAll: bool = false,
     maxFnLines: u64 = 450,
     packs: Vec<str> = ["all"],
     include: Vec<regex.Matcher> = [],

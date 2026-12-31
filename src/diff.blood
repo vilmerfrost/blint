@@ -25,6 +25,8 @@ pub struct DiffHunk {
 }
 
 pub struct DiffFile {
+    pub old_missing_lf: bool = false,
+    pub new_missing_lf: bool = false,
     pub old_path: str,
     pub new_path: str,
     pub is_new: bool,
@@ -170,6 +172,16 @@ priv fn parse_unified_diff(diff_text: str) -> Vec<DiffFile> fails { NoAnswer } {
     let new_left: u32 = 0
     for line in split_lines(diff_text) {
         let n = files.len()
+        if n > 0 && line.starts_with("\\ No newline at end of file") {
+            let count = files[n-1].hunks.len()
+            if count == 0 { continue }
+            let rows = files[n-1].hunks[count-1].raw_lines
+            if rows.is_empty() { continue }
+            let marker = rows[rows.len()-1].byte(0)
+            if marker != '+' { files[n-1].old_missing_lf = true }
+            if marker != '-' { files[n-1].new_missing_lf = true }
+            continue
+        }
         if old_left > 0 || new_left > 0 {
             // The counts of the hunk say what belongs to it. A removed `-- x` prints as `--- x` and is no header.
             let mark = if line.len() == 0 { ' ' } else { line.byte(0) }
@@ -269,6 +281,12 @@ priv fn reconstruct_before_from_after(after_text: str, df: DiffFile) -> Option<s
         out.push_str(after[at])
         out.push_byte('\n')
         at += 1
+    }
+    // Git omits the marker when the unterminated last line lies outside
+    // all hunks. In that case the untouched tail has the checkout's ending.
+    let untouched = !after_text.is_empty() && !after_text.ends_with("\n") && !df.new_missing_lf
+    if (df.old_missing_lf || untouched) && !out.is_empty() {
+        return .Some(std.text.from_utf8_lossy(out.view_of()[0..out.len()-1]))
     }
     .Some(std.text.from_utf8_lossy(out.view_of()))
 }

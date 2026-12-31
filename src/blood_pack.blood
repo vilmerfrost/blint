@@ -192,7 +192,7 @@ priv fn blood_scan(cfg: Config, path: str, text: str, mut out: Report) -> str {
             result.push_byte('\n')
             continue
         }
-        if stop < end { emit(mut out, cfg, path, line, "TRAILING_WHITESPACE", ("LOW", "Trailing space or tab"), "$line", "") }
+        if stop < end { emit(mut out, cfg, path, line, "TRAILING_WHITESPACE", ("LOW", "Trailing space or tab"), "trailing", "") }
         if !crlf && at == end + 2 {
             emit(mut out, cfg, path, line, "CRLF", ("LOW", "CRLF line ending"), "crlf", "")
             crlf = true

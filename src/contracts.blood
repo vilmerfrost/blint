@@ -1,0 +1,134 @@
+namespace blint
+
+priv fn contract_path(path: str) -> bool {
+    path.ends_with(".py") || path.ends_with(".blood") || js_path(path) && !path.ends_with(".vue")
+}
+
+// Keep strings distinct from syntax, even if a literal contains a brace,
+// keyword or assertion. Only route paths and actual header slots use them.
+priv fn python_tokens(text: str) -> Vec<JsTok> {
+    let source = text.replace("\r\n", "\n").replace("\r", "\n")
+    let parsed = lex(source, if source.starts_with("\u{feff}") { 3 } else { 0 }, source.len(), 1, false)
+    let ts: Vec<JsTok> = []
+    if !parsed.ok || parsed.toks.len() > MAX_TOKENS { return ts }
+    for t in parsed.toks {
+        if t.kind == T_END { break }
+        let kind = JTK_PUNCT
+        let word = if t.kind == T_INDENT { "{" } else if t.kind == T_DEDENT { "}" }
+            else if t.kind == T_NL { ";" } else {
+                let raw = source[t.a.to_u64()..t.b.to_u64()]
+                if t.kind == T_NAME { kind = JTK_IDENT }
+                if t.kind == T_NUM { kind = JTK_NUM }
+                if t.kind == T_STR || t.kind == T_FSTR {
+                    kind = JTK_STR
+                    if raw.len() >= 2 && is_one_byte(raw.byte(0), "\"'") { raw[1..raw.len()-1].clone() } else { "" }
+                } else { raw.clone() }
+            }
+        ts.push(JsTok { kind, text: move word, line: t.line })
+    }
+    ts
+}
+
+priv fn blood_test_tokens(text: str) -> Vec<JsTok> {
+    let ts: Vec<JsTok> = []
+    let lex = BloodLex {}
+    let at: u64 = 0
+    let line: u32 = 0
+    let active = false
+    let depth: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let s = text[start..end]
+        line += 1
+        let i: u64 = 0
+        while i < s.len() {
+            let quoted = !lex.strings.is_empty()
+            let next = skip_blood(mut lex, s, i)
+            if next > i {
+                if active && !quoted && !lex.strings.is_empty() {
+                    ts.push(JsTok { kind: JTK_STR, text: "", line })
+                }
+                i = next
+                continue
+            }
+            let a = i
+            let c = s.byte(i)
+            i += 1
+            if is_one_byte(c, " \t\r") { continue }
+            let name = is_ident_cont(c) || c >= 128
+            if name {
+                while i < s.len() && (is_ident_cont(s.byte(i)) || s.byte(i) >= 128) { i += 1 }
+            } else if c == '=' && i < s.len() && s.byte(i) == '=' { i += 1 }
+            let word = s[a..i]
+            if depth == 0 && word == "test" { active = true }
+            if active {
+                if ts.len() >= MAX_TOKENS { return [] }
+                ts.push(JsTok { kind: if name { JTK_IDENT } else { JTK_PUNCT }, text: word.clone(), line })
+            }
+            if word == "{" { depth += 1 }
+            if word == "}" && depth > 0 { depth -= 1; if depth == 0 { active = false } }
+        }
+    }
+    ts
+}
+
+priv fn token_at(ts: [JsTok], i: u64, word: str) -> bool {
+    i < ts.len() && ts[i].kind != JTK_STR && ts[i].text == word
+}
+
+priv fn sequence(ts: [JsTok], i: u64, words: [str]) -> bool {
+    if i + words.len() > ts.len() { return false }
+    for j in 0..words.len() { if !token_at(ts, i + j, words[j]) { return false } }
+    true
+}
+
+// A Python suite is either one logical line or a balanced indent/dedent.
+priv fn py_suite(ts: [JsTok], ends: [u64], start: u64) -> Option<(u64,u64)> {
+    let j = start
+    while j < ts.len() && !token_at(ts, j, ":") {
+        if token_at(ts, j, ";") { return .None }
+        if ends[j] < ts.len() { j = ends[j] }
+        j += 1
+    }
+    if j + 1 >= ts.len() { return .None }
+    j += 1
+    if sequence(ts, j, [";", "{"]) { return .Some((j+2, ends[j+1])) }
+    let first = j
+    while j < ts.len() && ts[j].line == ts[first].line && !token_at(ts, j, "}") { j += 1 }
+    .Some((first,j))
+}
+
+priv fn contract_scan(cfg: Config, path: str, text: str, mut out: Report) {
+    let py = python_path(path)
+    let blood = path.ends_with(".blood")
+    mark_rule(mut out, "VACUOUS_PRECONDITION_ASSERT")
+    if !blood { mark_rule(mut out, "ROUTE_FRESHNESS_CONTRACT") }
+    if !text.contains("test") && (blood || !text.contains("router") && !text.contains("app") && (py || !text.contains("it"))) { return }
+    let ts = if py { python_tokens(text) } else if blood { blood_test_tokens(text) } else {
+        let (tokens, _, _, ok) = lex_js(text, 1, MAX_TOKENS)
+        if !ok { return }
+        move tokens
+    }
+    let facts = Facts {}
+    let ends = js_delimiters(ts, mut facts)
+    if !facts.parsed { return }
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT { continue }
+        if !blood && is_one(ts[i].text, ["app","router"]) && sequence(ts, i+1, [".","get","("]) {
+            route_contract(cfg, path, ts, ends, i, py, mut out)
+        }
+        let bounds: Option<(u64,u64)> = .None
+        if py && ts[i].text == "def" && i+2 < ts.len() && ts[i+1].text.starts_with("test_") {
+            bounds = py_suite(ts, ends, i+2)
+        } else if blood && ts[i].text == "test" && token_at(ts, i+2, "{") {
+            bounds = .Some((i+3, ends[i+2]))
+        } else if !blood && !py && is_one(ts[i].text, ["it","test"]) {
+            bounds = js_callback(ts, ends, i)
+        }
+        if bounds is .Some(pair) {
+            let (start, end) = pair
+            if start < end && end <= ts.len() { test_contract(cfg, path, ts, ends, start, end, mut out) }
+        }
+    }
+}

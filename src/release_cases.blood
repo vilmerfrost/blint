@@ -19,7 +19,7 @@ priv fn bounded_output() -> bool
         opt.all = false
         let bounded = present(report, opt).len() + 1
         std.sys.Stdio.write_out("stdout $format $full -> $bounded bytes\n")?
-        if bounded * 5 > full { return false }
+        if bounded * 100 > full { return false }
     }
     let page = detail_page(report, options(["check","--rule","UNQUOTED_GLOB","--limit","3","--cursor","3997"])?)
     let compact = detail_page(report, Options { compact: true })

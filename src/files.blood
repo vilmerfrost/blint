@@ -76,7 +76,11 @@ priv fn review_settings(opt: Options) -> str needs { std.sys.Fs, std.sys.Process
 
 priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fails { NoAnswer } {
     let cfg = config(review_settings(opt)?)?
-    if !opt.packName.is_empty() { cfg.packs = [opt.packName.clone()] }
+    if !opt.packName.is_empty() {
+        cfg.packs = opt.packName.split(",")
+        cfg.reviewAll = cfg.packs.contains("all")
+        cfg.explicitReview = !cfg.reviewAll
+    }
     let patch = if opt.diff.is_empty() {
         git(opt.repo, ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
             "--relative", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", opt.base.clone(), "--", "."])?
@@ -89,6 +93,7 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
     }
     let files = parse_unified_diff(patch)?
     let out = Report { base: if opt.diff.is_empty() { opt.base.clone() } else { "patch" }, files_reviewed: files.len() }
+    if opt.handle { out.input_hash = short_hash(patch) }
     out.coverage.requested_scope = "diff"
     out.coverage.effective_scope = "diff"
     let facts = if enabled(cfg, "docs") { doc_facts(opt.repo) } else { DocFacts {} }
@@ -96,7 +101,8 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
         let path = if df.is_deleted { df.old_path.clone() } else { df.new_path.clone() }
         if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { fail refuse() }
         let full: Option<str> = .None
-        if selected(cfg, path) && !df.is_binary && !fenced(path) && !df.is_deleted && (python_path(path) || js_path(path)) {
+        if (!cfg.explicitReview || enabled(cfg,"contracts") || enabled(cfg,"subprocess") || enabled(cfg,"fail-open")) &&
+           selected(cfg, path) && !df.is_binary && !fenced(path) && !df.is_deleted && (python_path(path) || js_path(path)) {
             full = try { .Some(pinned(opt.repo, path, MAX_SOURCE_BYTES)?) } catch {
                 bsafe.pinned.PinnedError.NotFound => .None,
                 _ => fail refuse(),
@@ -107,12 +113,12 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
         if df.is_binary { out.coverage.omitted += 1; continue }
         if fenced(path) || !selected(cfg, path) { out.coverage.excluded += 1; continue }
         out.coverage.scanned += 1
-        if python_path(path) || js_path(path) { mark_rules(mut out, "review") }
-        if shell_path(path) { mark_rule(mut out, "SILENT_EXCEPTION") }
-        if !df.is_deleted { review_pack(opt, cfg, facts, df, path, mut out) }
+        if !cfg.explicitReview && (python_path(path) || js_path(path)) { mark_rules(mut out, "review") }
+        if !cfg.explicitReview && shell_path(path) { mark_rule(mut out, "SILENT_EXCEPTION") }
+        if !df.is_deleted { review_pack(opt, cfg, facts, df, path, full, mut out) }
     }
     finish_scope(mut out)
-    if is_one(opt.packName, ["blood", "all"]) { review_compiler(opt, cfg, files, mut out)? }
+    if !opt.packName.is_empty() && enabled(cfg, "blood") { review_compiler(opt, cfg, files, mut out)? }
     out
 }
 
@@ -137,6 +143,7 @@ priv fn walk_paths(root: str, cfg: Config) -> (Vec<str>, u64) needs { std.sys.Fs
                     if (try bsafe.pinned.resolve_safe(bsafe.fence.FencePolicy {}, root, path)) is .Ok(target) && target.stat.kind is .Dir { excluded += 1; continue }
                 }
                 if !enabled(cfg, "secrets") && !(enabled(cfg, "docs") && markdown(path)) &&
+                   !(enabled(cfg, "contracts") && contract_path(path)) &&
                    !(enabled(cfg, "blood") && path.ends_with(".blood")) &&
                    !((enabled(cfg, "subprocess") || enabled(cfg, "fail-open")) && python_path(path)) &&
                    !((enabled(cfg, "shell-portable") || enabled(cfg, "fail-open")) && shell_path(path)) &&
@@ -162,7 +169,7 @@ priv fn checked_file(cfg: Config, path: str, text: str, storage: (str, str)) -> 
         return resolved
     }
     let file = "${short_hash(path)}.json"
-    let key = "v9/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
+    let key = "v10/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
     if !cache.is_empty() {
         let data = pinned(cache, file, 8388608) ?? ""
         let parts = data.split("\n")
@@ -229,6 +236,7 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
         if fixed != source {
             if !opt.preview { replace_checked(cfg, opt.repo, path, f, fixed)? }
             let result = checked_file(cfg, path, if opt.preview { source } else { fixed }, (opt.cache.clone(), policy.clone()))?
+            if opt.handle { result.input_hash = short_hash(if opt.preview { source } else { fixed }) }
             result.edits = receipts(path, source, fixed, opt.preview)
             result.coverage.scanned = 1
             mark_rules(mut result, "blood")
@@ -245,6 +253,7 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
     }
     let result = checked_file(cfg, path, src, (opt.cache.clone(), policy.clone()))?
     result.coverage.scanned = 1
+    if opt.handle { result.input_hash = short_hash(src) }
     if blood { mark_rules(mut result, "blood") }
     if enabled(cfg, "secrets") { mark_rule(mut result, "HARDCODED_SECRET"); mark_rule(mut result, "SECRET_REFERENCE") }
     let shell = shell_path(path) || starts_with_any(src, ["#!/bin/sh", "#!/bin/bash", "#!/usr/bin/env bash"])
@@ -278,11 +287,18 @@ priv fn check_repo(opt: Options, cfg: Config, policy: str) -> Report
     if !paths.is_empty() { mark_rule(mut out, "UNSAFE_INPUT") }
     let facts = if enabled(cfg, "docs") { doc_facts(opt.repo) } else { DocFacts {} }
     let at: u64 = 0
+    let hints = index_hints(opt.repo)
     while at < paths.len() {
-        let end = std.num.min(at + 16, paths.len())
+        let end = batch_end(paths, at, hints)
         let parts = std.tasks.par_map(paths[at..end], { path => try check_path(opt, cfg, path, policy, facts) })
+        let index = at
         for result in move parts {
             let .Ok(part) = move result else { fail refuse() }
+            if opt.handle {
+                out.input_hash.push(short_hash(paths[index]))
+                out.input_hash.push(part.input_hash)
+                index += 1
+            }
             out.coverage.scanned += part.coverage.scanned
             if part.coverage.scanned == 0 { out.coverage.omitted += 1 }
             for rule in part.rule_coverage {
@@ -295,6 +311,7 @@ priv fn check_repo(opt: Options, cfg: Config, policy: str) -> Report
         }
         at = end
     }
+    if opt.handle { out.input_hash = short_hash(out.input_hash) }
     finish_scope(mut out)
     compiler_lint(opt, cfg, mut out)?
     out

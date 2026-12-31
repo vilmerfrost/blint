@@ -286,7 +286,8 @@ priv fn torture() -> u8 needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, std
         "frontend bindings", "command arguments", "automatic base", "subdirectory review",
         "CLI diagnostics", "lossy stdin and recursive exclusions", "sorted glob cursor", "Blood scopes",
         "index parity and parallel order", "atomic fixes and refusals", "bounded stdout and cursors",
-        "exit-zero compiler advice", "docs and changed links", "scope coverage", "line receipts"]
+        "exit-zero compiler advice", "docs and changed links", "scope coverage", "line receipts",
+        "review packs and handles", "route freshness", "vacuous preconditions and cold check"]
     let passed: u64 = 0
     for i in 0..names.len() {
         let ok = match i {
@@ -300,7 +301,8 @@ priv fn torture() -> u8 needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, std
             27 => frontend_bindings()?, 28 => command_arguments(), 29 => branch_review()?,
             30 => subdir_review()?, 31 => cli_diagnostics()?, 32 => lossy_patch_and_walk()?,
             33 => cursor_parity(), 34 => blood_examples()?, 35 => parallel_index()?, 36 => fix_examples()?,
-            37 => bounded_output()?, 38 => compiler_case()?, 39 => docs_case()?, 40 => scope_case()?, _ => receipt_case()?,
+            37 => bounded_output()?, 38 => compiler_case()?, 39 => docs_case()?, 40 => scope_case()?, 41 => receipt_case()?,
+            42 => review_packs_case()?, 43 => route_case(), _ => timed_preconditions()?,
         }
         if ok { passed += 1 }
         let status = if ok { "PASS" } else { "FAIL" }

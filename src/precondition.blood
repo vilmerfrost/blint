@@ -1,0 +1,131 @@
+namespace blint
+
+priv fn assertion_start(ts: [JsTok], i: u64) -> bool {
+    if ts[i].kind != JTK_IDENT { return false }
+    if is_one(ts[i].text, ["assert", "assert_eq", "assert_ne", "expect", "requireThat"]) { return true }
+    i > 0 && token_at(ts, i-1, ".") && ts[i].text.starts_with("assert") && token_at(ts, i+1, "(")
+}
+
+priv fn tautology(ts: [JsTok], ends: [u64], i: u64, end: u64) -> bool {
+    if i+1 >= end { return false }
+    let word = ts[i].text
+    if word == "expect" && i+8 < end && token_at(ts, i+1, "(") && ts[i+2].kind == JTK_IDENT &&
+       sequence(ts, i+3, [")","."]) && is_one(ts[i+5].text, ["toBe","toEqual","toStrictEqual"]) &&
+       token_at(ts, i+6, "(") && token_at(ts, i+7, ts[i+2].text) && token_at(ts, i+8, ")") { return true }
+    if word == "assert_eq" && i+5 < end && token_at(ts, i+1, "(") && ts[i+2].kind == JTK_IDENT &&
+       token_at(ts, i+3, ",") && token_at(ts, i+4, ts[i+2].text) && token_at(ts, i+5, ")") { return true }
+    if word != "assert" { return false }
+    let a = i+1
+    let stop = end
+    if token_at(ts, a, "(") && ends[a] < end {
+        let next = ends[a]+1
+        if next < end && !token_at(ts, next, ";") && ts[next].line == ts[ends[a]].line { return false }
+        stop = ends[a]
+        a += 1
+    }
+    if a >= stop || ts[a].kind != JTK_IDENT { return false }
+    let last = a
+    if a+2 < stop && (token_at(ts, a+1, "==") || token_at(ts, a+1, "===")) && token_at(ts, a+2, ts[a].text) {
+        last += 2
+    } else if !is_one(ts[a].text, ["True","true"]) { return false }
+    last+1 == stop || token_at(ts, last+1, ";") || token_at(ts, last+1, ",") || token_at(ts, last+1, "}") ||
+        ts[last+1].line > ts[last].line
+}
+
+priv fn conditional_body(ts: [JsTok], ends: [u64], i: u64, end: u64, py: bool) -> Option<(u64,u64)> {
+    if py { return py_suite(ts, ends, i+1) }
+    let j = i+1
+    if token_at(ts, j, "(") { j = ends[j]+1 }
+    else {
+        while j < end && !token_at(ts, j, "{") && !token_at(ts, j, ";") { j += 1 }
+    }
+    if j >= end { return .None }
+    if token_at(ts, j, "{") && ends[j] < end { return .Some((j+1,ends[j])) }
+    let first = j
+    while j < end && !token_at(ts, j, ";") && !token_at(ts, j, "else") && ts[j].line == ts[first].line { j += 1 }
+    .Some((first,j))
+}
+
+// A literal list with an item cannot skip every iteration. Keep empty
+// lists, comprehensions and spreads eligible for the diagnostic.
+priv fn guaranteed_branch(ts: [JsTok], ends: [u64], i: u64, body: u64) -> bool {
+    if token_at(ts, i, "if") {
+        let j = if token_at(ts, i+1, "(") { i+2 } else { i+1 }
+        return j+1 < ts.len() && ts[j].kind == JTK_IDENT && is_one(ts[j].text, ["True","true"]) &&
+            (token_at(ts, j+1, ":") || token_at(ts, j+1, "{") || token_at(ts, j+1, ")"))
+    }
+    for j in i+1..body {
+        if !(token_at(ts,j,"in") || token_at(ts,j,"of")) || !token_at(ts,j+1,"[") { continue }
+        let close = ends[j+1]
+        if close >= body || close == j+2 || token_at(ts,j+2,"*") || token_at(ts,j+2,".") { return false }
+        for k in j+2..close { if token_at(ts,k,"for") { return false } }
+        return token_at(ts,close+1,":") || token_at(ts,close+1,"{") || token_at(ts,close+1,")")
+    }
+    false
+}
+
+// A conditional-only test can finish without checking anything. Restrict
+// this diagnosis to tests with no independent, unconditional assertion.
+priv fn test_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], start: u64, end: u64, mut out: Report) {
+    let py = python_path(path)
+    let checked = false
+    let condition = end
+    let i = start
+    while i < end {
+        if ts[i].kind != JTK_IDENT { i += 1; continue }
+        let word = ts[i].text
+        if !py && is_one(word, ["const","let","var"]) {
+            let last = js_helper_end(ts, ends, i, end)
+            if last > i { i = last; continue }
+        }
+        if is_one(word, ["def","function"]) {
+            if py {
+                if py_suite(ts, ends, i+1) is .Some(pair) { i = std.num.max(i+1, pair.1); continue }
+            } else {
+                let last = js_helper_end(ts, ends, i, end)
+                if last > i { i = last; continue }
+            }
+        }
+        if is_one(word, ["if","for","while"]) {
+            if conditional_body(ts, ends, i, end, py) is .Some(pair) {
+                let (a,b) = pair
+                if b > end { return }
+                let next = b
+                if token_at(ts, next, "}") || token_at(ts, next, ";") { next += 1 }
+                let alternative = token_at(ts, next, "else") || token_at(ts, next, "elif") || guaranteed_branch(ts, ends, i, a)
+                for j in a..b {
+                    if !assertion_start(ts, j) { continue }
+                    if tautology(ts, ends, j, b) { vacuous(cfg, path, ts[j], "Assertion compares a value with itself or checks a constant", mut out) }
+                    if !alternative && condition == end && word != "while" { condition = i }
+                }
+                if alternative { checked = true }
+                i = std.num.max(i+1, b)
+                continue
+            }
+        }
+        if !checked && (word == "return" || py && sequence(ts, i, ["pytest",".","skip","("])) {
+            if word == "return" && i+1 < end && ts[i+1].line == ts[i].line && !token_at(ts, i+1, ";") &&
+               !token_at(ts, i+1, "None") && !token_at(ts, i+1, "null") && !token_at(ts, i+1, "undefined") {
+                // A returned assertion or promise can perform the check.
+                i += 1
+                continue
+            }
+            vacuous(cfg, path, ts[i], "Test exits unconditionally before checking a result", mut out)
+            return
+        }
+        if assertion_start(ts, i) {
+            checked = true
+            if tautology(ts, ends, i, end) { vacuous(cfg, path, ts[i], "Assertion compares a value with itself or checks a constant", mut out) }
+        }
+        i += 1
+    }
+    if !checked && condition != end {
+        let reason = if ts[condition].text == "for" { "Loop may check zero items. Assert a nonempty collection first." }
+            else { "All checks depend on a condition that may be false." }
+        vacuous(cfg, path, ts[condition], reason, mut out)
+    }
+}
+
+priv fn vacuous(cfg: Config, path: str, t: JsTok, reason: str, mut out: Report) {
+    emit(mut out, cfg, path, t.line.to_u64(), "VACUOUS_PRECONDITION_ASSERT", ("HIGH",reason.clone()), reason, "")
+}
