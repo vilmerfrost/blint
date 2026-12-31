@@ -4090,6 +4090,199 @@ console.info(count, typeof s);
     true
 }
 
+priv fn stress10_console_destructure_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    let repro = "const seen = [];\nconst { console: sink } = globalThis;\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n"
+    for p in ["src/client.js", "src/client.ts"] {
+        let r = Report {}
+        check_source(ts_cfg, p, repro, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, p, repro) != repro { return false }
+    }
+    for keep in [
+        "const seen: string[] = [];\nconst { console: sink } = globalThis;\nsink.log = (s: string) => seen.push(s);\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n",
+        "const seen = [];\n{\n  const { console } = globalThis;\n  console.log = s => seen.push(s);\n}\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n",
+        "const seen = [];\nconst { console: sink }: { console: Console } = globalThis;\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nlet sink: any;\n({ console: sink } = globalThis);\nsink.log = (s: string) => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst { \"console\": sink } = globalThis;\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst { 'console': sink } = globalThis;\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst { [\"console\"]: sink } = globalThis;\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst { ['console']: sink } = globalThis;\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nglobalThis[\"console\"].log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst g = globalThis;\ng[\"console\"].log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst g = globalThis;\ng.console.log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst g = globalThis;\nconst sink = g.console;\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\n",
+        "const { log } = console;\nconsole.log(\"event\");\nconsole.info(typeof log);\n",
+        "const seen = [];\nconst k = \"console\";\n(globalThis as any)[k].log = (s: string) => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\n(Reflect.get(globalThis, \"console\") as any).log = (s: string) => seen.push(s);\nconsole.log(\"event\");\n",
+        "const seen = [];\nfunction patch({ console: sink } = globalThis) {\n  sink.log = s => seen.push(s);\n}\npatch();\nconsole.log(\"event\");\n",
+        "const seen = [];\nfor (const { console: sink } of [globalThis]) {\n  sink.log = s => seen.push(s);\n}\nconsole.log(\"event\");\n",
+        "const seen = [];\nconst { a: { console: sink } } = { a: globalThis };\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/alias_console.ts", keep, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/alias_console.ts", keep) != keep { return false }
+    }
+    // Positive controls: unmutated console.log still autofixes cleanly.
+    for (src, exp) in [
+        ("console.log(\"debug\");\nexport const x = 1;\n", "export const x = 1;\n"),
+        ("export const orig = console.log;\nconsole.log(\"debug\");\n", "export const orig = console.log;\n"),
+        ("const obj = { console: custom };\nconsole.log(\"debug\");\n", "const obj = { console: custom };\n"),
+    ] {
+        if fix_ts(ts_cfg, "src/clean.ts", src) != exp { return false }
+    }
+    true
+}
+
+priv fn stress10_jsx_factory_gating_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // Bonus Q2: files without actual JSX syntax must flag unused `h`, `Fragment`, `React`, and `@jsx` imports.
+    for (p, src, sym) in [
+        ("src/page.tsx", "import { h } from \"./model\";\nexport const x = 1;\n", "h"),
+        ("src/page.jsx", "import { h } from \"./model\";\nexport const x = 1;\n", "h"),
+        ("src/react_unused.tsx", "import React from \"react\";\nexport const x = 1;\n", "React"),
+        ("src/frag_unused.tsx", "import { Fragment } from \"react\";\nexport const x = 1;\n", "Fragment"),
+        ("src/pragma_no_jsx.tsx", "/** @jsx h */\nimport { h } from \"./model\";\nexport const x = 1;\n", "h"),
+        ("src/cmp_no_jsx.tsx", "import { h } from \"./model\";\nexport const ok = (a: number, b: number) => a < b && b > 0;\nexport type Box<T> = { v: T };\n", "h"),
+        ("src/str_no_jsx.tsx", "import { h } from \"./model\";\n// <div />\nexport const s = \"<App />\";\n", "h"),
+        ("src/type_factory.tsx", "import type { h } from \"./model\";\nexport const el = <div />;\n", "h"),
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, p, src, mut r)
+        let matched = for f in r.findings {
+            if f.rule == "TS_UNUSED_IMPORT" && f.symbol == sym { break true }
+        } else { false }
+        if !matched { return false }
+    }
+    // Positive controls: files with actual JSX syntax keep their implicit and pragma factory imports.
+    for (p, keep) in [
+        ("src/el_self.tsx", "import { h } from \"./jsx\";\nexport const el = <div />;\n"),
+        ("src/el_comp.tsx", "import { h } from \"./jsx\";\nexport const el = <App />;\n"),
+        ("src/el_pair.tsx", "import React from \"react\";\nexport const el = <div>hi</div>;\n"),
+        ("src/el_frag.tsx", "import { h, Fragment } from \"./jsx\";\nexport const el = <>hi</>;\n"),
+        ("src/el_jsx.jsx", "import { h } from \"./jsx\";\nexport const el = <Card />;\n"),
+        ("src/el_tpl.tsx", r#"import { h } from "./jsx";
+export const s = `${String(<div />)}`;
+"#),
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, p, keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, p, keep) != keep { return false }
+    }
+    true
+}
+
+priv fn stress10_check_fix_conflict_unit() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+{
+    let bad_cases: Vec<Vec<str>> = [
+        ["check", "--check", "--fix", "--json"],
+        ["check", "--fix", "--check", "--json"],
+        ["check", "--check", "--fix", "--dry-run"],
+        ["check", "--fix", "--dry-run", "--check"],
+    ]
+    for bad in bad_cases {
+        let err_why = try { let _ = options(bad)?; "" } catch { NoAnswer { why } => why }
+        if err_why.is_empty() || !err_why.contains("--check") || !err_why.contains("--fix") { return false }
+        provide { std.sys.Stdio.Capture } {
+            let total = std.sync.Atomic.new(0u64)
+            let code = run_counted(bad, total)
+            let out_s = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let err_s = std.sys.Stdio.Capture.stderr_text() ?? ""
+            if code != 2 || !out_s.is_empty() || !err_s.contains("--check") || !err_s.contains("--fix") {
+                return false
+            }
+        }
+    }
+    // Valid non-contradictory combinations still parse cleanly.
+    let ok1 = try options(["check", "--check", "--json"])
+    let ok2 = try options(["check", "--fix", "--dry-run", "--json"])
+    ok1 is .Ok(_) && ok2 is .Ok(_)
+}
+
+priv fn stress10_cold_stress10_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    if !stress10_console_destructure_unit() || !stress10_jsx_factory_gating_unit() ||
+       !stress10_check_fix_conflict_unit() {
+        return false
+    }
+    let tmp = std.r#test.TempDir.with_prefix("blint-s10-live")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let client_js = "const seen = [];\nconst { console: sink } = globalThis;\nsink.log = s => seen.push(s);\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n"
+    let client_ts = "const seen: string[] = [];\nconst { console: sink } = globalThis;\nsink.log = (s: string) => seen.push(s);\nconsole.log(\"event\");\nconsole.info(JSON.stringify(seen));\n"
+    let clean_ts = "export const keep = 1;\nconsole.log(\"debug\");\n"
+    let model_ts = "export function h(tag: unknown) { return tag; }\nexport function Card() { return \"ok\"; }\n"
+    let page_tsx = "import { h } from \"./model.js\";\nexport const x = 1;\n"
+    let jsx_live_tsx = "import { h, Card } from \"./model.js\";\nexport const el = <Card />;\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("client.js", client_js.clone()),
+        ("client.ts", client_ts.clone()),
+        ("clean.ts", clean_ts),
+        ("model.ts", model_ts),
+        ("page.tsx", move page_tsx),
+        ("jsx_live.tsx", jsx_live_tsx.clone()),
+    ])?
+    let .Some(before_js) = run_cmd_stdout(root, "node", ["./client.js"]) else { return false }
+    if before_js.trim() != "[\"event\"]" { return false }
+
+    // Run `blint fix --pack ts`: client.js & client.ts stay untouched, clean.ts drops console.log("debug").
+    provide { std.sys.Stdio.Capture } {
+        let _ = run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])?
+    }
+    if (pinned(root, "client.js", 4096) ?? "") != client_js { return false }
+    if (pinned(root, "client.ts", 4096) ?? "") != client_ts { return false }
+    if (pinned(root, "clean.ts", 4096) ?? "") != "export const keep = 1;\n" { return false }
+    if (pinned(root, "jsx_live.tsx", 4096) ?? "") != jsx_live_tsx { return false }
+
+    let .Some(after_js) = run_cmd_stdout(root, "node", ["./client.js"]) else { return false }
+    if after_js.trim() != "[\"event\"]" { return false }
+
+    // `blint check --pack ts` flags `h` in `page.tsx` and stays clean on `jsx_live.tsx`.
+    provide { std.sys.Stdio.Capture } {
+        let rc = run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])?
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if rc != 1 || !raw.contains("page.tsx") || !raw.contains("TS_UNUSED_IMPORT") || raw.contains("jsx_live.tsx") {
+            return false
+        }
+    }
+
+    if has_tsc_on_path() {
+        let .Some(_) = run_cmd_stdout(root, "tsc", [
+            "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+            "--target", "ES2022", "--outDir", "dist", "client.ts",
+        ]) else { return false }
+        let .Some(ts_out) = run_cmd_stdout(root, "node", ["./dist/client.js"]) else { return false }
+        if ts_out.trim() != "[\"event\"]" { return false }
+
+        // Confirm TS compiler agrees: `page.tsx` fails with TS6133 while `jsx_live.tsx` compiles cleanly.
+        let bad_tsc = std.sys.command("tsc")
+        bad_tsc.cwd = root.clone()
+        bad_tsc.args = [
+            "--strict", "--noEmit", "--noUnusedLocals", "--jsx", "react", "--jsxFactory", "h",
+            "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
+            "model.ts", "page.tsx",
+        ]
+        bad_tsc.timeout_ns = 30000000000
+        let page_ts_err = try { let _ = std.sys.Process.run(bad_tsc)?; "" } catch {
+            std.sys.Nonzero { output } => "${output.stdout}\n${output.stderr}",
+            std.sys.IoError { .. } => return false,
+        }
+        if !page_ts_err.contains("TS6133") { return false }
+
+        let .Some(_) = run_cmd_stdout(root, "tsc", [
+            "--strict", "--noEmit", "--noUnusedLocals", "--jsx", "react", "--jsxFactory", "h",
+            "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
+            "model.ts", "jsx_live.tsx",
+        ]) else { return false }
+    }
+    true
+}
+
 priv fn sota_cold_stress6_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
@@ -4100,7 +4293,7 @@ priv fn sota_cold_stress6_regressions() -> bool
         stress7_jsx_eval_directive_autofix()? && stress7_binding_aware_unused_imports() &&
         stress7_py_comp_utf8_and_lexer_edges()? && stress7_astra_autofix_guard_regressions()? &&
         stress7_astra_recheck12_regressions()? && stress8_cold_stress8_regressions()? &&
-        stress9_cold_stress9_regressions()?
+        stress9_cold_stress9_regressions()? && stress10_cold_stress10_regressions()?
 }
 
 priv fn sota_cold_stress5_regressions() -> bool
@@ -4454,6 +4647,18 @@ test "Astra QA Audit P1: shadowed namespace parameter/local suppresses PR_DANGLI
 test "Astra QA Audit: live blint check/fix, tsc, and node parity for all 4 regressions" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress9_qa_audit_live_regressions()? }
 }
-test "Cold Stress Test #6, #7, #8 & #9: combined regression suite" {
+test "Cold Stress Test #10 P0: destructured and computed console aliasing guards autofix" {
+    assert stress10_console_destructure_unit()
+}
+test "Cold Stress Test #10 Q2: implicit JSX factory exemption requires actual JSX syntax" {
+    assert stress10_jsx_factory_gating_unit()
+}
+test "Cold Stress Test #10 Q5: contradictory --check and --fix flags exit 2 in either order" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress10_check_fix_conflict_unit() }
+}
+test "Cold Stress Test #10: combined live blint check/fix, tsc, and node regressions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress10_cold_stress10_regressions()? }
+}
+test "Cold Stress Test #6, #7, #8, #9 & #10: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }
 }

@@ -170,7 +170,7 @@ priv fn collect_raw_js_idents(raw: [u8], mut used: Set<str>) {
 // Collect all JS/TS identifiers referenced inside `${...}` interpolations
 // of backtick template literals (including arbitrarily nested templates).
 // Returns true if a direct `eval(...)` call occurs inside any template expression.
-priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, src: [u8], ts: [JsTok], import_mask: [bool], outer_type_mask: [bool], shadows: Map<str, Vec<(u64, u64)>>, mut used: Set<str>, mut type_used: Set<str>) -> bool {
+priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, src: [u8], ts: [JsTok], import_mask: [bool], outer_type_mask: [bool], shadows: Map<str, Vec<(u64, u64)>>, mut used: Set<str>, mut type_used: Set<str>) -> (bool, bool) {
     let queue: Vec<(str, u64, bool)> = []
     for idx in 0..ts.len() {
         if idx < import_mask.len() && import_mask[idx] { continue }
@@ -182,6 +182,7 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
         }
     }
     let has_eval = false
+    let has_jsx = false
     let has_shadows = !shadows.is_empty()
     while !queue.is_empty() {
         let (tpl, tok_idx, in_type_tpl) = queue.pop() ?? ("", 0u64, false)
@@ -200,6 +201,7 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
                 let has_eval_ident = false
                 let has_shadowed_ident = false
                 if !in_type_tpl {
+                    if ts_has_jsx_syntax(ets) { has_jsx = true }
                     for et in ets {
                         if et.kind == JTK_IDENT {
                             if et.text == "eval" { has_eval_ident = true }
@@ -257,7 +259,7 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
             p += 1
         }
     }
-    has_eval
+    (has_eval, has_jsx)
 }
 
 priv fn collect_style_vbind_idents(raw: [u8], mut used: Set<str>) {
@@ -2125,7 +2127,7 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
     let used = Set.new<str>()
     let type_used = Set.new<str>()
     let (has_eval_tok, shadows, type_mask) = ts_collect_import_uses(is_ts, jsx, has_type_imp, ts, ends, import_mask, val_imp_names, mut used, mut type_used)
-    let has_eval_tpl = collect_template_idents(is_ts, jsx, has_type_imp, src, ts, import_mask, type_mask, shadows, mut used, mut type_used)
+    let (has_eval_tpl, has_jsx_tpl) = collect_template_idents(is_ts, jsx, has_type_imp, src, ts, import_mask, type_mask, shadows, mut used, mut type_used)
     let has_direct_eval = has_eval_tok || has_eval_tpl
     let jsdoc_used = Set.new<str>()
     collect_jsdoc_type_idents(src, comments, mut jsdoc_used)
@@ -2133,7 +2135,8 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
         used.insert(jid.clone())
         type_used.insert(jid.clone())
     }
-    if jsx || ts_has_jsx_syntax(ts) {
+    let has_jsx = has_jsx_tpl || ts_has_jsx_syntax(ts)
+    if has_jsx {
         collect_jsx_pragma_idents(src, comments, mut used)
     }
     if !vue_template.is_empty() && vue_template.contains("\\u") {
@@ -2142,7 +2145,7 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
     for imp in imports {
         if imp.name.starts_with("_") { continue }
         if has_direct_eval && !imp.is_type { continue }
-        if jsx && is_one(imp.name, ["React", "h", "Fragment"]) { continue }
+        if jsx && has_jsx && !imp.is_type && is_one(imp.name, ["React", "h", "Fragment"]) { continue }
         let is_used = if is_ts && imp.is_type { type_used.contains(imp.name) } else { used.contains(imp.name) }
         if is_used || extra_used.contains(imp.name) { continue }
         if !vue_template.is_empty() {
@@ -2205,7 +2208,7 @@ priv fn ts_collect_script_idents(src: [u8], start_line: u32, mut used: Set<str>)
         if !import_mask[idx] && ts[idx].kind == JTK_IDENT { used.insert(ts[idx].text.clone()) }
     }
     let unused_type_set = Set.new<str>()
-    let _ = collect_template_idents(false, false, false, src, ts, import_mask, [], Map.new(), mut used, mut unused_type_set)
+    let (_, _) = collect_template_idents(false, false, false, src, ts, import_mask, [], Map.new(), mut used, mut unused_type_set)
     collect_jsdoc_type_idents(src, comments, mut used)
 }
 

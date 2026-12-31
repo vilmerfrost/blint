@@ -137,6 +137,9 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
         }
         i += 2
     }
+    if seen.contains("--check") && seen.contains("--fix") {
+        fail NoAnswer { why: "choose either --fix or --check, not both" }
+    }
     if seen.contains("--dry-run") && !opt.fix { fail NoAnswer { why: "--dry-run requires --fix" } }
     if args[0] == "review" && opt.fix && !opt.diff.is_empty() { fail NoAnswer { why: "--fix requires a Git review (cannot combine with --diff)" } }
     if seen.contains("--json") && seen.contains("--format") { fail NoAnswer { why: "choose --json or --format" } }
