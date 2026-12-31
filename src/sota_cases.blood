@@ -941,6 +941,240 @@ priv fn sota_side_effect_and_key_precision() -> bool
     side_effect_import_fix_cases()? && key_reference_and_python_polish_cases()
 }
 
+// Torture #54: Lockfile SRI hashes & benign UI/storage keys, TS/JS non-empty literal
+// loops (`as const` / `satisfies`), and Python clock-helper & vacuous-assertion precision.
+priv fn lockfile_and_ui_key_secret_cases() -> bool fails { NoAnswer } {
+    let sec_cfg = Config { packs: ["secrets"] }
+    let sri512 = "sha512-CXvKMFvM80ihI7Vox9jb+kQjnyjESQNPM+vB7U0Zz6TWuZA+Z/FL0QPMH300h33qJtIx+REeBhXqWOPW48TcAQ=="
+    let sri256 = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+    let sri384 = "sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC"
+    let b3 = "blake3:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    let goh1 = "h1:qehxGkRj55h/ff8EMaJ+cYhyaKlHIxqYDn682wQD7RNp9UujOQsHog2uS0r2vzr4pW="
+
+    // 1a. Lockfile SRI & cryptographic digest hashes must produce 0 FPs across lockfile formats.
+    for (path, line) in [
+        ("web/package-lock.json", "      \"integrity\": \"$sri512\","),
+        ("pnpm-lock.yaml", "    resolution: {integrity: $sri512}"),
+        ("yarn.lock", "  integrity $sri384"),
+        ("flake.lock", "        \"narHash\": \"$sri256\""),
+        ("package.lock", "hash = \"$b3\""),
+        ("go.sum", "example.invalid/mod v1.0.0 $goh1"),
+        ("Cargo.lock", "checksum = \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\""),
+    ] {
+        let r = Report {}
+        check_source(sec_cfg, path, line, mut r)
+        if !r.findings.is_empty() { return false }
+        if !fixture(path, "", line)?.findings.is_empty() { return false }
+    }
+
+    // 1b. Actual credentials leaked into a lockfile MUST still fire CRITICAL!
+    let gh_pfx = "ghp_"
+    let sk_pfx = "sk_live_"
+    let cred_url = "https://user"
+    let cred_rest = ":demoPass123@registry.example.invalid/pkg.tgz"
+    let tok_part = "Demo0123Sample4567"
+    let tok_body = "$tok_part$tok_part"
+    for (path, line) in [
+        ("web/package-lock.json", "      \"resolved\": \"$cred_url$cred_rest\","),
+        ("web/package-lock.json", "      \"token\": \"$gh_pfx$tok_body\","),
+        ("pnpm-lock.yaml", "    token: $sk_pfx$tok_body"),
+    ] {
+        let r = Report {}
+        check_source(sec_cfg, path, line, mut r)
+        if !contains_rule(r, "HARDCODED_SECRET") { return false }
+        if !contains_rule(fixture(path, "", line)?, "SECRET_IN_DIFF") { return false }
+    }
+
+    // 1c. Benign UI, storage, cache, query, i18n, and Vue injection keys must produce 0 FPs.
+    for (path, line) in [
+        ("src/Sidebar.vue", "const storageKey = 'app.sidebar.collapsed';"),
+        ("src/sidebarCache.ts", "export const sidebarBadgeStorageKey = 'app.sidebar.badges';"),
+        ("src/keys.ts", "const STORAGE_KEY = 'ui:sidebar:collapsed';"),
+        ("src/keys.ts", "const CACHE_KEY = 'app:cache:items';"),
+        ("src/keys.ts", "const SESSION_STORAGE_KEY = 'app:session:tab';"),
+        ("src/keys.ts", "const LOCAL_STORAGE_KEY = 'app:local:prefs';"),
+        ("src/keys.ts", "const BADGE_KEY = 'ui:badge:count';"),
+        ("src/keys.ts", "const QUERY_KEY = 'queries:catalog:list';"),
+        ("src/keys.ts", "const PREF_KEY = 'prefs:density';"),
+        ("src/keys.ts", "const STATE_KEY = 'state:filters';"),
+        ("src/keys.ts", "const TAB_KEY = 'tabs:active';"),
+        ("src/keys.ts", "const ROUTE_KEY = 'route:overview';"),
+        ("src/keys.ts", "const SORT_KEY = 'table:sort:name';"),
+        ("src/keys.ts", "const FILTER_KEY = 'table:filter:status';"),
+        ("src/keys.ts", "const I18N_KEY = 'messages.nav.home';"),
+        ("src/keys.ts", "const INJECTION_KEY = 'vue:provide:theme';"),
+        ("src/keys.ts", "const COLUMN_KEY = 'grid:col:title';"),
+        ("src/keys.ts", "const ROW_KEY = 'grid:row:id';"),
+        (".github/workflows/ci.yml", "    secrets: inherit"),
+        ("src/client.py", "headers = {'Authorization': f'Bearer {api_key}'}"),
+        ("src/client.ts", "const h = { Authorization: `Bearer $${getApiKey()}` };"),
+        ("src/View.vue", "const st = ok ? 'pass' : 'unchecked';"),
+    ] {
+        let r = Report {}
+        check_source(sec_cfg, path, line, mut r)
+        if !r.findings.is_empty() { return false }
+    }
+
+    // 1d. Real hardcoded secrets MUST still fire CRITICAL (even when assigned to a benign key name if token-shaped).
+    let marker = "demo-secret-val-9876"
+    for (path, line) in [
+        ("src/keys.ts", "const API_SECRET = '$sk_pfx$tok_body';"),
+        ("src/keys.ts", "const API_KEY = '$marker';"),
+        ("src/keys.ts", "const SECRET_KEY = '$marker';"),
+        ("src/keys.ts", "const PASSWORD = '$marker';"),
+        ("src/keys.ts", "const SESSION_KEY = '$marker';"),
+        ("src/keys.ts", "const STORAGE_SECRET_KEY = '$marker';"),
+        ("src/keys.ts", "const STORAGE_KEY = '$gh_pfx$tok_body';"),
+    ] {
+        let r = Report {}
+        check_source(sec_cfg, path, line, mut r)
+        if !contains_rule(r, "HARDCODED_SECRET") { return false }
+        if !contains_rule(fixture(path, "", line)?, "SECRET_IN_DIFF") { return false }
+    }
+    true
+}
+
+priv fn ts_loop_and_python_clock_precision_cases() -> bool {
+    // 2. Non-empty literal array loops in TS/JS tests (plain, `as const`, `satisfies`, callback return).
+    let ts_clean: Vec<(str, str)> = [
+        ("note.test.ts", "it('plain', () => { for (const x of ['a', 'b']) { expect(x).toBeTruthy(); } });"),
+        ("note.test.ts", "it('as const', () => { for (const density of ['full', 'compact'] as const) { expect(density).toContain('o'); } });"),
+        ("note.test.ts", "it('satisfies', () => { for (const x of ['a', 'b'] satisfies readonly string[]) { expect(x).toBeTruthy(); } });"),
+        ("note.test.ts", "it('const local', () => { const modes = ['a', 'b'] as const; for (const m of modes) { expect(m).toBeTruthy(); } });"),
+        ("note.test.ts", "it('cb return', () => { const w = render(cfg, (url) => { if (!url) return; return ok; }); expect(w).toBeTruthy(); });"),
+    ]
+    for (p, src) in ts_clean {
+        if !contract_hits(p, src).findings.is_empty() { return false }
+    }
+    for bad in [
+        "it('empty const', () => { for (const x of [] as const) { expect(x).toBeTruthy(); } });",
+        "it('unguarded const', () => { for (const x of rows as const) { expect(x).toBeTruthy(); } });",
+    ] {
+        let r = contract_hits("note.test.ts", bad)
+        if r.findings.len() != 1 || r.findings[0].rule != "VACUOUS_PRECONDITION_ASSERT" { return false }
+    }
+
+    // 3a. Python clock helpers (private/public/method), stopwatch duration, and logging timestamps are clean.
+    let py_cfg = Config { packs: ["python"] }
+    let py_clock_clean = r#"import datetime as dt
+import logging
+import time
+from datetime import datetime, timezone
+
+def _now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+def now():
+    return datetime.now(timezone.utc)
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+def _utcnow():
+    return datetime.utcnow()
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+def _monotonic():
+    return time.monotonic()
+
+def _today():
+    return dt.date.today()
+
+class ClockBox:
+    def _now(self):
+        return datetime.now(timezone.utc)
+
+def handle_req(fn):
+    started = time.monotonic()
+    res = fn()
+    elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+    logging.info('handled at %s in %s ms', datetime.now(timezone.utc).isoformat(), elapsed_ms)
+    return res
+
+def run_batch(fn):
+    batch_start, items = time.monotonic(), []
+    items.append(fn())
+    took = time.monotonic() - batch_start
+    return items, took
+"#
+    let pcr = Report {}
+    check_source(py_cfg, "lib/clock_helpers.py", py_clock_clean, mut pcr)
+    if contains_rule(pcr, "PY_DIRECT_CLOCK") { return false }
+
+    // Raw datetime.now() and comparison/returned time.monotonic() in business logic MUST still fire!
+    for bad_py in [
+        "from datetime import datetime, timezone\ndef compute_expiry():\n    return datetime.now(timezone.utc)\n",
+        "import time\ndef is_expired(expires_at):\n    return time.monotonic() > expires_at\n",
+        "import time\ndef check_window(limit):\n    start = time.monotonic()\n    return time.monotonic() - start < limit\n",
+    ] {
+        let br = Report {}
+        check_source(py_cfg, "lib/business.py", bad_py, mut br)
+        if !contains_rule(br, "PY_DIRECT_CLOCK") { return false }
+    }
+
+    // 3b. Python vacuous-assertion precision: ternary in `with`, bare assert helpers,
+    // same-file module/class non-empty constants, non-spread unpacks, and `+` literal concat.
+    let py_vac_clean = r#"CASES = ('alpha', 'beta')
+
+class Suite:
+    MODES = ['fast', 'safe']
+
+    def test_module_const(self):
+        for item in CASES:
+            assert item
+
+    def test_class_const(self):
+        for mode in self.MODES:
+            assert mode
+
+    def test_unpack_and_concat(self):
+        for x in (*extra, 'guaranteed'):
+            assert x
+        for y in extra + ('guaranteed',):
+            assert y
+
+    def test_dict_kw(self):
+        for k, v in dict(a=1, b=2).items():
+            assert v > 0
+
+    def test_ternary_in_with(self):
+        with patch(val=1 if flag else 2):
+            assert check()
+
+    def test_bare_assert_helper(self):
+        if flag:
+            assert a == 1
+        assert_valid(result)
+"#
+    let pvr = Report {}
+    check_source(py_cfg, "tests/test_precision.py", py_vac_clean, mut pvr)
+    if contains_rule(pvr, "VACUOUS_PRECONDITION_ASSERT") { return false }
+
+    // Genuine vacuous loops/conditions in Python tests MUST still fire!
+    for bad_vac in [
+        "def test_unguarded():\n    for x in rows:\n        assert x\n",
+        "def test_only_spread():\n    for x in (*rows,):\n        assert x\n",
+        "def test_cond_only():\n    if ready:\n        assert x\n",
+    ] {
+        let bvr = Report {}
+        check_source(py_cfg, "tests/test_bad.py", bad_vac, mut bvr)
+        if !contains_rule(bvr, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+    true
+}
+
+priv fn sota_secrets_loop_clock_precision() -> bool fails { NoAnswer } {
+    lockfile_and_ui_key_secret_cases()? && ts_loop_and_python_clock_precision_cases()
+}
+
 // Torture #51: Independent QA audit regression suite (all items).
 priv fn sota_qa_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
@@ -979,4 +1213,7 @@ test "Real-repo regressions (template/Vue unused imports, fix --pack vue, CLI lo
 }
 test "Side-effect-safe unused imports, .key property access precision, and Python error/clock polish" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_side_effect_and_key_precision()? }
+}
+test "Lockfile SRI hashes, benign UI/storage keys, TS literal array loops, and Python clock/assertion precision" {
+    assert sota_secrets_loop_clock_precision()?
 }

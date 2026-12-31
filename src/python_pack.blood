@@ -14,7 +14,38 @@ priv fn py_cli_entrypoint(path: str) -> bool {
         lo.starts_with("scripts/") || lo.contains("/scripts/") ||
         lo.starts_with("ci/") || lo.contains("/ci/") ||
         lo.starts_with("bin/") || lo.contains("/bin/") ||
-        lo.starts_with("tools/") || lo.contains("/tools/")
+        lo.starts_with("tools/") || lo.contains("/tools/") ||
+        lo.starts_with("hooks/") || lo.contains("/hooks/")
+}
+
+priv fn py_strip_leading_underscores(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '_' { i += 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn py_is_clock_helper(name: str) -> bool {
+    let lo = py_strip_leading_underscores(name.lower())
+    if lo.is_empty() { return false }
+    is_one(lo, [
+        "main", "now", "utc_now", "utcnow", "now_utc", "now_iso", "iso_now",
+        "now_ms", "now_s", "now_ns", "now_ts", "now_epoch", "now_str", "now_stamp",
+        "today", "monotonic", "monotonic_ns", "monotonic_s", "perf_counter",
+        "clock", "default_clock", "system_clock", "wall_clock",
+        "get_time", "get_now", "current_time", "current_timestamp",
+        "timestamp", "iso_timestamp", "utc_timestamp", "stamp",
+        "elapsed", "elapsed_ms", "elapsed_s", "time_now", "epoch_now", "unix_time"
+    ]) || lo.starts_with("now_") || lo.ends_with("_now") ||
+       lo.ends_with("_clock") || lo.ends_with("_timestamp") || lo.ends_with("_monotonic")
+}
+
+priv fn py_is_logging_fn(name: str) -> bool {
+    let lo = py_strip_leading_underscores(name.lower())
+    if lo.is_empty() { return false }
+    is_one(lo, ["log", "record", "audit", "trace", "emit_log", "write_log", "append_log",
+                "format_log", "log_event", "log_error", "log_warning", "log_info",
+                "record_metric", "record_event"]) ||
+        lo.starts_with("log_") || lo.ends_with("_log") || lo.starts_with("audit_")
 }
 
 priv fn py_eval_or_fixture_path(path: str) -> bool {
@@ -130,11 +161,118 @@ priv fn py_fn_has_clock_param(d: [u8], t: Ast, def_node: Node) -> bool {
                        pname.contains("today") || pname.contains("date") || pname.contains("monotonic") {
                         return true
                     }
+                    let has_default = pn.next != NIL && t.nodes[pn.next.to_u64()].role == R_DEFAULT
+                    if has_default && is_one(pname, [
+                        "ts", "at", "since", "until", "ended_at", "created_at", "started_at",
+                        "updated_at", "recorded_at", "checked_at", "measured_at"
+                    ]) {
+                        return true
+                    }
                 }
                 p = pn.next
             }
         }
         child = c.next
+    }
+    false
+}
+
+priv fn py_is_monotonic_call(d: [u8], t: Ast, call_id: u32) -> bool {
+    if call_id == NIL { return false }
+    let call = t.nodes[call_id.to_u64()]
+    if call.kind != N_CALL || call.first == NIL { return false }
+    let func = t.nodes[call.first.to_u64()]
+    if func.kind != N_ATTR || func.first == NIL { return false }
+    let attr = lossy(text_of(d, func))
+    let owner = t.nodes[func.first.to_u64()]
+    let owner_name = if owner.kind == N_NAME || owner.kind == N_ATTR { lossy(text_of(d, owner)) } else { "" }
+    owner_name == "time" && is_one(attr, ["monotonic", "perf_counter"])
+}
+
+priv fn py_in_compare_or_test(t: Ast, parent: [u32], node_id: u32) -> bool {
+    let cur = node_id
+    let steps: u64 = 0
+    while cur != NIL && steps < 24 {
+        let n = t.nodes[cur.to_u64()]
+        if n.kind == N_COMPARE || n.role == R_TEST { return true }
+        if n.kind == N_STMT && (n.op == S_DEF || n.op == S_ASYNCDEF || n.op == S_CLASS) { return false }
+        cur = parent[cur.to_u64()]
+        steps += 1
+    }
+    false
+}
+
+priv fn py_in_log_call(d: [u8], t: Ast, parent: [u32], node_id: u32) -> bool {
+    let cur = parent[node_id.to_u64()]
+    let steps: u64 = 0
+    while cur != NIL && steps < 12 {
+        let n = t.nodes[cur.to_u64()]
+        if n.kind == N_STMT { return false }
+        if n.kind == N_CALL && n.first != NIL {
+            let fn_node = t.nodes[n.first.to_u64()]
+            if fn_node.kind == N_NAME && is_one(lossy(text_of(d, fn_node)), ["print", "log"]) { return true }
+            if fn_node.kind == N_ATTR {
+                let m = lossy(text_of(d, fn_node)).lower()
+                let owner = if fn_node.first != NIL { lossy(text_of(d, t.nodes[fn_node.first.to_u64()])).lower() } else { "" }
+                if is_one(owner, ["log", "logger", "logging"]) ||
+                   is_one(m, ["debug", "info", "warning", "warn", "error", "critical", "exception", "log", "record", "say"]) {
+                    return true
+                }
+            }
+        }
+        cur = parent[cur.to_u64()]
+        steps += 1
+    }
+    false
+}
+
+priv fn py_is_elapsed_monotonic(d: [u8], t: Ast, parent: [u32], call_id: u32, scope: u64, elapsed_vars: Set<str>) -> bool {
+    let pid = parent[call_id.to_u64()]
+    if pid == NIL { return false }
+    let p = t.nodes[pid.to_u64()]
+    // `time.monotonic() - start` outside comparisons/branch tests is elapsed duration telemetry.
+    if p.kind == N_BINARY && p.key == O_MINUS && p.first == call_id && !py_in_compare_or_test(t, parent, pid) {
+        return true
+    }
+    // `start = time.monotonic()` when `start` is used in a non-comparison elapsed subtraction.
+    if p.kind == N_STMT && (p.op == S_ASSIGN || p.op == S_ANNASSIGN) && p.first != NIL {
+        let lhs = t.nodes[p.first.to_u64()]
+        if lhs.kind == N_NAME {
+            let vname = lossy(text_of(d, lhs))
+            if elapsed_vars.contains("$scope:$vname") { return true }
+        }
+    }
+    // Tuple unpack `started, other = time.monotonic(), ...` when the matching LHS var is an elapsed start.
+    if p.kind == N_TUPLE {
+        let gp_id = parent[pid.to_u64()]
+        if gp_id != NIL {
+            let gp = t.nodes[gp_id.to_u64()]
+            if gp.kind == N_STMT && gp.op == S_ASSIGN && gp.first != NIL && gp.first != pid {
+                let lhs = t.nodes[gp.first.to_u64()]
+                if lhs.kind == N_TUPLE {
+                    let rpos: u64 = 0
+                    let rcur = p.first
+                    let found = false
+                    while rcur != NIL {
+                        if rcur == call_id { found = true; break }
+                        rpos += 1
+                        rcur = t.nodes[rcur.to_u64()].next
+                    }
+                    if found {
+                        let lcur = lhs.first
+                        let lpos: u64 = 0
+                        while lcur != NIL && lpos < rpos {
+                            lpos += 1
+                            lcur = t.nodes[lcur.to_u64()].next
+                        }
+                        if lcur != NIL && t.nodes[lcur.to_u64()].kind == N_NAME {
+                            let vname = lossy(text_of(d, t.nodes[lcur.to_u64()]))
+                            if elapsed_vars.contains("$scope:$vname") { return true }
+                        }
+                    }
+                }
+            }
+        }
     }
     false
 }
@@ -194,10 +332,22 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
     let d: [u8] = text
     let is_test = py_test_path(path)
     let is_cli = py_cli_entrypoint(path)
-    // Track enclosing function name & whether it accepts an injected clock.
+    // Track parent links and enclosing function name/clock-exemption status.
+    let parent = Vec.filled<u32>(py.t.nodes.len(), NIL)
+    for idx in py.order {
+        let ch = py.t.nodes[idx.to_u64()].first
+        while ch != NIL {
+            parent[ch.to_u64()] = idx
+            ch = py.t.nodes[ch.to_u64()].next
+        }
+    }
     let fn_names: Vec<str> = [""]
     let fn_has_clock: Vec<bool> = [true]
+    let fn_is_def: Vec<bool> = [false]
+    let fn_parent_scope: Vec<u64> = [0]
     let scopes = Vec.filled<u64>(py.t.nodes.len(), 0)
+    // First lightweight pass: assign scopes and collect stopwatch start variables
+    // paired with non-comparison `time.monotonic() - <var>` elapsed calculations.
     for idx in py.order {
         let i = idx.to_u64()
         let n = py.t.nodes[i]
@@ -205,13 +355,56 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
         if n.kind == N_STMT && (n.op == S_DEF || n.op == S_ASYNCDEF) {
             let name = lossy(text_of(d, n))
             let full = if scope == 0 || fn_names[scope].is_empty() { name.clone() } else { "${fn_names[scope]}.$name" }
-            let lo = name.lower()
-            let clock_ok = is_test || is_cli || py_eval_or_fixture_path(path) ||
-                is_one(lo, ["main", "now", "default_clock", "system_clock", "get_time", "current_time", "elapsed"]) ||
-                py_fn_has_clock_param(d, py.t, n)
+            let inherited = fn_is_def[scope] && fn_has_clock[scope]
+            let clock_ok = is_test || is_cli || py_eval_or_fixture_path(path) || inherited ||
+                py_is_clock_helper(name) || py_is_logging_fn(name) || py_fn_has_clock_param(d, py.t, n)
             fn_names.push(move full)
             fn_has_clock.push(clock_ok)
+            fn_is_def.push(true)
+            fn_parent_scope.push(scope)
             scope = fn_names.len() - 1
+        } else if n.kind == N_STMT && n.op == S_CLASS {
+            let name = lossy(text_of(d, n))
+            let full = if scope == 0 || fn_names[scope].is_empty() { name.clone() } else { "${fn_names[scope]}.$name" }
+            fn_names.push(move full)
+            fn_has_clock.push(true)
+            fn_is_def.push(false)
+            fn_parent_scope.push(scope)
+            scope = fn_names.len() - 1
+        }
+        let child = n.first
+        while child != NIL {
+            scopes[child.to_u64()] = scope
+            child = py.t.nodes[child.to_u64()].next
+        }
+    }
+    let elapsed_vars = Set.new<str>()
+    for idx in py.order {
+        let n = py.t.nodes[idx.to_u64()]
+        if n.kind == N_BINARY && n.key == O_MINUS && n.first != NIL {
+            let lhs = n.first
+            let rhs = py.t.nodes[lhs.to_u64()].next
+            if rhs != NIL && py_is_monotonic_call(d, py.t, lhs) &&
+               py.t.nodes[rhs.to_u64()].kind == N_NAME && !py_in_compare_or_test(py.t, parent, idx) {
+                let vname = lossy(text_of(d, py.t.nodes[rhs.to_u64()]))
+                let sc = scopes[idx.to_u64()]
+                let hops: u64 = 0
+                while sc > 0 && fn_is_def[sc] && hops < 8 {
+                    let _ = elapsed_vars.insert("$sc:$vname")
+                    sc = fn_parent_scope[sc]
+                    hops += 1
+                }
+            }
+        }
+    }
+    let def_scope_idx: u64 = 0
+    for idx in py.order {
+        let i = idx.to_u64()
+        let n = py.t.nodes[i]
+        let scope = scopes[i]
+        if n.kind == N_STMT && (n.op == S_DEF || n.op == S_ASYNCDEF) {
+            def_scope_idx += 1
+            let my_scope = def_scope_idx
             // Check mutable default arguments on this function
             let child = n.first
             while child != NIL {
@@ -225,12 +418,12 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
                             let kind = py_mutable_default_kind(d, py.t, nxt)
                             if !kind.is_empty() {
                                 let pname = lossy(text_of(d, pn))
-                                let sym = "${fn_names[scope]}($pname=$kind)"
+                                let sym = "${fn_names[my_scope]}($pname=$kind)"
                                 let line = pn.line.to_u64()
                                 let reason = py.reasons.get(line) ?? (py.reasons.get(n.line.to_u64()) ?? "")
                                 emit_sym(mut out, cfg, path, line, "PY_MUTABLE_DEFAULT", sym,
-                                    ("HIGH", "Mutable default argument '$pname=$kind' in '${fn_names[scope]}' is shared across calls."),
-                                    "mutdef:${fn_names[scope]}:$pname", reason)
+                                    ("HIGH", "Mutable default argument '$pname=$kind' in '${fn_names[my_scope]}' is shared across calls."),
+                                    "mutdef:${fn_names[my_scope]}:$pname", reason)
                             }
                         }
                         p = nxt
@@ -239,11 +432,7 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
                 child = c.next
             }
         } else if n.kind == N_STMT && n.op == S_CLASS {
-            let name = lossy(text_of(d, n))
-            let full = if scope == 0 || fn_names[scope].is_empty() { name.clone() } else { "${fn_names[scope]}.$name" }
-            fn_names.push(move full)
-            fn_has_clock.push(true)
-            scope = fn_names.len() - 1
+            def_scope_idx += 1
         } else {
             let cur_fn = fn_names[scope]
             // Check bare `except:`
@@ -289,7 +478,9 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
                     let direct = (owner_name == "time" && is_one(attr, ["monotonic", "time"])) ||
                         (owner_name == "datetime" && is_one(attr, ["now", "utcnow"])) ||
                         (owner_name == "date" && attr == "today")
-                    if direct {
+                    let exempt_elapsed = owner_name == "time" && attr == "monotonic" &&
+                        py_is_elapsed_monotonic(d, py.t, parent, idx, scope, elapsed_vars)
+                    if direct && !exempt_elapsed && !py_in_log_call(d, py.t, parent, idx) {
                         let line = n.line.to_u64()
                         let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
                         let sym = "$cur_fn -> $owner_name.$attr()"
@@ -300,11 +491,6 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
                 }
             }
         }
-        let child = n.first
-        while child != NIL {
-            scopes[child.to_u64()] = scope
-            child = py.t.nodes[child.to_u64()].next
-        }
     }
     // Weak/vacuous test assertions on test files when running `--pack python` without `contracts`
     if is_test && !enabled(cfg, "contracts") && text.contains("test") {
@@ -312,12 +498,13 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
         let facts = Facts {}
         let ends = js_delimiters(ts, mut facts)
         if facts.parsed {
+            let file_known = collect_file_nonempty(ts, ends, true)
             for i in 0..ts.len() {
                 if ts[i].kind == JTK_IDENT && ts[i].text == "def" && i + 2 < ts.len() && ts[i + 1].text.starts_with("test_") {
                     if py_suite(ts, ends, i + 2) is .Some(pair) {
                         let (start, end) = pair
                         if start < end && end <= ts.len() {
-                            test_contract(cfg, path, ts[i + 1].text, ts, ends, start, end, mut out)
+                            test_contract(cfg, path, ts[i + 1].text, ts, ends, start, end, file_known, mut out)
                         }
                     }
                 }

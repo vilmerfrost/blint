@@ -114,6 +114,7 @@ priv fn contract_scan(cfg: Config, path: str, text: str, mut out: Report) {
     let facts = Facts {}
     let ends = js_delimiters(ts, mut facts)
     if !facts.parsed { return }
+    let file_known = if blood { Set.new<str>() } else { collect_file_nonempty(ts, ends, py) }
     for i in 0..ts.len() {
         if ts[i].kind != JTK_IDENT { continue }
         if !blood && is_one(ts[i].text, ["app","router"]) && sequence(ts, i+1, [".","get","("]) {
@@ -133,7 +134,7 @@ priv fn contract_scan(cfg: Config, path: str, text: str, mut out: Report) {
         }
         if bounds is .Some(pair) {
             let (start, end) = pair
-            if start < end && end <= ts.len() { test_contract(cfg, path, sym, ts, ends, start, end, mut out) }
+            if start < end && end <= ts.len() { test_contract(cfg, path, sym, ts, ends, start, end, file_known, mut out) }
         }
     }
 }

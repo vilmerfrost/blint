@@ -91,7 +91,7 @@ priv fn explain_polyglot(rule: str) -> Option<RuleDoc> {
             why: "Hardcoded time.monotonic()/time.time()/datetime.now() calls force real sleeps or monkeypatching in tests.",
             bad_example: "def is_expired(expires_at: float) -> bool:\n    return time.monotonic() > expires_at",
             good_example: "def is_expired(expires_at: float, *, clock=time.monotonic) -> bool:\n    return clock() > expires_at",
-            guardrails: "Skips tests, CLI entrypoints (main.py, cli.py, scripts/), clock helpers, and functions already accepting a clock/now/time parameter or **kwargs.", fix: "" }),
+            guardrails: "Skips tests, CLI/hook entrypoints (main.py, cli.py, scripts/, hooks/), private/public clock helpers (_now, utc_now, _monotonic, _today), logging timestamps, pure elapsed-duration time.monotonic() stopwatches, and functions already accepting a clock/now/time parameter or **kwargs.", fix: "" }),
         _ => .None,
     }
 }
@@ -175,7 +175,7 @@ priv fn explain_blood_docs_contracts(rule: str) -> Option<RuleDoc> {
             why: "A test whose assertions depend on an unguarded empty collection or tautology passes even when the code under test is broken.",
             bad_example: "def test_rows():\n    for r in rows:\n        assert r.ok",
             good_example: "def test_rows():\n    assert rows\n    for r in rows:\n        assert r.ok",
-            guardrails: "Never fires on non-empty literal tuples, lists, sets, dicts, positive range(a, b), or variables guarded by assert/if-not-raise.", fix: "" }),
+            guardrails: "Never fires on non-empty literal tuples, lists (including TS `as const`/`satisfies`), sets, dicts, positive range(a, b), same-file non-empty constants, non-spread unpacks, `+` literal concats, or variables guarded by assert/if-not-raise.", fix: "" }),
         _ => .None,
     }
 }
@@ -271,7 +271,7 @@ priv fn explain_core(rule: str) -> Option<RuleDoc> {
             why: "Embedding secrets in source code risks disclosure across repos, logs, and builds.",
             bad_example: "password = 'prod-secret-value'",
             good_example: "password = os.environ['DB_PASSWORD']",
-            guardrails: "Skips TypeScript literal type annotations, placeholders, empty strings, and env lookups.", fix: "" }),
+            guardrails: "Skips lockfile SRI/digest hashes (while still catching embedded URL/token credentials), benign UI/storage/cache keys (STORAGE_KEY, CACHE_KEY, I18N_KEY, etc.), TypeScript literal type annotations, placeholders, empty strings, dynamic authorization header interpolations, and env lookups.", fix: "" }),
         "SECRET_REFERENCE" => make_doc(RuleDoc { rule: rule.clone(), pack: "secrets", severity: "HIGH",
             summary: "Source references a fenced secret file path.",
             why: "Direct reads of fenced credential or key files bypass secret management.",

@@ -1,6 +1,6 @@
 # blint v2.8.0
 
-Torture cases 46–53 cover Vue `<script setup>` private-helper visibility (only
+Torture cases 46–54 cover Vue `<script setup>` private-helper visibility (only
 `defineExpose(...)` or exported symbols are public API), exact `symbol` + `file:line`
 reporting in text and JSON, non-empty collection/range/guard negative cases for
 `VACUOUS_PRECONDITION_ASSERT`, polyglot `--pack vue`, `--pack ts`, and `--pack python`
@@ -80,7 +80,7 @@ Build with Blood 0.0.28. Check `blint --version`, `blint check --help` and `blin
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by severity with exact symbols and `Explore deeper:` follow-ups. Each evidence message includes a fix hint. Cache keys use v12 to invalidate earlier contract results. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by severity with exact symbols and `Explore deeper:` follow-ups. Each evidence message includes a fix hint. Cache keys use v13 to invalidate earlier contract results. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 ## Rule 1
 
@@ -111,6 +111,6 @@ check the function sizes. Run the following in this checkout before committing.
     ./blint check --repo . --pack contracts --json
     bsynth scan --repo . --json
 
-Require zero lint findings, 53/53 torture passes and zero hazards. Review must
+Require zero lint findings, 54/54 torture passes and zero hazards. Review must
 read policy from the base and always scan changed lines for credentials,
 including excluded paths.
