@@ -27,27 +27,161 @@ priv fn reference_boundary(c: u8) -> bool {
     }
 }
 
+priv fn is_non_file_dot_key(name: [u8]) -> bool {
+    if name.len() < 4 { return false }
+    if !std.bytes.eq_ignore_ascii_case(name, name.len() - 4, name.len(), ".key") { return false }
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { return false }
+    // Bare ".key" extension / jq selector, leading-dot suffix (".featureType.key"),
+    // or expression operators ("flash?.key") are never private-key filenames.
+    if name.len() == 4 || name[0] == '.' { return true }
+    for k in 0..name.len() {
+        if is_one_byte(name[k], "?+*|&!~") { return true }
+    }
+    false
+}
+
+priv fn is_fenced_reference(name: str, fence: bsafe.fence.CompiledFence) -> bool {
+    if !possible_reference(name) || is_non_file_dot_key(name) { return false }
+    !fence.check_path(name).is_allowed()
+}
+
+priv fn scan_ref_words(seg: str, fence: bsafe.fence.CompiledFence) -> bool {
+    let n = seg.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && reference_boundary(seg.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !reference_boundary(seg.byte(i)) { i += 1 }
+        if i > start && is_fenced_reference(seg[start..i], fence) { return true }
+    }
+    false
+}
+
+// Check a quoted string literal in non-shell code: if the entire literal is a single path/filename
+// token (no whitespace/operators), check it directly; otherwise only check explicit `/`-containing
+// paths inside it so prose ("same-origin credentials") and SQL ("SELECT k.key") stay clean.
+priv fn scan_quoted_ref(inner: str, fence: bsafe.fence.CompiledFence) -> bool {
+    for k in 0..inner.len() {
+        if reference_boundary(inner.byte(k)) { return scan_slash_refs(inner, fence) }
+    }
+    is_fenced_reference(inner, fence)
+}
+
+priv fn scan_slash_refs(seg: str, fence: bsafe.fence.CompiledFence) -> bool {
+    let n = seg.len()
+    let i: u64 = 0
+    while i < n {
+        i = std.bytes.find_byte(seg, i, n, '/')
+        if i == n { break }
+        if i + 1 < n && seg.byte(i + 1) == '/' && (i == 0 || reference_boundary(seg.byte(i - 1))) {
+            i += 2
+            continue
+        }
+        let start = i
+        while start > 0 && !reference_boundary(seg.byte(start - 1)) { start -= 1 }
+        while i < n && !reference_boundary(seg.byte(i)) { i += 1 }
+        if is_fenced_reference(seg[start..i], fence) { return true }
+    }
+    false
+}
+
+priv fn is_vue_directive_attr(line: str, q_pos: u64) -> bool {
+    let p = q_pos
+    while p > 0 && is_one_byte(line.byte(p - 1), " \t") { p -= 1 }
+    if p == 0 || line.byte(p - 1) != '=' { return false }
+    if p >= 2 && is_one_byte(line.byte(p - 2), "=!<>") { return false }
+    p -= 1
+    while p > 0 && is_one_byte(line.byte(p - 1), " \t") { p -= 1 }
+    let end = p
+    while p > 0 && (is_ident_cont(line.byte(p - 1)) || is_one_byte(line.byte(p - 1), "-:.@#")) { p -= 1 }
+    if p > 0 && !is_one_byte(line.byte(p - 1), " \t") { return false }
+    if end <= p + 1 { return false }
+    let attr: view str = line[p..end]
+    attr.starts_with(":") || attr.starts_with("@") || attr.starts_with("v-") || attr.starts_with("#")
+}
+
+priv fn is_apostrophe(line: str, pos: u64) -> bool {
+    if line.byte(pos) != 39 || pos == 0 || pos + 1 >= line.len() { return false }
+    if !is_alpha(line.byte(pos - 1)) || !is_alpha(line.byte(pos + 1)) { return false }
+    let p = pos
+    while p > 0 && is_alpha(line.byte(p - 1)) { p -= 1 }
+    let prefix: view str = line[p..pos]
+    let py_prefix = (p == 0 || !is_ident_cont(line.byte(p - 1))) &&
+        is_one(prefix, ["r", "R", "b", "B", "u", "U", "f", "F", "rb", "br", "fr", "rf", "RB", "BR", "FR", "RF"])
+    !py_prefix
+}
+
+priv fn find_closing_quote(line: str, start: u64, q: u8) -> u64 {
+    let n = line.len()
+    let i = start
+    while i < n {
+        let c = line.byte(i)
+        if c == '\\' && i + 1 < n { i += 2; continue }
+        if c == q { return i }
+        i += 1
+    }
+    n
+}
+
+// Inside a Vue directive attribute expression (e.g. `:key="part.key"` or `:src="'private.key'"`),
+// unquoted tokens are JS expressions rather than filenames; only nested string literals or
+// explicit `/`-containing paths are file-reference candidates.
+priv fn scan_vue_expr_refs(expr: str, outer_q: u8, fence: bsafe.fence.CompiledFence) -> bool {
+    let inner_q: u8 = if outer_q == '"' { 39 } else { '"' }
+    let n = expr.len()
+    let i: u64 = 0
+    while i < n {
+        i = std.bytes.find_byte2(expr, i, n, '/', inner_q)
+        if i == n { break }
+        if expr.byte(i) == inner_q {
+            let close = find_closing_quote(expr, i + 1, inner_q)
+            if close < n {
+                if scan_quoted_ref(expr[i + 1..close], fence) { return true }
+            } else if scan_slash_refs(expr[i + 1..n], fence) { return true }
+            i = if close < n { close + 1 } else { n }
+        } else {
+            if i + 1 < n && expr.byte(i + 1) == '/' && (i == 0 || reference_boundary(expr.byte(i - 1))) {
+                i += 2
+                continue
+            }
+            let start = i
+            while start > 0 && !reference_boundary(expr.byte(start - 1)) { start -= 1 }
+            while i < n && !reference_boundary(expr.byte(i)) { i += 1 }
+            if is_fenced_reference(expr[start..i], fence) { return true }
+        }
+    }
+    false
+}
+
 priv fn secret_reference(line: str, shell: bool, fence: bsafe.fence.CompiledFence) -> bool {
+    if shell { return scan_ref_words(line, fence) }
     let n = line.len()
     let i: u64 = 0
     while i < n {
-        let start = i
-        if !shell {
-            // Outside shell code only quoted words and paths can be references.
-            i = std.bytes.find_byte3(line, i, n, '/', '"', 39)
-            if i == n { break }
-            if line.byte(i) == '/' {
-                start = i
-                while start > 0 && !reference_boundary(line.byte(start - 1)) { start -= 1 }
-            } else {
-                i += 1
-                start = i
+        // Outside shell code only quoted words and paths can be references.
+        i = std.bytes.find_byte3(line, i, n, '/', '"', 39)
+        if i == n { break }
+        let c = line.byte(i)
+        if c == '/' {
+            if i + 1 < n && line.byte(i + 1) == '/' && (i == 0 || reference_boundary(line.byte(i - 1))) {
+                i += 2
+                continue
             }
+            let start = i
+            while start > 0 && !reference_boundary(line.byte(start - 1)) { start -= 1 }
+            while i < n && !reference_boundary(line.byte(i)) { i += 1 }
+            if is_fenced_reference(line[start..i], fence) { return true }
+            continue
         }
-        while i < n && !reference_boundary(line.byte(i)) { i += 1 }
-        let name: view str = line[start..i]
-        if possible_reference(name) && !fence.check_path(name).is_allowed() { return true }
-        if shell { i += 1 }
+        if is_apostrophe(line, i) { i += 1; continue }
+        let close = find_closing_quote(line, i + 1, c)
+        let inner: view str = line[i + 1..close]
+        if is_vue_directive_attr(line, i) {
+            if scan_vue_expr_refs(inner, c, fence) { return true }
+        } else if close < n {
+            if scan_quoted_ref(inner, fence) { return true }
+        } else if scan_slash_refs(inner, fence) { return true }
+        i = if close < n { close + 1 } else { n }
     }
     false
 }

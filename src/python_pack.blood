@@ -17,6 +17,12 @@ priv fn py_cli_entrypoint(path: str) -> bool {
         lo.starts_with("tools/") || lo.contains("/tools/")
 }
 
+priv fn py_eval_or_fixture_path(path: str) -> bool {
+    let lo = path.lower()
+    let base = lossy(base_name(lo))
+    base.ends_with("_fixture.py") || lo.starts_with("evals/") || lo.contains("/evals/")
+}
+
 // Check if an exception handler catches broad Exception / BaseException (or bare except:).
 // Narrow EAFP handlers like `except FileNotFoundError: continue` or `except ValueError: return None`
 // are idiomatic Python and must not flood `--pack python` with SILENT_EXCEPTION noise.
@@ -159,7 +165,7 @@ priv fn py_check_raise_generic(d: [u8], py: Python, cfg: Config, path: str, n: N
     let first_arg = func.next
     if first_arg != NIL {
         let fa = py.t.nodes[first_arg.to_u64()]
-        if fa.role == R_ARG && fa.kind == N_STR { msg_node = first_arg }
+        if fa.role == R_ARG && fa.kind == N_STR && fa.next == NIL { msg_node = first_arg }
     }
     if msg_node == NIL {
         let detail = keyword(d, py.t, val_id, "detail")
@@ -200,7 +206,7 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
             let name = lossy(text_of(d, n))
             let full = if scope == 0 || fn_names[scope].is_empty() { name.clone() } else { "${fn_names[scope]}.$name" }
             let lo = name.lower()
-            let clock_ok = is_test || is_cli ||
+            let clock_ok = is_test || is_cli || py_eval_or_fixture_path(path) ||
                 is_one(lo, ["main", "now", "default_clock", "system_clock", "get_time", "current_time", "elapsed"]) ||
                 py_fn_has_clock_param(d, py.t, n)
             fn_names.push(move full)

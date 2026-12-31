@@ -281,7 +281,7 @@ priv fn sota_explain_followups_and_fix() -> bool
     std.sys.Fs.write_atomic(ts_file, "import { keep } from './mod'\nexport const v = keep(1)\n")?
     std.sys.Fs.write_atomic(md_file, "# Notes\n")?
     let _ = commit_fixture(root)?
-    let dirty_ts = "import { keep, unusedOne } from './mod'\nimport deadDefault from './dead'\nexport function run() {\n  console.log('temp')\n  debugger;\n  return keep(2)\n}\n"
+    let dirty_ts = "import { keep, unusedOne } from './mod'\nimport deadDefault from './dead'\nimport type { DeadType } from './types'\nexport function run() {\n  console.log('temp')\n  debugger;\n  return keep(2)\n}\n"
     let dirty_md = "# Notes   \r\n```sh\nkeep trailing   \n```\ntail  "
     std.sys.Fs.write_atomic(ts_file, dirty_ts)?
     std.sys.Fs.write_atomic(md_file, dirty_md)?
@@ -319,7 +319,7 @@ priv fn sota_explain_followups_and_fix() -> bool
     }
     let clean_ts = lossy(std.sys.Fs.read(ts_file)?)
     let clean_md = lossy(std.sys.Fs.read(md_file)?)
-    clean_ts == "import { keep } from './mod'\nexport function run() {\n  return keep(2)\n}\n" &&
+    clean_ts == "import { keep } from './mod'\nimport './dead'\nexport function run() {\n  return keep(2)\n}\n" &&
         clean_md == "# Notes\n```sh\nkeep trailing   \n```\ntail\n"
 }
 
@@ -371,14 +371,18 @@ priv fn qa_autofix_safety() -> bool {
     }
     let pure_src = "export function f(x: number, ok: boolean) {\n  console.log('debug', 123, ok)\n  console.debug(true, false, null, undefined)\n  console.log()\n  console.log(`raw`)\n  return x\n}\n"
     if fix_ts(cfg, "app.ts", pure_src) != "export function f(x: number, ok: boolean) {\n  return x\n}\n" { return false }
-    if fix_ts(cfg, "app.js", "import { unused } from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
-    if fix_ts(cfg, "app.js", "import { unused } /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import { unused } from './lib.js'; export const live = 7;\n") != "import './lib.js'; export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import { unused } /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "import './lib.js'; export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.js", "import { used, unused } /* from 'other'; */ from './lib.js'; export const live = used;\n") !=
        "import { used } from './lib.js'; export const live = used;\n" { return false }
-    if fix_ts(cfg, "app.js", "import deadDef /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
-    if fix_ts(cfg, "app.js", "import * as deadNs /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
-    if fix_ts(cfg, "app.js", "import deadDef from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
-    if fix_ts(cfg, "app.js", "import * as deadNs from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import deadDef /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "import './lib.js'; export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import * as deadNs /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "import './lib.js'; export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import deadDef from './lib.js'; export const live = 7;\n") != "import './lib.js'; export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import * as deadNs from './lib.js'; export const live = 7;\n") != "import './lib.js'; export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.ts", "import type { Unused } from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.ts", "import type deadDef from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.ts", "import type * as deadNs from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.ts", "import { type Unused } from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.js", "import { used, unused } from './lib.js'; export const live = used;\n") !=
        "import { used } from './lib.js'; export const live = used;\n" { return false }
     let md_crlf = "# Title   \r\n```sh\r\nkeep   \r\nline2\r\n```\r\ntail  "
@@ -796,6 +800,147 @@ priv fn sota_real_repo_regressions() -> bool
     real_repo_unused_import_cases() && real_repo_vue_fix_and_cli_cases()? && real_repo_secret_and_python_cases()?
 }
 
+// Torture #53: Side-effect-safe unused import rewrite, `.key` property access precision,
+// and Python multi-arg error / eval-fixture clock precision.
+priv fn side_effect_import_fix_cases() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let cfg = Config { packs: ["ts"] }
+    // Value imports whose bindings are all unused rewrite to bare side-effect imports (preserving quotes & `;`).
+    if fix_ts(cfg, "app.js", "import { unused } from './side.js'\nconsole.warn(1)\n") != "import './side.js'\nconsole.warn(1)\n" { return false }
+    if fix_ts(cfg, "app.js", "import { unused } from \"./side.js\";\nconsole.warn(1)\n") != "import \"./side.js\";\nconsole.warn(1)\n" { return false }
+    if fix_ts(cfg, "app.js", "import unused from './side.js'\n") != "import './side.js'\n" { return false }
+    if fix_ts(cfg, "app.js", "import * as unused from \"./side.js\";\n") != "import \"./side.js\";\n" { return false }
+    if fix_ts(cfg, "app.ts", "import { type UnusedType, unusedVal } from './side.js'\n") != "import './side.js'\n" { return false }
+    // Mixed used type + unused value keeps runtime side effect alongside the kept type import.
+    if fix_ts(cfg, "app.ts", "import { type UsedType, unusedVal } from './side.js'\nexport const x: UsedType = 1\n") !=
+       "import './side.js'; import { type UsedType } from './side.js'\nexport const x: UsedType = 1\n" { return false }
+    // Partially used value imports drop only the unused binding.
+    if fix_ts(cfg, "app.js", "import { used, unused } from './side.js'\nexport const v = used\n") !=
+       "import { used } from './side.js'\nexport const v = used\n" { return false }
+    // Purely type-only imports delete cleanly (zero runtime evaluation in TypeScript).
+    if fix_ts(cfg, "app.ts", "import type { Unused } from './types'\nexport const v = 1\n") != "export const v = 1\n" { return false }
+    if fix_ts(cfg, "app.ts", "import type Unused from './types';\nexport const v = 1\n") != "export const v = 1\n" { return false }
+    if fix_ts(cfg, "app.ts", "import type * as Unused from './types'\nexport const v = 1\n") != "export const v = 1\n" { return false }
+    if fix_ts(cfg, "app.ts", "import { type Unused, type Other as Alias } from './types';\nexport const v = 1\n") != "export const v = 1\n" { return false }
+
+    // Bare side-effect imports must remain valid & unflagged by `blint check --pack ts`.
+    let bare_r = Report {}
+    check_source(cfg, "app.js", "import './side.js'\nimport \"./other.js\";\n", mut bare_r)
+    if !bare_r.findings.is_empty() { return false }
+
+    // End-to-end `blint fix --pack ts` and `--pack all` on Astra's exact ESM repro.
+    let tmp = std.r#test.TempDir.with_prefix("blint-sota-53")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let side_src = "globalThis.registered = true\nexport const unused = 1\n"
+    let app_src = "import { unused } from './side.js'\nif (!globalThis.registered) throw new Error('registration missing')\n"
+    let types_src = "import type { Dead } from './types'\nexport const ok = 1\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("side.js", side_src),
+        ("app.js", app_src),
+        ("clean.ts", types_src),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    let after_app = pinned(root, "app.js", 65536) ?? ""
+    if after_app != "import './side.js'\nif (!globalThis.registered) throw new Error('registration missing')\n" { return false }
+    let after_types = pinned(root, "clean.ts", 65536) ?? ""
+    if after_types != "export const ok = 1\n" { return false }
+    // Second `blint check --pack ts` and `blint fix --pack all` must report 0 findings and preserve `import './side.js'`.
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+        if run(["fix", "--repo", root.clone(), "--pack", "all", "--json"])? != 0 { return false }
+    }
+    (pinned(root, "app.js", 65536) ?? "") == after_app
+}
+
+priv fn key_reference_and_python_polish_cases() -> bool {
+    let sec_cfg = Config { packs: ["secrets"] }
+    // Vue template bindings and code property accesses must NOT fire SECRET_REFERENCE.
+    let vue_clean = r#"<template>
+  <div
+    :key="part.key"
+    v-bind:key="item.key"
+    :value="group.key"
+    :data-flash="flash?.key === part.key ? flash.at : undefined"
+    :aria-pressed="selectedField?.key === field.key"
+    v-if="selectedField?.key === field.key"
+    @click="$emit('open', target.key)"
+  >
+    <span :key="detail.image.key + detail.image.attempt">{{ row.key }}</span>
+  </div>
+</template>
+"#
+    let vr = Report {}
+    check_source(sec_cfg, "CommentHighlights.vue", vue_clean, mut vr)
+    if !vr.findings.is_empty() { return false }
+
+    let js_clean = "const a = event.key === 'Enter' ? item.key : entry.key\nconst b = \"prefix\"+part.key\nconst c = \"x\"&&node.key\nconst d = path.endsWith('.key') ? leaf('.featureType.key') : token.key\n//item.key\n"
+    let jr = Report {}
+    check_source(sec_cfg, "app.ts", js_clean, mut jr)
+    if !jr.findings.is_empty() { return false }
+
+    let sh_clean = "jq -r 'to_entries[] | select(.key != $$skip) | \"\\(.key)=\\(.value)\"' data.json\n"
+    let shr = Report {}
+    check_source(sec_cfg, "tags.sh", sh_clean, mut shr)
+    if !shr.findings.is_empty() { return false }
+
+    // Real private-key file references MUST still fire SECRET_REFERENCE across JS, Vue, Python, and shell.
+    for (p, line) in [
+        ("app.ts", "const k = readFileSync('certs/server.key')"),
+        ("app.ts", "const k = readFileSync(\"private.key\")"),
+        ("app.ts", "const k = 'tls.key'"),
+        ("app.ts", "const k = \"client.key\""),
+        ("app.ts", "const p = \"/etc/ssl/private.key\""),
+        ("app.ts", "const p = \"./certs/tls.key\""),
+        ("App.vue", "<a href=\"certs/server.key\">key</a>"),
+        ("App.vue", "<a :href=\"'private.key'\">key</a>"),
+        ("deploy.sh", "KEY_FILE=\"$$WORK/agent.key\""),
+        ("deploy.sh", "cat server.key"),
+        ("load.py", "open('example.pem')"),
+        ("load.py", "open('id_rsa')"),
+    ] {
+        let r = Report {}
+        check_source(sec_cfg, p, line, mut r)
+        if !contains_rule(r, "SECRET_REFERENCE") { return false }
+    }
+
+    // Python Q2 precision: multi-arg structured `(code, detail)` raises and eval/fixture clocks.
+    let py_cfg = Config { packs: ["python"] }
+    let py_multi = "def run(rc):\n    raise ToolError('failed', f'exit code {rc}')\n    raise SourceDown('error', 'settings unreadable')\n"
+    let pmr = Report {}
+    check_source(py_cfg, "lib/tool.py", py_multi, mut pmr)
+    if contains_rule(pmr, "PY_GENERIC_ERROR") { return false }
+
+    let py_generic = "def run():\n    raise ValueError('error')\n"
+    let pgr = Report {}
+    check_source(py_cfg, "lib/tool.py", py_generic, mut pgr)
+    if !contains_rule(pgr, "PY_GENERIC_ERROR") { return false }
+
+    let py_detail = "def run():\n    raise HTTPException(500, detail='failed')\n"
+    let pdr = Report {}
+    check_source(py_cfg, "lib/tool.py", py_detail, mut pdr)
+    if !contains_rule(pdr, "PY_GENERIC_ERROR") { return false }
+
+    let py_clock = "import time\ndef measure():\n    return time.monotonic()\n"
+    let per = Report {}
+    check_source(py_cfg, "config/evals/train_fixture.py", py_clock, mut per)
+    if contains_rule(per, "PY_DIRECT_CLOCK") { return false }
+    let plr = Report {}
+    check_source(py_cfg, "lib/service.py", py_clock, mut plr)
+    contains_rule(plr, "PY_DIRECT_CLOCK")
+}
+
+priv fn sota_side_effect_and_key_precision() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    side_effect_import_fix_cases()? && key_reference_and_python_polish_cases()
+}
+
 // Torture #51: Independent QA audit regression suite (all items).
 priv fn sota_qa_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
@@ -831,4 +976,7 @@ test "QA vacuous mutation invalidation, home traversal privacy, follow-ups and d
 }
 test "Real-repo regressions (template/Vue unused imports, fix --pack vue, CLI logs, Fetch credentials, diff-only secrets, Python precision)" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_real_repo_regressions()? }
+}
+test "Side-effect-safe unused imports, .key property access precision, and Python error/clock polish" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_side_effect_and_key_precision()? }
 }
