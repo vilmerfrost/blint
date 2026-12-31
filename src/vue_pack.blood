@@ -359,7 +359,7 @@ priv fn vue_scan_prop_mutations(cfg: Config, path: str, body: [u8], start_line: 
         let prop_name = ts[i + 2].text
         let sym = "${ts[i].text}.$prop_name"
         let line = ts[i].line.to_u64()
-        let reason = ts_comment_reason(comments, line)
+        let reason = ts_comment_reason(body, comments, line)
         let mutated = false
         if i > 0 && is_one(ts[i - 1].text, ["delete", "++", "--"]) { mutated = true }
         else if i + 3 < ts.len() && is_one(ts[i + 3].text, ["=", "+=", "-=", "*=", "/=", "%=", "??=", "||=", "&&=", "++", "--"]) {

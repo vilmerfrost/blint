@@ -3066,6 +3066,148 @@ priv fn stress7_astra_autofix_guard_regressions() -> bool
     true
 }
 
+priv fn astra_recheck12_long_jsdoc() -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_bytes("/** @jsx render ")
+    for _ in 0..180 { out.push_byte('x') }
+    out.push_bytes(" @type {User} */\n")
+    lossy(out)
+}
+
+priv fn astra_recheck12_big_tpl_eval() -> str {
+    let out = std.bytes.Bytes.with_capacity(45000)
+    out.push_bytes("import { dead, extra } from \"./eval_dep.mjs\";\nconsole.info(`")
+    for _ in 0..8200 { out.push_bytes(r#"${""}"#) }
+    out.push_bytes(r#"${(eval)("dead")}"#)
+    out.push_bytes("`, extra);\n")
+    lossy(out)
+}
+
+priv fn stress7_astra_recheck12_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // 1. Long JSDoc comment past 160B preserves both `@jsx render` and `@type {User}` + long blint-ok comments.
+    let long_jsdoc = "${astra_recheck12_long_jsdoc()}import { render, Card } from \"./lib.js\";\nimport { User } from \"./types.js\";\nexport const el = <Card />;\n"
+    let r_jsdoc = Report {}
+    check_source(ts_cfg, "src/jsdoc160.tsx", long_jsdoc, mut r_jsdoc)
+    if !r_jsdoc.findings.is_empty() || fix_ts(ts_cfg, "src/jsdoc160.tsx", long_jsdoc) != long_jsdoc { return false }
+    let pad = std.bytes.Bytes.with_capacity(200)
+    for _ in 0..180 { pad.push_byte('x') }
+    let long_ok_dbg = "/* # blint-ok: ${lossy(pad)} intentional */\ndebugger;\n"
+    let r_ok = Report {}
+    check_source(ts_cfg, "src/long_ok.ts", long_ok_dbg, mut r_ok)
+    if !r_ok.findings.is_empty() { return false }
+
+    // 2. TS value-parameter shadowing preserves generic, union, tuple, alias, optional-param, and template type refs.
+    for keep in [
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { return [new Map<string, User>().size, User, keep]; }\n",
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { const u: User | null = null; return [u, User, keep]; }\n",
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { const xs: [User] = [User]; return [xs, keep]; }\n",
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { type T = User; const x: T = User; return [x, keep]; }\n",
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { const g = (x?: User) => x; return [g(User), keep]; }\n",
+        r#"import { User, keep } from "./types.js";
+export function f(User: string) { return [`${new Map<string, User>().size}`, User, keep]; }
+"#,
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ts_shadow.ts", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/ts_shadow.ts", keep) != keep { return false }
+    }
+    // Value-only shadowed references (ternary call, comparison) still flag unused imports.
+    for bad in [
+        "import { name } from \"./pkg.js\";\nexport function f(name: string) { return ok ? g() : name; }\n",
+        "import { dead } from \"./pkg.js\";\nexport function f(dead: number) { return dead < 1 ? 0 : dead > (x); }\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ts_shadow_bad.ts", bad, mut r)
+        if !contains_rule(r, "TS_UNUSED_IMPORT") { return false }
+    }
+
+    // 3. Multiline `@JSX` / `@jsx` / `@jsxFrag` pragmas (with or without leading `*`).
+    let ml_jsx = "/** @JSX\n render */\nimport { render, Card } from \"./lib.js\";\nconsole.info(<Card />);\n"
+    let ml_jsx_prune = "/** @JSX\n render */\nimport { render, dead, Card } from \"./lib.js\";\nconsole.info(<Card />);\n"
+    let ml_docblock = "/**\n * @jsx\n * render\n * @jsxFrag\n * Frag\n */\nimport { render, Frag, Card } from \"./lib.js\";\nconsole.info(<><Card /></>);\n"
+    let ml_ns = "/**\r\n * @jsx\r\n * ns.render\r\n */\nimport { ns, Card } from \"./lib.js\";\nconsole.info(<Card />);\n"
+    for keep in [ml_jsx.clone(), ml_docblock, ml_ns] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ml.tsx", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/ml.tsx", keep) != keep { return false }
+    }
+    if fix_ts(ts_cfg, "src/ml.tsx", ml_jsx_prune) != ml_jsx { return false }
+
+    // 4. Template literal with 8,200 `${""}` interpolations followed by `${(eval)("dead")}` (no 8,192 cap).
+    let big_tpl = astra_recheck12_big_tpl_eval()
+    let r_tpl = Report {}
+    check_source(ts_cfg, "src/big_tpl.mjs", big_tpl, mut r_tpl)
+    if !r_tpl.findings.is_empty() || fix_ts(ts_cfg, "src/big_tpl.mjs", big_tpl) != big_tpl { return false }
+    true
+}
+
+priv fn stress7_astra_recheck12_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    if !stress7_astra_recheck12_unit() { return false }
+    let tmp = std.r#test.TempDir.with_prefix("blint-s7-r12")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let jsdoc_src = "${astra_recheck12_long_jsdoc()}import { render, Card } from \"./lib.js\";\nimport type { User } from \"./types.js\";\nconst sample: User = \"u\";\nconsole.info(<Card />, sample);\n"
+    let jsdoc_only_src = "${astra_recheck12_long_jsdoc()}import { render, Card } from \"./lib.js\";\nimport { User } from \"./types.js\";\nconsole.info(<Card />);\n"
+    let shadow_src = "import { User, keep } from \"./types.js\";\nfunction f(User: string) {\n  type T = User;\n  const u: User | null = User;\n  const tup: [User] = [User];\n  const opt = (x?: User) => x ?? User;\n  const alias: T = opt(u);\n  return [new Map<string, User>().size, tup[0], alias, keep].join(\":\");\n}\nconsole.info(f(\"ok\"));\n"
+    let ml_jsx_src = "/** @JSX\n render */\nimport { render, Card } from \"./lib.js\";\nconsole.info(<Card />);\n"
+    let big_tpl_src = astra_recheck12_big_tpl_eval()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("types.ts", "export type User = string;\nexport const keep = \"keep-ok\";\n"),
+        ("lib.ts", "export function render(tag: unknown) { return typeof tag === \"function\" ? (tag as () => string)() : String(tag); }\nexport function Card() { return \"card-ok\"; }\n"),
+        ("jsdoc_long.tsx", jsdoc_src.clone()),
+        ("jsdoc_ref_only.tsx", jsdoc_only_src.clone()),
+        ("shadow_types.ts", shadow_src.clone()),
+        ("ml_jsx.tsx", ml_jsx_src.clone()),
+        ("eval_dep.mjs", "export const dead = \"tpl-eval-live\";\nexport const extra = \"ok\";\n"),
+        ("big_tpl.mjs", big_tpl_src.clone()),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    if (pinned(root, "jsdoc_long.tsx", 65536) ?? "") != jsdoc_src { return false }
+    if (pinned(root, "jsdoc_ref_only.tsx", 65536) ?? "") != jsdoc_only_src { return false }
+    if (pinned(root, "shadow_types.ts", 65536) ?? "") != shadow_src { return false }
+    if (pinned(root, "ml_jsx.tsx", 65536) ?? "") != ml_jsx_src { return false }
+    if (pinned(root, "big_tpl.mjs", 65536) ?? "") != big_tpl_src { return false }
+    let .Some(tpl_out) = run_cmd_stdout(root, "node", ["./big_tpl.mjs"]) else { return false }
+    if tpl_out.trim() != "tpl-eval-live ok" { return false }
+    if has_tsc_on_path() {
+        for (mode, out_dir) in [("true", "dist_true"), ("false", "dist_false")] {
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--strict", "--jsx", "react", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+                "--target", "ES2022", "--verbatimModuleSyntax", mode.clone(),
+                "--outDir", out_dir.clone(), "types.ts", "lib.ts", "jsdoc_long.tsx", "ml_jsx.tsx",
+            ]) else { return false }
+            let .Some(j_out) = run_cmd_stdout(root, "node", ["./$out_dir/jsdoc_long.js"]) else { return false }
+            if j_out.trim() != "card-ok u" { return false }
+            let .Some(m_out) = run_cmd_stdout(root, "node", ["./$out_dir/ml_jsx.js"]) else { return false }
+            if m_out.trim() != "card-ok" { return false }
+        }
+        // `import { User, keep }` with value-parameter shadow compiles under standard TS (`verbatimModuleSyntax: false`)
+        let .Some(_) = run_cmd_stdout(root, "tsc", [
+            "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+            "--target", "ES2022", "--verbatimModuleSyntax", "false",
+            "--outDir", "dist_shadow", "types.ts", "shadow_types.ts",
+        ]) else { return false }
+        let .Some(s_out) = run_cmd_stdout(root, "node", ["./dist_shadow/shadow_types.js"]) else { return false }
+        if s_out.trim() != "0:ok:ok:keep-ok" { return false }
+        // `jsdoc_ref_only.tsx` compiles with `checkJs`-style JSDoc `@type {User}` preserved
+        let .Some(_) = run_cmd_stdout(root, "tsc", [
+            "--strict", "--jsx", "react", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+            "--target", "ES2022", "--verbatimModuleSyntax", "false",
+            "--outDir", "dist_jsdoc_only", "types.ts", "lib.ts", "jsdoc_ref_only.tsx",
+        ]) else { return false }
+        let .Some(jo_out) = run_cmd_stdout(root, "node", ["./dist_jsdoc_only/jsdoc_ref_only.js"]) else { return false }
+        if jo_out.trim() != "card-ok" { return false }
+    }
+    true
+}
+
 priv fn sota_cold_stress6_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
@@ -3074,7 +3216,8 @@ priv fn sota_cold_stress6_regressions() -> bool
         stress6_large_token_truncation()? && stress6_blood_catch_suppression() &&
         stress6_import_defer_and_py_tuple_defaults() &&
         stress7_jsx_eval_directive_autofix()? && stress7_binding_aware_unused_imports() &&
-        stress7_py_comp_utf8_and_lexer_edges()? && stress7_astra_autofix_guard_regressions()?
+        stress7_py_comp_utf8_and_lexer_edges()? && stress7_astra_autofix_guard_regressions()? &&
+        stress7_astra_recheck12_regressions()?
 }
 
 priv fn sota_cold_stress5_regressions() -> bool
@@ -3328,6 +3471,48 @@ test "Astra QA Audit: 130+ consecutive debugger statements before use strict sta
 }
 test "Astra QA Audit: combined autofix-guard regressions with live tsc and node" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress7_astra_autofix_guard_regressions()? }
+}
+test "Astra QA Re-Check #12: long JSDoc @type past 160 bytes preserves imported type" {
+    let ts_cfg = Config { packs: ["ts"] }
+    let keep = "${astra_recheck12_long_jsdoc()}import { render, Card } from \"./lib.js\";\nimport { User } from \"./types.js\";\nexport const el = <Card />;\n"
+    let r = Report {}
+    check_source(ts_cfg, "src/jsdoc160.tsx", keep, mut r)
+    assert r.findings.is_empty() && fix_ts(ts_cfg, "src/jsdoc160.tsx", keep) == keep
+}
+test "Astra QA Re-Check #12: value-param shadow preserves TS generic/union/tuple/alias/optional type refs" {
+    let ts_cfg = Config { packs: ["ts"] }
+    for keep in [
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { return [new Map<string, User>().size, User, keep]; }\n",
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { const u: User | null = null; return [u, User, keep]; }\n",
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { const xs: [User] = [User]; return [xs, keep]; }\n",
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { type T = User; const x: T = User; return [x, keep]; }\n",
+        "import { User, keep } from \"./types.js\";\nexport function f(User: string) { const g = (x?: User) => x; return [g(User), keep]; }\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ts_shadow.ts", keep, mut r)
+        assert r.findings.is_empty() && fix_ts(ts_cfg, "src/ts_shadow.ts", keep) == keep
+    }
+}
+test "Astra QA Re-Check #12: multiline @JSX and @jsxFrag pragmas preserve factory imports" {
+    let ts_cfg = Config { packs: ["ts"] }
+    for keep in [
+        "/** @JSX\n render */\nimport { render, Card } from \"./lib.js\";\nconsole.info(<Card />);\n",
+        "/**\n * @jsx\n * render\n * @jsxFrag\n * Frag\n */\nimport { render, Frag, Card } from \"./lib.js\";\nconsole.info(<><Card /></>);\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ml.tsx", keep, mut r)
+        assert r.findings.is_empty() && fix_ts(ts_cfg, "src/ml.tsx", keep) == keep
+    }
+}
+test "Astra QA Re-Check #12: template eval scan past 8,192 interpolations preserves value import" {
+    let ts_cfg = Config { packs: ["ts"] }
+    let keep = astra_recheck12_big_tpl_eval()
+    let r = Report {}
+    check_source(ts_cfg, "src/big_tpl.mjs", keep, mut r)
+    assert r.findings.is_empty() && fix_ts(ts_cfg, "src/big_tpl.mjs", keep) == keep
+}
+test "Astra QA Re-Check #12: combined regressions with live blint fix, tsc, and node" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress7_astra_recheck12_regressions()? }
 }
 test "Cold Stress Test #6 & #7: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }

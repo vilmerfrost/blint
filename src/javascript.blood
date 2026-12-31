@@ -48,12 +48,18 @@ priv struct JsTok {
     pub end: u32 = 0,
 }
 
+@derive(Copy)
 priv struct JsComment {
     pub line: u32,
-    pub text: str,
     pub standalone: bool = true,
     pub start: u32 = 0,
     pub end: u32 = 0,
+}
+
+priv fn js_comment_text(src: [u8], c: JsComment) -> str {
+    let cs = c.start.to_u64()
+    let ce = c.end.to_u64()
+    if ce <= src.len() && cs < ce { slice_to_str(src, cs, ce).trim() } else { "" }
 }
 
 priv fn js_line_prefix_blank(raw: [u8], pos: u64) -> bool {
@@ -385,7 +391,7 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
                 pos = pos + 1u64
             }
             let cend = pos
-            comments.push(JsComment { line, text: slice_to_str(raw, cstart, cend).trim(), standalone, start: cstart.to_u32(), end: cend.to_u32() })
+            comments.push(JsComment { line, standalone, start: cstart.to_u32(), end: cend.to_u32() })
             continue
         }
 
@@ -407,8 +413,7 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
             }
             if cend == n { return JsLex { tokens, comments, line, ok: false, truncated: false } }
             let standalone = js_line_prefix_blank(raw, open_pos) && js_line_suffix_blank(raw, pos)
-            let cap_end = if cend - cstart > 160u64 { cstart + 160u64 } else { cend }
-            comments.push(JsComment { line: cline, text: slice_to_str(raw, cstart, cap_end).trim(), standalone, start: cstart.to_u32(), end: cend.to_u32() })
+            comments.push(JsComment { line: cline, standalone, start: cstart.to_u32(), end: cend.to_u32() })
             continue
         }
 
@@ -825,7 +830,7 @@ priv fn collect_js(source: [u8], line: u32, inline_expr: bool, mut budget: u64, 
 priv fn collect_js_scoped(source: [u8], line: u32, inline_expr: bool, script_setup: bool, mut budget: u64, mut facts: Facts) {
     let (ts, comments, _, ok) = lex_js(source, line, budget)
     for c in comments {
-        let reason = reason_of(c.text)
+        let reason = reason_of(js_comment_text(source, c))
         if !reason.is_empty() { facts.reasons.insert(c.line.to_u64(), move reason) }
     }
     budget -= ts.len()
