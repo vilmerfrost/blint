@@ -11,7 +11,55 @@ priv fn py_cli_entrypoint(path: str) -> bool {
     let lo = path.lower()
     let base = lossy(base_name(lo))
     base == "main.py" || base == "__main__.py" || base == "cli.py" ||
-        lo.starts_with("scripts/") || lo.contains("/scripts/")
+        lo.starts_with("scripts/") || lo.contains("/scripts/") ||
+        lo.starts_with("ci/") || lo.contains("/ci/") ||
+        lo.starts_with("bin/") || lo.contains("/bin/") ||
+        lo.starts_with("tools/") || lo.contains("/tools/")
+}
+
+// Check if an exception handler catches broad Exception / BaseException (or bare except:).
+// Narrow EAFP handlers like `except FileNotFoundError: continue` or `except ValueError: return None`
+// are idiomatic Python and must not flood `--pack python` with SILENT_EXCEPTION noise.
+priv fn py_is_broad_handler(d: [u8], t: Ast, n: Node) -> bool {
+    if broad_suppression(d, t, n) { return true }
+    if n.kind != N_BLOCK || n.op != B_HANDLER { return false }
+    let has_test = false
+    let at = n.first
+    while at != NIL {
+        let ch = t.nodes[at.to_u64()]
+        if ch.role == R_TEST {
+            has_test = true
+            if ch.kind == N_NAME && is_one(text_of(d, ch), ["Exception", "BaseException"]) { return true }
+            if ch.kind == N_TUPLE {
+                let el = ch.first
+                while el != NIL {
+                    let en = t.nodes[el.to_u64()]
+                    if en.kind == N_NAME && is_one(text_of(d, en), ["Exception", "BaseException"]) { return true }
+                    el = en.next
+                }
+            }
+            return false
+        }
+        at = ch.next
+    }
+    !has_test
+}
+
+priv fn py_noqa_ble001(d: [u8], n: Node) -> bool {
+    let start = n.a.to_u64()
+    if start >= d.len() { return false }
+    let end = std.bytes.find_byte(d, start, d.len(), '\n')
+    let line = d[start..end]
+    has_ci(line, "noqa") && has(line, "BLE001")
+}
+
+priv fn py_is_cleanup_fn(fn_name: str) -> bool {
+    if fn_name.is_empty() { return false }
+    let lo = fn_name.lower()
+    lo.contains("cleanup") || lo.contains("teardown") || lo.contains("close") ||
+        lo.contains("dispose") || lo.contains("shutdown") || lo.contains("unlink") ||
+        lo.contains("finaliz") || lo.contains("kill") || lo.contains("terminate") ||
+        lo.contains("log")
 }
 
 priv fn py_unquote_str(raw: str) -> Option<str> {
@@ -209,10 +257,13 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
                         ("HIGH", "Bare 'except:' catches SystemExit and KeyboardInterrupt."), "bare_except:$sym", reason)
                 }
             }
-            // Check silent exception swallowing if fail-open pack isn't already emitting it
-            if !enabled(cfg, "fail-open") && swallow(d, py.t, n) {
+            // Check broad silent exception swallowing if fail-open pack isn't already emitting it
+            // (skip idiomatic narrow EAFP handlers and cleanup/teardown/logging helpers).
+            if !enabled(cfg, "fail-open") && py_is_broad_handler(d, py.t, n) &&
+               !py_is_cleanup_fn(cur_fn) && swallow(d, py.t, n) {
                 let line = n.line.to_u64()
                 let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
+                if reason.is_empty() && py_noqa_ble001(d, n) { reason = "noqa: BLE001" }
                 let anchor = lossy(d[n.a.to_u64()..n.b.to_u64()])
                 let sym = if cur_fn.is_empty() { "except" } else { "$cur_fn (except)" }
                 emit_sym(mut out, cfg, path, line, "SILENT_EXCEPTION", sym,
@@ -229,7 +280,7 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
                     let attr = lossy(text_of(d, func))
                     let owner = py.t.nodes[func.first.to_u64()]
                     let owner_name = if owner.kind == N_NAME || owner.kind == N_ATTR { lossy(text_of(d, owner)) } else { "" }
-                    let direct = (owner_name == "time" && is_one(attr, ["monotonic", "time", "perf_counter"])) ||
+                    let direct = (owner_name == "time" && is_one(attr, ["monotonic", "time"])) ||
                         (owner_name == "datetime" && is_one(attr, ["now", "utcnow"])) ||
                         (owner_name == "date" && attr == "today")
                     if direct {
@@ -249,8 +300,8 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
             child = py.t.nodes[child.to_u64()].next
         }
     }
-    // Weak/vacuous test assertions when running `--pack python` without `contracts`
-    if !enabled(cfg, "contracts") && text.contains("test") {
+    // Weak/vacuous test assertions on test files when running `--pack python` without `contracts`
+    if is_test && !enabled(cfg, "contracts") && text.contains("test") {
         let ts = python_tokens(text)
         let facts = Facts {}
         let ends = js_delimiters(ts, mut facts)

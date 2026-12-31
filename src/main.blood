@@ -42,8 +42,8 @@ When --pack is omitted, review auto-detects polyglot packs from changed files an
 Review checks credentials even on excluded paths. Compiler diagnostics cover the local package.
 "#,
         "fix" => r#"Use this instead of manual cleanup edits. blint fix --repo . --dry-run previews line changes.
-  blint fix [--repo DIR] [--pack all|blood|ts|docs] [--dry-run] [--cache-dir DIR]
-Equivalent to check --fix. Safe mechanical fixes for Blood/Markdown whitespace, leftover TS debugger/console.log, and unused imports.
+  blint fix [--repo DIR] [--pack all|blood|ts|vue|docs] [--dry-run] [--cache-dir DIR]
+Equivalent to check --fix. Safe mechanical fixes for Blood/Markdown whitespace, leftover TS/Vue debugger/console.log, and unused imports.
 "#,
         "rules" => "Use this instead of guessing rule IDs. blint rules [--pack NAME] [--json]\n  blint rules --pack vue\n",
         "explain" => "Show why a rule matters, bad/good examples, false-positive guardrails, and fix guidance.\n  blint explain <RULE> [--json]\n  blint explain VUE_ICON_BUTTON_A11Y\n",
@@ -203,8 +203,8 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, s
         let raw = settings(opt)?
         let cfg = config(raw)?
         if !opt.packName.is_empty() { cfg.packs = opt.packName.split(",") }
-        if opt.fix && !enabled(cfg, "blood") && !enabled(cfg, "ts") && !enabled(cfg, "docs") {
-            fail NoAnswer { why: "--fix requires the blood, ts, or docs pack" }
+        if opt.fix && !enabled(cfg, "blood") && !enabled(cfg, "ts") && !enabled(cfg, "vue") && !enabled(cfg, "docs") {
+            fail NoAnswer { why: "--fix requires the blood, ts, vue, or docs pack" }
         }
         check_repo(opt, cfg, "$raw\n${opt.packName}")?
     } else {

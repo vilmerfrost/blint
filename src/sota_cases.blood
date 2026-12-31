@@ -615,6 +615,187 @@ priv fn qa_vue_contract_precision() -> bool
     saw_pascal && saw_kebab
 }
 
+// Torture #52: Real-repo stress test regressions (template-literal & Vue
+// unused-import precision, `fix --pack vue`, CLI script console.log preservation,
+// Fetch credentials & diff-only SECRET_IN_DIFF, and Python pack precision).
+priv fn real_repo_unused_import_cases() -> bool {
+    // 1a. Template literals `${...}` (including nested backticks), type annotations,
+    // JSX tags, shorthand properties, re-exports, and `.import` property access.
+    let ts_live = r#"import { fmt, inner, helper, shProp, reExp, defExp, type Foo, type Bar, type Baz, type Qux, type X, Comp, type DocType } from './lib'
+import { deadOnly } from './dead'
+/** @type {DocType} */
+export const msg = (a: Foo, b: Array<Bar>, o: { import: number }) => {
+  const c = (a as Baz) satisfies Qux
+  const t: typeof X = c
+  const s = `outer ${fmt(a)} and ${helper(`nested ${inner(b)}`)} ${o.import}`
+  const obj = { shProp, t, s }
+  return <Comp data={obj} />
+}
+export { reExp }
+export default defExp
+"#
+    let r = Report {}
+    check_source(Config { packs: ["ts"] }, "src/App.tsx", ts_live, mut r)
+    if r.findings.len() != 1 || r.findings[0].rule != "TS_UNUSED_IMPORT" || r.findings[0].symbol != "deadOnly" {
+        return false
+    }
+
+    // 1b. Vue SFC: <template> PascalCase, kebab-case, acronym kebab-case, directives,
+    // interpolations, attribute expressions, ref, <style> v-bind(...), and sibling <script>.
+    let vue_live = r#"<script lang="ts">
+import { SharedType } from './shared'
+export type Local = SharedType
+</script>
+<script setup lang="ts">
+import { usedInTpl, usedInTemplateLit, MyComp, UIButton, vMyDir, helper, CONST_VAL, handler, flag, items, el, themeColor, palette } from './deps'
+import { unusedVue } from './unused'
+const label = `Count: ${usedInTemplateLit(1)}`
+const x: Local = { ok: true }
+</script>
+<template>
+  <MyComp v-if="flag" :prop="CONST_VAL" @click="handler" v-my-dir>
+    <my-comp />
+    <ui-button ref="el">{{ helper(label) }} {{ usedInTpl }} {{ x }}</ui-button>
+    <span v-for="it in items" :key="it">{{ it }}</span>
+  </MyComp>
+</template>
+<style scoped>
+.box { color: v-bind(themeColor); background: v-bind('palette.accent'); }
+</style>
+"#
+    let vr = Report {}
+    check_source(Config { packs: ["ts"] }, "src/Dialog.vue", vue_live, mut vr)
+    vr.findings.len() == 1 && vr.findings[0].rule == "TS_UNUSED_IMPORT" && vr.findings[0].symbol == "unusedVue"
+}
+
+priv fn real_repo_vue_fix_and_cli_cases() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-sota-52")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let vue_src = r#"<script setup lang="ts">
+import { usedFmt, deadImp } from './fmt'
+import { DialogBox } from './ui'
+const title = `Hi ${usedFmt('world')}`
+debugger;
+</script>
+<template>
+  <dialog-box>{{ title }}</dialog-box>
+</template>
+"#
+    let mjs_src = "import { readdir, readFile } from 'node:fs/promises';\nconst dir = new URL('./', import.meta.url);\nconst files = await readdir(dir);\nconst raw = await readFile(new URL(files[0], dir), 'utf8');\nconsole.log('PASS: checked', raw.length);\n"
+    let shebang_src = "#!/usr/bin/env node\nconsole.log('cli output');\n"
+    let argv_src = "export function runCli() {\n  if (process.argv.length < 2) process.exit(1);\n  console.log('ok');\n}\n"
+    let cli_dir_src = "console.log('cli tool');\n"
+    let cli_dbg_src = "#!/usr/bin/env node\ndebugger;\nconsole.log('keep me');\n"
+    let app_src = "export function app() {\n  console.log('debug leftover');\n}\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("src/Card.vue", vue_src),
+        ("src/api/check-production.mjs", mjs_src.clone()),
+        ("src/tool.js", shebang_src.clone()),
+        ("src/runner.ts", argv_src.clone()),
+        ("cli/entry.ts", cli_dir_src.clone()),
+        ("src/dbg_cli.js", cli_dbg_src.clone()),
+        ("src/app.ts", app_src.clone()),
+    ])?
+
+    // 2. `blint fix --pack vue` exits 0, removes only deadImp & debugger, preserves live imports!
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "vue", "--json"])? != 0 { return false }
+    }
+    let after_vue = pinned(root, "src/Card.vue", 65536) ?? ""
+    if after_vue.contains("deadImp") || after_vue.contains("debugger") { return false }
+    if !after_vue.contains("usedFmt") || !after_vue.contains("DialogBox") { return false }
+    // Idempotent second run exits 0
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "vue", "--json"])? != 0 { return false }
+    }
+
+    // 3. CLI console.log preservation (check + fix) while debugger and app console.log still caught
+    for (p, s) in [
+        ("src/api/check-production.mjs", mjs_src.clone()),
+        ("src/tool.js", shebang_src.clone()),
+        ("src/runner.ts", argv_src.clone()),
+        ("cli/entry.ts", cli_dir_src.clone()),
+    ] {
+        let cr = Report {}
+        check_source(Config { packs: ["ts"] }, p, s, mut cr)
+        if !cr.findings.is_empty() { return false }
+    }
+    let dr = Report {}
+    check_source(Config { packs: ["ts"] }, "src/dbg_cli.js", cli_dbg_src, mut dr)
+    if dr.findings.len() != 1 || dr.findings[0].rule != "TS_DEBUG_LEFTOVER" { return false }
+    let ar = Report {}
+    check_source(Config { packs: ["ts"] }, "src/app.ts", app_src, mut ar)
+    if ar.findings.len() != 1 || ar.findings[0].rule != "TS_DEBUG_LEFTOVER" { return false }
+    // Run `blint fix --pack ts` and verify check-production.mjs + CLI console.log lines survive untouched!
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    if (pinned(root, "src/api/check-production.mjs", 65536) ?? "") != mjs_src { return false }
+    if (pinned(root, "src/tool.js", 65536) ?? "") != shebang_src { return false }
+    if (pinned(root, "src/runner.ts", 65536) ?? "") != argv_src { return false }
+    if (pinned(root, "cli/entry.ts", 65536) ?? "") != cli_dir_src { return false }
+    let fixed_dbg_cli = pinned(root, "src/dbg_cli.js", 65536) ?? ""
+    if fixed_dbg_cli.contains("debugger") || !fixed_dbg_cli.contains("console.log('keep me')") { return false }
+    let fixed_app = pinned(root, "src/app.ts", 65536) ?? ""
+    !fixed_app.contains("console.log")
+}
+
+priv fn real_repo_secret_and_python_cases() -> bool fails { NoAnswer } {
+    // 4a. Fetch API `credentials` enum values are exempt (single/double quotes & fallbacks)
+    for line in [
+        "expect(req).toMatchObject({ method: 'PUT', credentials: 'same-origin' });",
+        "fetch('/api', { credentials: \"same-origin\" });",
+        "fetch('/api', { credentials: 'include' });",
+        "fetch('/api', { credentials: \"include\" });",
+        "fetch('/api', { credentials: 'omit' });",
+        "fetch('/api', { credentials: \"omit\" });",
+        "const cfg = { credentials: mode || 'same-origin' };",
+    ] {
+        let lr = Report {}
+        check_source(Config { packs: ["secrets"] }, "src/api.ts", line, mut lr)
+        if !lr.findings.is_empty() { return false }
+        if !fixture("src/api.ts", "", line)?.findings.is_empty() { return false }
+    }
+    // Real secret under `credentials` MUST still fire CRITICAL!
+    let real_cred = "const cfg = { credentials: 'real-prod-secret-98765' };"
+    let rcr = Report {}
+    check_source(Config { packs: ["secrets"] }, "src/api.ts", real_cred, mut rcr)
+    if !contains_rule(rcr, "HARDCODED_SECRET") || !contains_rule(fixture("src/api.ts", "", real_cred)?, "SECRET_IN_DIFF") {
+        return false
+    }
+
+    // 4b. Diff-only SECRET_IN_DIFF: editing unrelated part of a line or re-indenting a pre-existing secret
+    // must NOT fire, while adding or rotating a secret MUST fire CRITICAL!
+    let base_line = "const req = { method: 'PUT', token: 'pre-existing-secret-999', headers: { a: 1 } };\n"
+    let edited_line = "const req = { method: 'PUT', token: 'pre-existing-secret-999' };\n"
+    if contains_rule(fixture("src/req.ts", base_line, edited_line)?, "SECRET_IN_DIFF") { return false }
+    let indented_line = "  const req = { method: 'PUT', token: 'pre-existing-secret-999' };\n"
+    if contains_rule(fixture("src/req.ts", edited_line, indented_line)?, "SECRET_IN_DIFF") { return false }
+    let rotated_line = "const req = { method: 'PUT', token: 'newly-rotated-secret-888' };\n"
+    if !contains_rule(fixture("src/req.ts", edited_line, rotated_line)?, "SECRET_IN_DIFF") { return false }
+
+    // 5. Python pack precision: non-test `def test_runner`, narrow EAFP, cleanup, noqa: BLE001
+    let py_clean = "def test_runner():\n    return 'pytest'\n\ndef parse_item(raw):\n    try:\n        return int(raw)\n    except ValueError:\n        return None\n\ndef cleanup_handles(h):\n    try:\n        h.close()\n    except Exception:\n        pass\n\ndef guarded(fn):\n    try:\n        return fn()\n    except Exception:  # noqa: BLE001 - deliberate fallback\n        return None\n"
+    let pr = Report {}
+    check_source(Config { packs: ["python"] }, "lib/util.py", py_clean, mut pr)
+    if !pr.findings.is_empty() { return false }
+    let py_bad = "def compute(fn):\n    try:\n        return fn()\n    except Exception:\n        pass\n"
+    let pbr = Report {}
+    check_source(Config { packs: ["python"] }, "lib/util.py", py_bad, mut pbr)
+    contains_rule(pbr, "SILENT_EXCEPTION")
+}
+
+priv fn sota_real_repo_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    real_repo_unused_import_cases() && real_repo_vue_fix_and_cli_cases()? && real_repo_secret_and_python_cases()?
+}
+
 // Torture #51: Independent QA audit regression suite (all items).
 priv fn sota_qa_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
@@ -647,4 +828,7 @@ test "QA Vue contract precision (dir-scoped imports, template-only, aliases)" {
 }
 test "QA vacuous mutation invalidation, home traversal privacy, follow-ups and debugger" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_vacuous_privacy_polish()? }
+}
+test "Real-repo regressions (template/Vue unused imports, fix --pack vue, CLI logs, Fetch credentials, diff-only secrets, Python precision)" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_real_repo_regressions()? }
 }

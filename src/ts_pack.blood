@@ -6,10 +6,42 @@ priv fn ts_source_path(path: str) -> bool {
 
 priv fn ts_test_or_script_path(path: str) -> bool {
     let lo = path.lower()
-    lo.contains(".test.") || lo.contains(".spec.") || lo.contains("__tests__/") ||
+    lo.contains(".test.") || lo.contains(".spec.") || lo.contains(".cli.") || lo.contains("__tests__/") ||
         lo.starts_with("tests/") || lo.contains("/tests/") ||
         lo.starts_with("scripts/") || lo.contains("/scripts/") ||
-        lo.starts_with("bin/") || lo.contains("/bin/")
+        lo.starts_with("bin/") || lo.contains("/bin/") ||
+        lo.starts_with("cli/") || lo.contains("/cli/") ||
+        lo.starts_with("tools/") || lo.contains("/tools/")
+}
+
+priv fn ts_has_shebang(src: [u8]) -> bool {
+    starts_at(src, 0, "#!") || starts_at(src, 0, b"\xef\xbb\xbf#!")
+}
+
+// Standalone CLI/script utilities (shebang, process.argv/exit/stdout/stderr,
+// or standalone .mjs/.cjs Node scripts without exports or importing `node:*`)
+// use console.log intentionally for user/CI output.
+priv fn ts_skip_console_log(path: str, src: [u8], ts: [JsTok]) -> bool {
+    if ts_test_or_script_path(path) || ts_has_shebang(src) { return true }
+    let has_export = false
+    let has_node_builtin = false
+    let is_node_script_ext = path.ends_with(".mjs") || path.ends_with(".cjs")
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if t.kind == JTK_IDENT {
+            if t.text == "process" && i + 2 < ts.len() && ts[i + 1].text == "." &&
+               is_one(ts[i + 2].text, ["argv", "exit", "stdout", "stderr"]) {
+                return true
+            }
+            if t.text == "export" { has_export = true }
+            if t.text == "module" && i + 2 < ts.len() && ts[i + 1].text == "." && ts[i + 2].text == "exports" {
+                has_export = true
+            }
+        } else if is_node_script_ext && t.kind == JTK_STR && t.text.starts_with("node:") {
+            has_node_builtin = true
+        }
+    }
+    is_node_script_ext && (has_node_builtin || !has_export)
 }
 
 priv fn to_kebab(name: str) -> str {
@@ -24,6 +56,168 @@ priv fn to_kebab(name: str) -> str {
         }
     }
     lossy(out)
+}
+
+priv fn to_kebab_acronym(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 8)
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            if i > 0 && name.byte(i - 1) != '-' {
+                let prev = name.byte(i - 1)
+                let prev_upper = prev >= 'A' && prev <= 'Z'
+                let next_lower = i + 1 < name.len() && name.byte(i + 1) >= 'a' && name.byte(i + 1) <= 'z'
+                if !prev_upper || next_lower { out.push_byte('-') }
+            }
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    lossy(out)
+}
+
+priv fn has_js_word(d: [u8], word: [u8]) -> bool {
+    if word.is_empty() || word.len() > d.len() { return false }
+    let at = find(d, 0, word)
+    while at != NOPOS {
+        let left_ok = at == 0 || !is_ident_cont(d[at - 1])
+        let end = at + word.len()
+        let right_ok = end == d.len() || !is_ident_cont(d[end])
+        if left_ok && right_ok { return true }
+        at = find(d, at + 1, word)
+    }
+    false
+}
+
+priv fn is_kebab_char(b: u8) -> bool {
+    is_ident_cont(b) || b == '-'
+}
+
+priv fn has_kebab_word(d: [u8], word: [u8]) -> bool {
+    if word.is_empty() || word.len() > d.len() { return false }
+    let at = find(d, 0, word)
+    while at != NOPOS {
+        let left_ok = at == 0 || !is_kebab_char(d[at - 1])
+        let end = at + word.len()
+        let right_ok = end == d.len() || !is_kebab_char(d[end])
+        if left_ok && right_ok { return true }
+        at = find(d, at + 1, word)
+    }
+    false
+}
+
+priv fn collect_raw_js_idents(raw: [u8], mut used: Set<str>) {
+    let i: u64 = 0
+    while i < raw.len() {
+        if is_ident_start(raw[i]) {
+            let start = i
+            i += 1
+            while i < raw.len() && is_ident_cont(raw[i]) { i += 1 }
+            used.insert(slice_to_str(raw, start, i))
+        } else {
+            i += 1
+        }
+    }
+}
+
+// Collect all JS/TS identifiers referenced inside `${...}` interpolations
+// of backtick template literals (including arbitrarily nested templates).
+priv fn collect_template_idents(src: [u8], ts: [JsTok], import_mask: [bool], mut used: Set<str>) {
+    let queue: Vec<str> = []
+    for idx in 0..ts.len() {
+        if idx < import_mask.len() && import_mask[idx] { continue }
+        if ts[idx].kind != JTK_STR { continue }
+        let st = ts[idx].start.to_u64()
+        if st < src.len() && src[st] == '`' && ts[idx].text.contains(r#"${"#) {
+            queue.push(ts[idx].text.clone())
+        }
+    }
+    let steps: u64 = 0
+    while !queue.is_empty() && steps < 8192 {
+        let tpl = queue.pop() ?? ""
+        let raw_tpl: [u8] = tpl
+        let p: u64 = 0
+        while p < raw_tpl.len() && steps < 8192 {
+            if raw_tpl[p] == '\\' && p + 1 < raw_tpl.len() {
+                p += 2
+                continue
+            }
+            if starts_at(raw_tpl, p, b"${") {
+                steps += 1
+                let expr_start = p + 2
+                let expr_end = js_template_expr_end(raw_tpl, expr_start)
+                let expr_raw = raw_tpl[expr_start..expr_end]
+                let (ets, _, _, ok) = lex_js(expr_raw, 1, 65536)
+                for et in ets {
+                    if et.kind == JTK_IDENT {
+                        used.insert(et.text.clone())
+                    } else if et.kind == JTK_STR {
+                        let est = et.start.to_u64()
+                        if est < expr_raw.len() && expr_raw[est] == '`' && et.text.contains(r#"${"#) {
+                            queue.push(et.text.clone())
+                        }
+                    }
+                }
+                if !ok { collect_raw_js_idents(expr_raw, mut used) }
+                p = if expr_end < raw_tpl.len() { expr_end + 1 } else { raw_tpl.len() }
+                continue
+            }
+            p += 1
+        }
+    }
+}
+
+priv fn collect_style_vbind_idents(raw: [u8], mut used: Set<str>) {
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let at = find_ci(raw, pos, "v-bind(")
+        if at == NOPOS { break }
+        let start = at + 7
+        let depth: u64 = 1
+        let q: u8 = 0
+        let end = start
+        while end < raw.len() && depth > 0 {
+            let b = raw[end]
+            if q != 0 {
+                if b == '\\' && end + 1 < raw.len() { end += 2; continue }
+                if b == q { q = 0 }
+            } else if b == '\'' || b == '"' {
+                q = b
+            } else if b == '(' {
+                depth += 1
+            } else if b == ')' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            end += 1
+        }
+        let expr = slice_to_str(raw, start, end).trim()
+        if expr.len() >= 2 && is_one_byte(expr.byte(0), "'\"") && expr.byte(0) == expr.byte(expr.len() - 1) {
+            expr = expr[1..expr.len() - 1].trim()
+        }
+        if !expr.is_empty() {
+            let (ets, _, _, ok) = lex_js(expr, 1, 1024)
+            for et in ets {
+                if et.kind == JTK_IDENT { used.insert(et.text.clone()) }
+            }
+            if !ok { collect_raw_js_idents(expr, mut used) }
+        }
+        pos = if end < raw.len() { end + 1 } else { raw.len() }
+    }
+}
+
+priv fn collect_jsdoc_type_idents(comments: [JsComment], mut used: Set<str>) {
+    for c in comments {
+        let t = c.text
+        if !t.contains("@") { continue }
+        if !(t.contains("@type") || t.contains("@param") || t.contains("@return") ||
+             t.contains("@typedef") || t.contains("@template") || t.contains("@extends") ||
+             t.contains("@implements") || t.contains("@satisfies") || t.contains("@see") || t.contains("@link")) {
+            continue
+        }
+        collect_raw_js_idents(t, mut used)
+    }
 }
 
 priv fn ts_has_justification(comments: [JsComment], line: u64) -> bool {
@@ -112,8 +306,8 @@ priv fn ts_is_debugger_stmt(ts: [JsTok], i: u64) -> bool {
     true
 }
 
-priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, ts: [JsTok], comments: [JsComment], mut out: Report) {
-    let skip_log = ts_test_or_script_path(path)
+priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], ts: [JsTok], comments: [JsComment], mut out: Report) {
+    let skip_log = ts_skip_console_log(path, src, ts)
     let ternary_line: u32 = 0
     for i in 0..ts.len() {
         let t = ts[i]
@@ -174,17 +368,18 @@ priv struct TsImport {
     line: u64,
 }
 
-priv fn ts_check_unused_imports(cfg: Config, path: str, ts: [JsTok], comments: [JsComment], vue_template: str, mut out: Report) {
+priv fn ts_check_unused_imports(cfg: Config, path: str, src: [u8], ts: [JsTok], comments: [JsComment], vue_template: str, extra_used: Set<str>, mut out: Report) {
     if path.ends_with(".d.ts") { return }
     let imports: Vec<TsImport> = []
     let import_mask = Vec.filled<bool>(ts.len(), false)
     let i: u64 = 0
     while i < ts.len() {
         if ts[i].kind != JTK_IDENT || ts[i].text != "import" { i += 1; continue }
-        if i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", "."]) { i += 1; continue }
+        if i > 0 && is_one(ts[i - 1].text, [".", "?."]) { i += 1; continue }
+        if i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"]) { i += 1; continue }
         let stmt_start = i
         let j = i + 1
-        if j < ts.len() && ts[j].text == "type" { j += 1 }
+        if j < ts.len() && ts[j].text == "type" && j + 1 < ts.len() && !is_one(ts[j + 1].text, ["from", ","]) { j += 1 }
         // Side-effect import: `import './styles.css'`
         if j < ts.len() && ts[j].kind == JTK_STR { i = j + 1; continue }
         // Scan until `from` keyword
@@ -207,7 +402,7 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, ts: [JsTok], comments: [
             if tok.text == "{" {
                 p += 1
                 while p < from_idx && ts[p].text != "}" {
-                    if ts[p].text == "type" && p + 1 < from_idx && ts[p + 1].kind == JTK_IDENT { p += 1 }
+                    if ts[p].text == "type" && p + 1 < from_idx && ts[p + 1].kind == JTK_IDENT && ts[p + 1].text != "as" { p += 1 }
                     if ts[p].kind == JTK_IDENT {
                         let local = ts[p].text.clone()
                         let iline = ts[p].line.to_u64()
@@ -239,15 +434,19 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, ts: [JsTok], comments: [
         if import_mask[idx] || ts[idx].kind != JTK_IDENT { continue }
         used.insert(ts[idx].text.clone())
     }
+    collect_template_idents(src, ts, import_mask, mut used)
+    collect_jsdoc_type_idents(comments, mut used)
     let jsx = path.ends_with(".jsx") || path.ends_with(".tsx")
     for imp in imports {
         if imp.name.starts_with("_") { continue }
         if jsx && is_one(imp.name, ["React", "h", "Fragment"]) { continue }
-        if used.contains(imp.name) { continue }
+        if used.contains(imp.name) || extra_used.contains(imp.name) { continue }
         if !vue_template.is_empty() {
-            if has_word(vue_template, imp.name, true) { continue }
+            if has_js_word(vue_template, imp.name) { continue }
             let kebab = to_kebab(imp.name)
-            if !kebab.is_empty() && has_word(vue_template, kebab, true) { continue }
+            if !kebab.is_empty() && has_kebab_word(vue_template, kebab) { continue }
+            let akebab = to_kebab_acronym(imp.name)
+            if !akebab.is_empty() && akebab != kebab && has_kebab_word(vue_template, akebab) { continue }
         }
         let reason = ts_comment_reason(comments, imp.line)
         emit_sym(mut out, cfg, path, imp.line, "TS_UNUSED_IMPORT", imp.name,
@@ -255,25 +454,55 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, ts: [JsTok], comments: [
     }
 }
 
-priv fn ts_scan_block(cfg: Config, path: str, is_ts: bool, src: [u8], start_line: u32, vue_template: str, mut out: Report) {
+priv fn ts_scan_block(cfg: Config, path: str, is_ts: bool, src: [u8], start_line: u32, vue_template: str, extra_used: Set<str>, mut out: Report) {
     let (ts, comments, _, ok) = lex_js(src, start_line, MAX_TOKENS)
     if !ok { return }
     ts_check_directives(cfg, path, comments, mut out)
-    ts_check_any_and_debug(cfg, path, is_ts, ts, comments, mut out)
-    ts_check_unused_imports(cfg, path, ts, comments, vue_template, mut out)
+    ts_check_any_and_debug(cfg, path, is_ts, src, ts, comments, mut out)
+    ts_check_unused_imports(cfg, path, src, ts, comments, vue_template, extra_used, mut out)
+}
+
+priv fn ts_collect_script_idents(src: [u8], start_line: u32, mut used: Set<str>) {
+    let (ts, comments, _, ok) = lex_js(src, start_line, MAX_TOKENS)
+    if !ok { return }
+    let import_mask = Vec.filled<bool>(ts.len(), false)
+    let i: u64 = 0
+    while i < ts.len() {
+        if ts[i].kind == JTK_IDENT && ts[i].text == "import" &&
+           (i == 0 || !is_one(ts[i - 1].text, [".", "?."])) &&
+           (i + 1 >= ts.len() || !is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"])) {
+            let k = i + 1
+            while k < ts.len() && ts[k].text != ";" && !(ts[k].kind == JTK_IDENT && ts[k].text == "from") { k += 1 }
+            if k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "from" {
+                let end = k + 1
+                if end < ts.len() && ts[end].kind == JTK_STR { end += 1 }
+                if end < ts.len() && ts[end].text == ";" { end += 1 }
+                for m in i..end { import_mask[m] = true }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    for idx in 0..ts.len() {
+        if !import_mask[idx] && ts[idx].kind == JTK_IDENT { used.insert(ts[idx].text.clone()) }
+    }
+    collect_template_idents(src, ts, import_mask, mut used)
+    collect_jsdoc_type_idents(comments, mut used)
 }
 
 priv fn ts_pack_scan(cfg: Config, path: str, src: str, mut out: Report) {
     if !js_path(path) || src.len() > MAX_SOURCE_BYTES { return }
     mark_rules(mut out, "ts")
     if !path.ends_with(".vue") {
-        ts_scan_block(cfg, path, ts_source_path(path), src, 1, "", mut out)
+        ts_scan_block(cfg, path, ts_source_path(path), src, 1, "", Set.new(), mut out)
         return
     }
-    // For Vue SFCs, extract <template> text for cross-block import usage checks,
-    // and scan each <script> block with accurate lang="ts" detection.
+    // For Vue SFCs, extract <template> and <style> v-bind(...) for cross-block
+    // import usage checks, and scan each <script> block with lang="ts" detection.
     let raw: [u8] = src
     let tpl_text = ""
+    let style_used = Set.new<str>()
     let c = VueCursor {}
     if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
     let scripts: Vec<(u64, u64, u32, bool)> = []
@@ -317,10 +546,32 @@ priv fn ts_pack_scan(cfg: Config, path: str, src: str, mut out: Report) {
             let lang_ts = if vue_attr_val(tag.attrs, "lang") is .Some(l) { is_one(l.lower().trim(), ["ts", "tsx"]) } else { false }
             scripts.push((body_start, end, body_line, lang_ts))
             vue_advance(raw, mut c, end)
+        } else if tag.name == "style" {
+            let body_start = c.pos
+            let end = body_start
+            while end < raw.len() {
+                end = std.bytes.find_byte(raw, end, raw.len(), '<')
+                if end == raw.len() { break }
+                let next = end + 7
+                if starts_at(raw, end, "</style") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+                end += 1
+            }
+            collect_style_vbind_idents(raw[body_start..end], mut style_used)
+            vue_advance(raw, mut c, end)
         }
     }
-    for s in scripts {
-        ts_scan_block(cfg, path, s.3, raw[s.0..s.1], s.2, tpl_text, mut out)
+    for si in 0..scripts.len() {
+        let s = scripts[si]
+        let extra = style_used.clone()
+        if scripts.len() > 1 {
+            for sj in 0..scripts.len() {
+                if sj != si {
+                    let other = scripts[sj]
+                    ts_collect_script_idents(raw[other.0..other.1], other.2, mut extra)
+                }
+            }
+        }
+        ts_scan_block(cfg, path, s.3, raw[s.0..s.1], s.2, tpl_text, extra, mut out)
     }
 }
 

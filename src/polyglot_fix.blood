@@ -337,7 +337,12 @@ priv fn fix_ts_scoped(cfg: Config, path: str, text: str, only_lines: Option<Set<
     }
     if debug_lines.is_empty() && unused_by_line.is_empty() { return (text.clone(), only_lines.clone()) }
     let (unsafe_delete, lex_ok) = if debug_lines.is_empty() { (Set.new<u64>(), true) } else { unsafe_delete_lines_for_file(path, text) }
-    let skip_log = ts_test_or_script_path(path)
+    let skip_log = if path.ends_with(".vue") {
+        ts_test_or_script_path(path)
+    } else {
+        let (fts, _, _, fok) = lex_js(text, 1, MAX_TOKENS)
+        if fok { ts_skip_console_log(path, text, fts) } else { ts_test_or_script_path(path) || ts_has_shebang(text) }
+    }
     let out = std.bytes.Bytes.with_capacity(text.len())
     let has_scope = only_lines.is_some()
     let next_allowed = Set.new<u64>()
@@ -386,6 +391,7 @@ priv fn fix_ts(cfg: Config, path: str, text: str) -> str {
 priv fn can_fix_path(cfg: Config, path: str) -> bool {
     path.ends_with(".blood") && enabled(cfg, "blood") ||
         js_path(path) && enabled(cfg, "ts") ||
+        path.ends_with(".vue") && enabled(cfg, "vue") ||
         markdown(path) && enabled(cfg, "docs")
 }
 
@@ -394,7 +400,9 @@ priv fn fix_file_content_scoped(cfg: Config, path: str, text: str, only_lines: O
         let fixed = blood_fix_scoped(cfg, text, only_lines)
         return (move fixed, only_lines.clone())
     }
-    if js_path(path) && enabled(cfg, "ts") { return fix_ts_scoped(cfg, path, text, only_lines) }
+    if js_path(path) && enabled(cfg, "ts") || path.ends_with(".vue") && enabled(cfg, "vue") {
+        return fix_ts_scoped(cfg, path, text, only_lines)
+    }
     if markdown(path) && enabled(cfg, "docs") {
         let fixed = fix_docs_scoped(text, only_lines)
         return (move fixed, only_lines.clone())
