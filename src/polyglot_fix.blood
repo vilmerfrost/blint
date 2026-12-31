@@ -109,10 +109,11 @@ priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
     let f = Facts {}
     let ends = js_delimiters(ts, mut f)
     if !f.parsed { return false }
-    if ts[0].text != "console" || ts[1].text != "." || !is_one(ts[2].text, ["log", "debug"]) || ts[3].text != "(" { return false }
+    if !tok_ident(ts[0], "console") || !tok_punct(ts[1], ".") || ts[2].kind != JTK_IDENT ||
+       !is_one(ts[2].text, ["log", "debug"]) || !tok_punct(ts[3], "(") { return false }
     let close = ends[3]
     if close >= ts.len() || open >= t.len() { return false }
-    if !(close + 1 == ts.len() || (close + 2 == ts.len() && ts[close + 1].text == ";")) { return false }
+    if !(close + 1 == ts.len() || (close + 2 == ts.len() && tok_punct(ts[close + 1], ";"))) { return false }
     is_pure_log_args(raw_line, ts, 4, close)
 }
 
@@ -123,10 +124,10 @@ priv fn is_safe_prev_delete_tok(ts: [JsTok], open_of: [u64], p: u64) -> bool {
         if pt.text == ")" {
             let op = open_of[p]
             if op >= ts.len() { return false }
-            if op > 0 && is_one(ts[op - 1].text, ["if", "for", "while", "with", "switch", "catch"]) {
+            if op > 0 && ts[op - 1].kind == JTK_IDENT && is_one(ts[op - 1].text, ["if", "for", "while", "with", "switch", "catch"]) {
                 return false
             }
-            if op > 1 && ts[op - 1].text == "await" && ts[op - 2].text == "for" {
+            if op > 1 && tok_ident(ts[op - 1], "await") && tok_ident(ts[op - 2], "for") {
                 return false
             }
             return true
@@ -153,6 +154,7 @@ priv fn is_next_continuation_tok(nt: JsTok) -> bool {
     if nt.kind == JTK_IDENT {
         return is_one(nt.text, ["in", "instanceof", "else", "catch", "finally", "as", "satisfies"])
     }
+    if nt.kind != JTK_PUNCT && nt.kind != JTK_OP { return false }
     is_one(nt.text, [
         "||", "&&", "??", "?", ":", ".", "?.", "[", "(",
         "+", "-", "*", "/", "%", "**",
@@ -236,7 +238,7 @@ priv fn unsafe_delete_lines_for_file(path: str, text: str) -> (Set<u64>, bool) {
 // Locate the byte immediately after the import statement's terminating `;` using
 // lex_js token spans (naturally skipping `/* ... */`, `//`, and string literals).
 priv fn import_stmt_end_byte(ts: [JsTok], from_idx: u64, raw_len: u64) -> Option<u64> {
-    if from_idx + 2 >= ts.len() || ts[from_idx + 1].kind != JTK_STR || ts[from_idx + 2].text != ";" {
+    if from_idx + 2 >= ts.len() || ts[from_idx + 1].kind != JTK_STR || !tok_punct(ts[from_idx + 2], ";") {
         return .None
     }
     let semi_end = ts[from_idx + 2].end.to_u64()
@@ -269,13 +271,14 @@ priv fn parse_named_import_specs(raw_line: str, ts: [JsTok], open: u64, close: u
     let kept_value_spec = false
     let k = open + 1
     while k < close {
+        if tok_punct(ts[k], ",") { k += 1; continue }
         let spec_start = k
         let item_type = false
         if ts_is_named_item_type_modifier(ts, k, close) {
             item_type = true
             k += 1
         }
-        if k < close && ts[k].kind == JTK_STR && k + 2 < close && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT {
+        if k < close && ts[k].kind == JTK_STR && k + 2 < close && tok_ident(ts[k + 1], "as") && ts[k + 2].kind == JTK_IDENT {
             let is_val = !is_type && !item_type
             if is_val { has_value_spec = true }
             let local = ts[k + 2].text
@@ -298,7 +301,7 @@ priv fn parse_named_import_specs(raw_line: str, ts: [JsTok], open: u64, close: u
             if is_val { has_value_spec = true }
             let local = ts[k].text
             let spec_end = k
-            if k + 2 < close && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT {
+            if k + 2 < close && tok_ident(ts[k + 1], "as") && ts[k + 2].kind == JTK_IDENT {
                 local = ts[k + 2].text
                 spec_end = k + 2
                 k += 3
@@ -331,11 +334,11 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     let t = raw_line.trim()
     if !t.starts_with("import") || !t.contains("from") { return .None }
     let (ts, _, _, ok) = lex_js(raw_line, 1, 256)
-    if !ok || ts.len() < 4 || ts[0].text != "import" { return .None }
+    if !ok || ts.len() < 4 || !tok_ident(ts[0], "import") { return .None }
     // Handle a bare side-effect import followed on the same line by a second import statement
     // (e.g., `import './side.js'; import { type console } from './side.js';`) so fixed-point
     // cleanup collapses redundant side-effect duplicates cleanly.
-    if ts.len() >= 6 && ts[1].kind == JTK_STR && ts[2].text == ";" && ts[3].text == "import" {
+    if ts.len() >= 6 && ts[1].kind == JTK_STR && tok_punct(ts[2], ";") && tok_ident(ts[3], "import") {
         let prefix_end = ts[2].end.to_u64()
         let rest_start = ts[3].start.to_u64()
         if prefix_end <= raw_line.len() && rest_start < raw_line.len() {
@@ -359,7 +362,7 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     let from_idx = ts_find_import_from(ts, 1)
     if from_idx == ts.len() || from_idx + 1 >= ts.len() || ts[from_idx + 1].kind != JTK_STR { return .None }
     let stmt_end = from_idx + 2
-    if stmt_end < ts.len() && ts[stmt_end].text == ";" { stmt_end += 1 }
+    if stmt_end < ts.len() && tok_punct(ts[stmt_end], ";") { stmt_end += 1 }
     let has_trailing = stmt_end < ts.len()
     let indent_end: u64 = 0
     while indent_end < raw_line.len() && is_one_byte(raw_line.byte(indent_end), " \t") { indent_end += 1 }
@@ -375,7 +378,7 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
         }
         return .None
     }
-    if j + 3 == from_idx && ts[j].text == "*" && ts[j + 1].text == "as" && ts[j + 2].kind == JTK_IDENT {
+    if j + 3 == from_idx && tok_op(ts[j], "*") && tok_ident(ts[j + 1], "as") && ts[j + 2].kind == JTK_IDENT {
         if unused.contains(ts[j + 2].text) {
             if is_type { return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing) }
             return bare_side_effect_import(raw_line, indent, ts, from_idx)
@@ -383,13 +386,13 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
         return .None
     }
     // Handle mixed `import Default, * as NS from '...'` and `import Default, { ... } from '...'`
-    if !is_type && j + 2 < from_idx && ts[j].kind == JTK_IDENT && ts[j + 1].text == "," {
+    if !is_type && j + 2 < from_idx && ts[j].kind == JTK_IDENT && tok_punct(ts[j + 1], ",") {
         let def_name = ts[j].text
         let keep_def = !unused.contains(def_name)
         let from_at = ts[from_idx].start.to_u64()
         if from_at >= raw_line.len() { return .None }
         let tail = raw_line[from_at..raw_line.len()]
-        if j + 5 == from_idx && ts[j + 2].text == "*" && ts[j + 3].text == "as" && ts[j + 4].kind == JTK_IDENT {
+        if j + 5 == from_idx && tok_op(ts[j + 2], "*") && tok_ident(ts[j + 3], "as") && ts[j + 4].kind == JTK_IDENT {
             let ns_name = ts[j + 4].text
             let keep_ns = !unused.contains(ns_name)
             if keep_def && keep_ns { return .None }
@@ -397,7 +400,7 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
             if keep_def { return .Some("${indent}import $def_name $tail") }
             return .Some("${indent}import * as $ns_name $tail")
         }
-        if ts[j + 2].text == "{" && ends[j + 2] + 1 == from_idx {
+        if tok_punct(ts[j + 2], "{") && ends[j + 2] + 1 == from_idx {
             let (kept, dropped_named, _, _) = parse_named_import_specs(raw_line, ts, j + 2, ends[j + 2], false, unused)
             if keep_def && !dropped_named { return .None }
             if !keep_def && kept.is_empty() { return bare_side_effect_import(raw_line, indent, ts, from_idx) }
@@ -407,7 +410,7 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
         }
     }
     // Handle `import [type] { A, B as C } from '...'` (pure named imports on one line)
-    if j < from_idx && ts[j].text == "{" && ends[j] + 1 == from_idx {
+    if j < from_idx && tok_punct(ts[j], "{") && ends[j] + 1 == from_idx {
         let (kept, dropped, has_value_spec, kept_value_spec) = parse_named_import_specs(raw_line, ts, j, ends[j], is_type, unused)
         if !dropped { return .None }
         if kept.is_empty() {

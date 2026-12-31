@@ -1,5 +1,21 @@
 namespace blint
 
+priv fn tok_punct(t: JsTok, s: str) -> bool {
+    t.kind == JTK_PUNCT && t.text == s
+}
+
+priv fn tok_ident(t: JsTok, s: str) -> bool {
+    t.kind == JTK_IDENT && t.text == s
+}
+
+priv fn tok_op(t: JsTok, s: str) -> bool {
+    t.kind == JTK_OP && t.text == s
+}
+
+priv fn tok_non_str_one(t: JsTok, words: [str]) -> bool {
+    t.kind != JTK_STR && is_one(t.text, words)
+}
+
 priv fn ts_source_path(path: str) -> bool {
     path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".mts") || path.ends_with(".cts")
 }
@@ -29,12 +45,12 @@ priv fn ts_skip_console_log(path: str, src: [u8], ts: [JsTok]) -> bool {
     for i in 0..ts.len() {
         let t = ts[i]
         if t.kind == JTK_IDENT {
-            if t.text == "process" && i + 2 < ts.len() && ts[i + 1].text == "." &&
-               is_one(ts[i + 2].text, ["argv", "exit", "stdout", "stderr"]) {
+            if t.text == "process" && i + 2 < ts.len() && tok_punct(ts[i + 1], ".") &&
+               ts[i + 2].kind == JTK_IDENT && is_one(ts[i + 2].text, ["argv", "exit", "stdout", "stderr"]) {
                 return true
             }
             if t.text == "export" { has_export = true }
-            if t.text == "module" && i + 2 < ts.len() && ts[i + 1].text == "." && ts[i + 2].text == "exports" {
+            if t.text == "module" && i + 2 < ts.len() && tok_punct(ts[i + 1], ".") && tok_ident(ts[i + 2], "exports") {
                 has_export = true
             }
         } else if is_node_script_ext && t.kind == JTK_STR && t.text.starts_with("node:") {
@@ -293,15 +309,15 @@ priv fn ts_line_snippet(ts: [JsTok], at: u64) -> str {
 priv fn ts_is_debugger_stmt(ts: [JsTok], i: u64) -> bool {
     if i > 0 {
         let prev = ts[i - 1]
-        if is_one(prev.text, [".", "?."]) { return false }
-        if prev.line == ts[i].line && !is_one(prev.text, [";", "{", "}", ")", ":", "else", "do"]) {
+        if tok_non_str_one(prev, [".", "?."]) { return false }
+        if prev.line == ts[i].line && !tok_non_str_one(prev, [";", "{", "}", ")", ":", "else", "do"]) {
             return false
         }
     }
     if i + 1 < ts.len() {
         let next = ts[i + 1]
-        if is_one(next.text, [":", "(", "?", "as", "=", ","]) { return false }
-        if next.line == ts[i].line && !is_one(next.text, [";", "}"]) { return false }
+        if tok_non_str_one(next, [":", "(", "?", "as", "=", ","]) { return false }
+        if next.line == ts[i].line && !tok_non_str_one(next, [";", "}"]) { return false }
     }
     true
 }
@@ -310,18 +326,18 @@ priv fn ts_obj_pattern_binds(ts: [JsTok], ends: [u64], start: u64, end: u64, tar
     let a = start
     let k = start
     while k <= end {
-        if k == end || ts[k].text == "," {
+        if k == end || tok_punct(ts[k], ",") {
             if a < k {
                 let p = a
-                if ts[p].text == "..." {
+                if tok_op(ts[p], "...") {
                     if ts_pattern_binds(ts, ends, p + 1, k, target) { return true }
                 } else {
-                    let scan = if ts[p].text == "[" && ends[p] < k { ends[p] + 1 } else { p }
+                    let scan = if tok_punct(ts[p], "[") && ends[p] < k { ends[p] + 1 } else { p }
                     let colon = k
                     let q = scan
                     while q < k {
-                        if ts[q].text == ":" { colon = q; break }
-                        if ts[q].text == "=" { break }
+                        if tok_punct(ts[q], ":") { colon = q; break }
+                        if tok_op(ts[q], "=") { break }
                         if ends[q] < k { q = ends[q] }
                         q += 1
                     }
@@ -345,15 +361,15 @@ priv fn ts_pattern_binds(ts: [JsTok], ends: [u64], start: u64, end: u64, target:
     let a = start
     let k = start
     while k <= end {
-        if k == end || ts[k].text == "," {
+        if k == end || tok_punct(ts[k], ",") {
             let p = a
-            while p < k && is_one(ts[p].text, ["...", "public", "private", "protected", "readonly", "override"]) {
+            while p < k && tok_non_str_one(ts[p], ["...", "public", "private", "protected", "readonly", "override"]) {
                 p += 1
             }
             if p < k {
-                if ts[p].text == "{" && ends[p] < k {
+                if tok_punct(ts[p], "{") && ends[p] < k {
                     if ts_obj_pattern_binds(ts, ends, p + 1, ends[p], target) { return true }
-                } else if ts[p].text == "[" && ends[p] < k {
+                } else if tok_punct(ts[p], "[") && ends[p] < k {
                     if ts_pattern_binds(ts, ends, p + 1, ends[p], target) { return true }
                 } else if ts[p].kind == JTK_IDENT && ts[p].text == target {
                     return true
@@ -375,9 +391,9 @@ priv fn ts_arrow_expr_end(ts: [JsTok], ends: [u64], start: u64) -> u64 {
             k = ends[k] + 1
             continue
         }
-        if is_one(ts[k].text, [";", ",", ")", "]", "}"]) { break }
+        if tok_non_str_one(ts[k], [";", ",", ")", "]", "}"]) { break }
         if k > start && ts[k].line > ts[k - 1].line {
-            let prev_cont = is_one(ts[k - 1].text, [
+            let prev_cont = tok_non_str_one(ts[k - 1], [
                 "=", "+", "-", "*", "/", "%", "**", "&&", "||", "??", "?", ":", ".", "?.", "=>", "("
             ])
             if !prev_cont && !is_next_continuation_tok(ts[k]) { break }
@@ -404,18 +420,18 @@ priv struct TsBlock {
 priv fn ts_is_obj_literal_brace(ts: [JsTok], i: u64, parent_is_obj: bool, is_class: bool, is_fn: bool) -> bool {
     if is_class || is_fn || i == 0 { return false }
     let prev = ts[i - 1]
-    if is_one(prev.text, [
+    if tok_non_str_one(prev, [
         "=", "(", "[", ",", "?", "&&", "||", "??", "??=", "||=", "&&=", "!", "~", "+", "-", "...",
         "return", "throw", "yield", "await", "of", "in"
     ]) {
         return true
     }
-    if prev.text == "default" && i >= 2 && ts[i - 2].text == "export" { return true }
-    if prev.text == ":" {
+    if tok_ident(prev, "default") && i >= 2 && tok_ident(ts[i - 2], "export") { return true }
+    if tok_punct(prev, ":") {
         if parent_is_obj { return true }
-        if i >= 2 && ts[i - 2].text == "default" { return false }
+        if i >= 2 && tok_ident(ts[i - 2], "default") { return false }
         if i >= 2 && ts[i - 2].kind == JTK_IDENT &&
-           (i == 2 || is_one(ts[i - 3].text, [";", "{", "}"])) {
+           (i == 2 || tok_non_str_one(ts[i - 3], [";", "{", "}"])) {
             return false
         }
         // Reject `case <expr>: {` inside switch statements.
@@ -424,9 +440,9 @@ priv fn ts_is_obj_literal_brace(ts: [JsTok], i: u64, parent_is_obj: bool, is_cla
         while k > 0 && steps < 32 {
             k -= 1
             steps += 1
-            if ts[k].text == "case" { return false }
-            if ts[k].text == "?" { return true }
-            if is_one(ts[k].text, [";", "{", "}"]) { break }
+            if tok_ident(ts[k], "case") { return false }
+            if tok_punct(ts[k], "?") { return true }
+            if tok_non_str_one(ts[k], [";", "{", "}"]) { break }
         }
         return true
     }
@@ -436,20 +452,20 @@ priv fn ts_is_obj_literal_brace(ts: [JsTok], i: u64, parent_is_obj: bool, is_cla
 priv fn ts_is_decl_head(ts: [JsTok], i: u64, blk: TsBlock, pdepth: u64) -> bool {
     if pdepth > blk.base_pdepth || blk.in_obj { return false }
     let head = i
-    if ts[i].text == "function" && head > 0 && ts[head - 1].text == "async" { head -= 1 }
-    if ts[i].text == "class" && head > 0 && ts[head - 1].text == "abstract" { head -= 1 }
+    if ts[i].text == "function" && head > 0 && tok_ident(ts[head - 1], "async") { head -= 1 }
+    if ts[i].text == "class" && head > 0 && tok_ident(ts[head - 1], "abstract") { head -= 1 }
     if head == 0 { return true }
     let prev = ts[head - 1]
-    if prev.text == "export" { return true }
-    if prev.text == "default" && head >= 2 && ts[head - 2].text == "export" { return true }
-    if is_one(prev.text, [";", "{", "}"]) { return true }
-    if prev.text == ":" {
+    if tok_ident(prev, "export") { return true }
+    if tok_ident(prev, "default") && head >= 2 && tok_ident(ts[head - 2], "export") { return true }
+    if tok_non_str_one(prev, [";", "{", "}"]) { return true }
+    if tok_punct(prev, ":") {
         return head >= 2 && ts[head - 2].kind == JTK_IDENT &&
-            (head == 2 || is_one(ts[head - 3].text, [";", "{", "}"]))
+            (head == 2 || tok_non_str_one(ts[head - 3], [";", "{", "}"]))
     }
     if prev.line < ts[head].line {
         if prev.kind == JTK_NUM || prev.kind == JTK_STR || prev.kind == JTK_REGEX ||
-           is_one(prev.text, [")", "]", "++", "--"]) {
+           tok_non_str_one(prev, [")", "]", "++", "--"]) {
             return true
         }
         if prev.kind == JTK_IDENT {
@@ -465,51 +481,51 @@ priv fn ts_is_decl_head(ts: [JsTok], i: u64, blk: TsBlock, pdepth: u64) -> bool 
 priv fn ts_is_param_list_before_brace(ts: [JsTok], open: u64, body_open: u64, in_class: bool, in_obj: bool) -> bool {
     if open == 0 { return false }
     let prev = open - 1
-    if ts[prev].text == "catch" || ts[prev].text == "function" { return true }
-    if ts[prev].text == "*" && prev > 0 && ts[prev - 1].text == "function" { return true }
+    if tok_ident(ts[prev], "catch") || tok_ident(ts[prev], "function") { return true }
+    if tok_op(ts[prev], "*") && prev > 0 && tok_ident(ts[prev - 1], "function") { return true }
     // Skip optional generic `<T>` parameter list before `(`
     let head = prev
-    if ts[head].text == ">" {
+    if tok_op(ts[head], ">") {
         let depth: u64 = 1
         while head > 0 && depth > 0 {
             head -= 1
-            if ts[head].text == ">" { depth += 1 }
-            else if ts[head].text == "<" { depth -= 1 }
+            if tok_op(ts[head], ">") { depth += 1 }
+            else if tok_op(ts[head], "<") { depth -= 1 }
         }
         if head > 0 { head -= 1 }
     }
-    if ts[head].text == "function" { return true }
-    if head > 0 && ts[head - 1].text == "function" { return true }
-    if head > 1 && ts[head - 1].text == "*" && ts[head - 2].text == "function" { return true }
+    if tok_ident(ts[head], "function") { return true }
+    if head > 0 && tok_ident(ts[head - 1], "function") { return true }
+    if head > 1 && tok_op(ts[head - 1], "*") && tok_ident(ts[head - 2], "function") { return true }
     if !in_obj && !in_class && ts[head].kind == JTK_IDENT &&
        is_one(ts[head].text, ["if", "for", "while", "with", "switch", "return", "throw", "yield", "await", "new", "typeof", "void", "delete", "case"]) {
         return false
     }
-    if ts[head].kind != JTK_IDENT && ts[head].kind != JTK_STR && ts[head].kind != JTK_NUM && ts[head].text != "]" {
+    if ts[head].kind != JTK_IDENT && ts[head].kind != JTK_STR && ts[head].kind != JTK_NUM && !tok_punct(ts[head], "]") {
         return false
     }
     // A call cannot be followed by `{` on the same line; inside a class or object literal, methods may wrap `{` onto the next line.
     if in_class || in_obj || ts[body_open].line == ts[body_open - 1].line { return true }
-    head > 0 && is_one(ts[head - 1].text, ["async", "static", "get", "set", "public", "private", "protected", "override", "*"])
+    head > 0 && tok_non_str_one(ts[head - 1], ["async", "static", "get", "set", "public", "private", "protected", "override", "*"])
 }
 
 priv fn ts_param_body_span(ts: [JsTok], ends: [u64], open: u64, in_class: bool, in_obj: bool) -> Option<(u64, u64, bool)> {
     let close = ends[open]
     if close >= ts.len() { return .None }
     let after = close + 1
-    if after < ts.len() && ts[after].text == ":" {
+    if after < ts.len() && tok_punct(ts[after], ":") {
         after = skip_ts_return_type(ts, ends, after, ts.len())
     }
     if after >= ts.len() { return .None }
-    if ts[after].text == "=>" && after + 1 < ts.len() {
+    if tok_op(ts[after], "=>") && after + 1 < ts.len() {
         let bs = after + 1
-        if ts[bs].text == "{" && ends[bs] < ts.len() {
+        if tok_punct(ts[bs], "{") && ends[bs] < ts.len() {
             return .Some((bs, ends[bs] + 1, true))
         }
         return .Some((bs, ts_arrow_expr_end(ts, ends, bs), false))
     }
-    if ts[after].text == "{" && ends[after] < ts.len() && ts_is_param_list_before_brace(ts, open, after, in_class, in_obj) {
-        let is_fn = in_class || in_obj || open == 0 || ts[open - 1].kind != JTK_IDENT || ts[open - 1].text != "catch"
+    if tok_punct(ts[after], "{") && ends[after] < ts.len() && ts_is_param_list_before_brace(ts, open, after, in_class, in_obj) {
+        let is_fn = in_class || in_obj || open == 0 || !tok_ident(ts[open - 1], "catch")
         return .Some((after, ends[after] + 1, is_fn))
     }
     .None
@@ -517,16 +533,16 @@ priv fn ts_param_body_span(ts: [JsTok], ends: [u64], open: u64, in_class: bool, 
 
 priv fn ts_fn_expr_span(ts: [JsTok], ends: [u64], name_idx: u64) -> Option<(u64, u64)> {
     let p = name_idx + 1
-    if p < ts.len() && ts[p].text == "<" {
+    if p < ts.len() && tok_op(ts[p], "<") {
         let depth: u64 = 1
         p += 1
         while p < ts.len() && depth > 0 {
-            if ts[p].text == "<" { depth += 1 }
-            else if ts[p].text == ">" { depth -= 1 }
+            if tok_op(ts[p], "<") { depth += 1 }
+            else if tok_op(ts[p], ">") { depth -= 1 }
             p += 1
         }
     }
-    if p >= ts.len() || ts[p].text != "(" || ends[p] >= ts.len() { return .None }
+    if p >= ts.len() || !tok_punct(ts[p], "(") || ends[p] >= ts.len() { return .None }
     if ts_param_body_span(ts, ends, p, false, false) is .Some((_, bend, _)) {
         return .Some((p, bend))
     }
@@ -536,11 +552,11 @@ priv fn ts_fn_expr_span(ts: [JsTok], ends: [u64], name_idx: u64) -> Option<(u64,
 priv fn ts_for_stmt_end(ts: [JsTok], ends: [u64], close_paren: u64) -> u64 {
     let body = close_paren + 1
     if body >= ts.len() { return close_paren + 1 }
-    if ts[body].text == "{" && ends[body] < ts.len() { return ends[body] + 1 }
+    if tok_punct(ts[body], "{") && ends[body] < ts.len() { return ends[body] + 1 }
     let k = body
     while k < ts.len() {
         if ends[k] < ts.len() { k = ends[k] + 1; continue }
-        if ts[k].text == ";" { return k + 1 }
+        if tok_punct(ts[k], ";") { return k + 1 }
         if k > body && ts[k].line > ts[k - 1].line && !is_next_continuation_tok(ts[k]) { break }
         k += 1
     }
@@ -560,17 +576,18 @@ priv fn ts_pop_scopes(i: u64, mut block_stack: Vec<TsBlock>, mut fn_stack: Vec<(
 }
 
 // Find the top-level `from` keyword before a module specifier string in an ES import statement.
-// Skips `{ from }` inside named import braces and `from` used as a default binding (`import from from '...'`).
+// Skips `{ from }` inside named import braces, quoted export names like `";"`, `"{"`, `"}"`,
+// and `from` used as a default binding (`import from from '...'`).
 priv fn ts_find_import_from(ts: [JsTok], start: u64) -> u64 {
     if start < ts.len() && ts[start].kind == JTK_STR { return ts.len() }
     let brace: u64 = 0
     let k = start
     while k < ts.len() {
         let t = ts[k]
-        if t.text == ";" { break }
-        if t.text == "{" { brace += 1; k += 1; continue }
-        if t.text == "}" { if brace > 0 { brace -= 1 }; k += 1; continue }
-        if brace == 0 && t.kind == JTK_IDENT && t.text == "from" &&
+        if tok_punct(t, ";") { break }
+        if tok_punct(t, "{") { brace += 1; k += 1; continue }
+        if tok_punct(t, "}") { if brace > 0 { brace -= 1 }; k += 1; continue }
+        if brace == 0 && tok_ident(t, "from") &&
            k + 1 < ts.len() && ts[k + 1].kind == JTK_STR {
             return k
         }
@@ -580,14 +597,27 @@ priv fn ts_find_import_from(ts: [JsTok], start: u64) -> u64 {
 }
 
 priv fn ts_is_import_type_modifier(ts: [JsTok], j: u64, from_idx: u64) -> bool {
-    j + 1 < from_idx && ts[j].kind == JTK_IDENT && ts[j].text == "type" && ts[j + 1].text != ","
+    j + 1 < from_idx && tok_ident(ts[j], "type") && !tok_punct(ts[j + 1], ",")
 }
 
+priv fn ts_is_named_spec_end(ts: [JsTok], idx: u64, close: u64) -> bool {
+    idx >= close || tok_punct(ts[idx], ",") || tok_punct(ts[idx], "}")
+}
+
+// Exact TypeScript grammar for a named import specifier starting with `type`:
+// - `type` followed by `,` or `}` -> value import named `type` (NOT modifier)
+// - `type as` followed by `,` or `}` -> type-only import of `as` (modifier)
+// - `type as as <ident>` followed by `,` or `}` -> type-only import of `as` aliased to `<ident>` (modifier)
+// - `type as <ident>` (including `type as as`) -> value import of `type` aliased to `<ident>` (NOT modifier)
+// - `type <ident != as>` or `type <string>` -> type-only modifier
 priv fn ts_is_named_item_type_modifier(ts: [JsTok], k: u64, close: u64) -> bool {
-    if k + 1 >= close || ts[k].kind != JTK_IDENT || ts[k].text != "type" { return false }
+    if k + 1 >= close || !tok_ident(ts[k], "type") { return false }
     if ts[k + 1].kind == JTK_STR { return true }
     if ts[k + 1].kind != JTK_IDENT { return false }
-    !(ts[k + 1].text == "as" && k + 2 < close && ts[k + 2].kind == JTK_IDENT && ts[k + 2].text != "as")
+    if ts[k + 1].text != "as" { return true }
+    if ts_is_named_spec_end(ts, k + 2, close) { return true }
+    k + 3 < close && tok_ident(ts[k + 2], "as") && ts[k + 3].kind == JTK_IDENT &&
+        ts_is_named_spec_end(ts, k + 4, close)
 }
 
 // Compute per-token mask of positions where identifier `console` is shadowed by a local
@@ -612,7 +642,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
         let cur_blk = block_stack[block_stack.len() - 1]
         let cur_fn = fn_stack[fn_stack.len() - 1]
         let t = ts[i]
-        if t.text == "{" && ends[i] < ts.len() {
+        if tok_punct(t, "{") && ends[i] < ts.len() {
             let close = ends[i]
             let is_cls = class_braces.contains(i)
             let is_fn = fn_braces.contains(i)
@@ -622,22 +652,21 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             i += 1
             continue
         }
-        if t.text == "[" { pdepth += 1; i += 1; continue }
-        if t.text == ")" || t.text == "]" { if pdepth > 0 { pdepth -= 1 }; i += 1; continue }
-        if t.text == "(" && ends[i] < ts.len() {
+        if tok_punct(t, "[") { pdepth += 1; i += 1; continue }
+        if tok_punct(t, ")") || tok_punct(t, "]") { if pdepth > 0 { pdepth -= 1 }; i += 1; continue }
+        if tok_punct(t, "(") && ends[i] < ts.len() {
             let close = ends[i]
             pdepth += 1
             let is_for = !cur_blk.in_obj && !cur_blk.in_class &&
-                ((i > 0 && ts[i - 1].kind == JTK_IDENT && ts[i - 1].text == "for") ||
-                 (i > 1 && ts[i - 1].kind == JTK_IDENT && ts[i - 1].text == "await" &&
-                  ts[i - 2].kind == JTK_IDENT && ts[i - 2].text == "for"))
+                ((i > 0 && tok_ident(ts[i - 1], "for")) ||
+                 (i > 1 && tok_ident(ts[i - 1], "await") && tok_ident(ts[i - 2], "for")))
             if is_for {
                 for_stack.push((i, ts_for_stmt_end(ts, ends, close)))
                 i += 1
                 continue
             }
             if ts_param_body_span(ts, ends, i, cur_blk.in_class, cur_blk.in_obj) is .Some((bstart, bend, is_fn)) {
-                if is_fn && bstart < ts.len() && ts[bstart].text == "{" {
+                if is_fn && bstart < ts.len() && tok_punct(ts[bstart], "{") {
                     let _ = fn_braces.insert(bstart)
                 }
                 if ts_pattern_binds(ts, ends, i + 1, close, "console") {
@@ -648,12 +677,12 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             continue
         }
         if t.kind != JTK_IDENT { i += 1; continue }
-        let after_dot = i > 0 && is_one(ts[i - 1].text, [".", "?."])
+        let after_dot = i > 0 && tok_non_str_one(ts[i - 1], [".", "?."])
         if after_dot { i += 1; continue }
         // Single unparenthesized arrow parameter: `x => { ... }` or `console => ...`
-        if i + 2 < ts.len() && ts[i + 1].text == "=>" {
+        if i + 2 < ts.len() && tok_op(ts[i + 1], "=>") {
             let bs = i + 2
-            if ts[bs].text == "{" && ends[bs] < ts.len() {
+            if tok_punct(ts[bs], "{") && ends[bs] < ts.len() {
                 let _ = fn_braces.insert(bs)
                 if t.text == "console" { ts_mark_shadow(mut shadowed, bs, ends[bs] + 1) }
             } else if t.text == "console" {
@@ -664,7 +693,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
         }
         // Class static initialization block: `static { ... }` (own `var` scope)
         if t.text == "static" && cur_blk.in_class && i + 1 < ts.len() &&
-           ts[i + 1].text == "{" && ends[i + 1] < ts.len() {
+           tok_punct(ts[i + 1], "{") && ends[i + 1] < ts.len() {
             let _ = fn_braces.insert(i + 1)
             i += 1
             continue
@@ -675,13 +704,13 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
         if is_one(t.text, ["namespace", "module"]) && !cur_blk.in_obj && !cur_blk.in_class &&
            pdepth == cur_blk.base_pdepth && i + 2 < ts.len() && ts[i + 1].kind == JTK_IDENT &&
            ts[i + 1].line == t.line &&
-           (i == 0 || ts[i - 1].text != "declare") &&
-           !(i > 1 && ts[i - 1].text == "export" && ts[i - 2].text == "declare") {
+           (i == 0 || !tok_ident(ts[i - 1], "declare")) &&
+           !(i > 1 && tok_ident(ts[i - 1], "export") && tok_ident(ts[i - 2], "declare")) {
             let k = i + 1
             let binds_console = ts[k].text == "console"
             k += 1
-            while k + 1 < ts.len() && ts[k].text == "." && ts[k + 1].kind == JTK_IDENT { k += 2 }
-            if k < ts.len() && ts[k].text == "{" && ends[k] < ts.len() {
+            while k + 1 < ts.len() && tok_punct(ts[k], ".") && ts[k + 1].kind == JTK_IDENT { k += 2 }
+            if k < ts.len() && tok_punct(ts[k], "{") && ends[k] < ts.len() {
                 let _ = fn_braces.insert(k)
                 if binds_console { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
                 i += 1
@@ -690,15 +719,15 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
         }
         // Class declaration/expression: track body brace & optional `class console`
         if t.text == "class" &&
-           !(i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", ":", ",", "}", "=", ";", "<"])) {
+           !(i + 1 < ts.len() && tok_non_str_one(ts[i + 1], ["(", ":", ",", "}", "=", ";", "<"])) {
             let is_decl = ts_is_decl_head(ts, i, cur_blk, pdepth)
             let k = i + 1
             let named_console = k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "console"
-            while k < ts.len() && ts[k].text != "{" && ts[k].text != ";" {
+            while k < ts.len() && !tok_punct(ts[k], "{") && !tok_punct(ts[k], ";") {
                 if ends[k] < ts.len() { k = ends[k] }
                 k += 1
             }
-            if k < ts.len() && ts[k].text == "{" && ends[k] < ts.len() {
+            if k < ts.len() && tok_punct(ts[k], "{") && ends[k] < ts.len() {
                 let _ = class_braces.insert(k)
                 if named_console {
                     if is_decl { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
@@ -714,7 +743,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
         if t.text == "function" {
             let is_decl = ts_is_decl_head(ts, i, cur_blk, pdepth)
             let k = i + 1
-            if k < ts.len() && ts[k].text == "*" { k += 1 }
+            if k < ts.len() && tok_op(ts[k], "*") { k += 1 }
             if k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "console" {
                 if is_decl {
                     ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close)
@@ -726,7 +755,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             continue
         }
         // Value `import` bindings (`import console from ...`, `import { console }`, `import { "x-y" as console }`, `import * as console`)
-        if t.text == "import" && (i + 1 >= ts.len() || !is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"])) {
+        if t.text == "import" && (i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"])) {
             let j = i + 1
             let from_idx = ts_find_import_from(ts, j)
             let is_type = false
@@ -738,28 +767,29 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
                 let p = j
                 let binds = false
                 while p < from_idx {
-                    if ts[p].text == "{" {
+                    if tok_punct(ts[p], "{") {
                         p += 1
-                        while p < from_idx && ts[p].text != "}" {
+                        while p < from_idx && !tok_punct(ts[p], "}") {
                             let item_type = false
                             if ts_is_named_item_type_modifier(ts, p, from_idx) {
                                 item_type = true
                                 p += 1
                             }
                             if p < from_idx && ts[p].kind == JTK_STR && p + 2 < from_idx &&
-                               ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                               tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
                                 if !item_type && ts[p + 2].text == "console" { binds = true }
                                 p += 3
                             } else if p < from_idx && ts[p].kind == JTK_IDENT {
                                 let local = ts[p].text
-                                if p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                                if p + 2 < from_idx && tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
                                     local = ts[p + 2].text
                                     p += 3
                                 } else { p += 1 }
                                 if !item_type && local == "console" { binds = true }
                             } else { p += 1 }
                         }
-                    } else if ts[p].text == "*" && p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                        if p < from_idx { p += 1 }
+                    } else if tok_op(ts[p], "*") && p + 2 < from_idx && tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
                         if ts[p + 2].text == "console" { binds = true }
                         p += 3
                     } else if ts[p].kind == JTK_IDENT {
@@ -782,7 +812,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             let p = i + 1
             while p < ts.len() {
                 let pat_start = p
-                while p < ts.len() && !is_one(ts[p].text, ["=", ":", ",", ";", ")", "in", "of"]) {
+                while p < ts.len() && !tok_non_str_one(ts[p], ["=", ":", ",", ";", ")", "in", "of"]) {
                     if ends[p] < ts.len() { p = ends[p] }
                     p += 1
                 }
@@ -794,15 +824,15 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
                     } else { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
                 }
                 // Skip optional `: Type` and `= Initializer`
-                while p < ts.len() && !is_one(ts[p].text, [",", ";", ")", "in", "of"]) {
+                while p < ts.len() && !tok_non_str_one(ts[p], [",", ";", ")", "in", "of"]) {
                     if ends[p] < ts.len() { p = ends[p] + 1; continue }
                     if p > pat_start && ts[p].line > ts[p - 1].line && !is_next_continuation_tok(ts[p]) &&
-                       !is_one(ts[p - 1].text, ["=", ":", "+", "-", "*", "/", "&&", "||", "??", "?", "=>", "("]) {
+                       !tok_non_str_one(ts[p - 1], ["=", ":", "+", "-", "*", "/", "&&", "||", "??", "?", "=>", "("]) {
                         break
                     }
                     p += 1
                 }
-                if p < ts.len() && ts[p].text == "," { p += 1; continue }
+                if p < ts.len() && tok_punct(ts[p], ",") { p += 1; continue }
                 break
             }
         }
@@ -817,7 +847,7 @@ priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], t
     let ternary_line: u32 = 0
     for i in 0..ts.len() {
         let t = ts[i]
-        if t.text == "?" { ternary_line = t.line }
+        if tok_punct(t, "?") { ternary_line = t.line }
         if t.kind != JTK_IDENT { continue }
         let line = t.line.to_u64()
         // Check `debugger` statements only (never object keys, property accesses, strings, or comments).
@@ -832,9 +862,9 @@ priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], t
         }
         // Check `console.log(` / `console.debug(` (skip when `console` is shadowed in scope)
         if !skip_log && !(i < shadowed_console.len() && shadowed_console[i]) &&
-           t.text == "console" && i + 3 < ts.len() && ts[i + 1].text == "." &&
-           is_one(ts[i + 2].text, ["log", "debug"]) && ts[i + 3].text == "(" &&
-           (i == 0 || !is_one(ts[i - 1].text, [".", "?."])) {
+           t.text == "console" && i + 3 < ts.len() && tok_punct(ts[i + 1], ".") &&
+           ts[i + 2].kind == JTK_IDENT && is_one(ts[i + 2].text, ["log", "debug"]) && tok_punct(ts[i + 3], "(") &&
+           (i == 0 || !tok_non_str_one(ts[i - 1], [".", "?."])) {
             let call = "console.${ts[i + 2].text}"
             let enc = ts_enclosing_symbol(ts, i)
             let sym = if enc.is_empty() { call.clone() } else { "$call in $enc" }
@@ -847,13 +877,12 @@ priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], t
         // Check `: any` and `as any` in TypeScript code
         if !is_ts || t.text != "any" { continue }
         if i == 0 { continue }
-        let prev = ts[i - 1].text
-        let next_bad = i + 1 < ts.len() && is_one(ts[i + 1].text, [".", "("])
+        let next_bad = i + 1 < ts.len() && tok_non_str_one(ts[i + 1], [".", "("])
         if next_bad { continue }
-        let is_as_any = prev == "as"
-        let is_colon_any = prev == ":" && ternary_line != t.line &&
+        let is_as_any = tok_ident(ts[i - 1], "as")
+        let is_colon_any = tok_punct(ts[i - 1], ":") && ternary_line != t.line &&
             (i + 1 == ts.len() || ts[i + 1].line > t.line ||
-             is_one(ts[i + 1].text, [",", ")", ";", "=", "|", "&", "[", ">", "{", "=>", "}"]))
+             tok_non_str_one(ts[i + 1], [",", ")", ";", "=", "|", "&", "[", ">", "{", "=>", "}"]))
         if !is_as_any && !is_colon_any { continue }
         if ts_has_justification(comments, line) { continue }
         let form = if is_as_any { "as any" } else { ": any" }
@@ -881,9 +910,9 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, src: [u8], ts: [JsTok], 
     let import_mask = Vec.filled<bool>(ts.len(), false)
     let i: u64 = 0
     while i < ts.len() {
-        if ts[i].kind != JTK_IDENT || ts[i].text != "import" { i += 1; continue }
-        if i > 0 && is_one(ts[i - 1].text, [".", "?."]) { i += 1; continue }
-        if i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"]) { i += 1; continue }
+        if !tok_ident(ts[i], "import") { i += 1; continue }
+        if i > 0 && tok_non_str_one(ts[i - 1], [".", "?."]) { i += 1; continue }
+        if i + 1 < ts.len() && tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"]) { i += 1; continue }
         let stmt_start = i
         let j = i + 1
         // Side-effect import: `import './styles.css'`
@@ -894,24 +923,24 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, src: [u8], ts: [JsTok], 
         if ts_is_import_type_modifier(ts, j, from_idx) { j += 1 }
         let stmt_end = from_idx + 1
         if stmt_end < ts.len() && ts[stmt_end].kind == JTK_STR { stmt_end += 1 }
-        if stmt_end < ts.len() && ts[stmt_end].text == ";" { stmt_end += 1 }
+        if stmt_end < ts.len() && tok_punct(ts[stmt_end], ";") { stmt_end += 1 }
         for m in stmt_start..stmt_end { import_mask[m] = true }
         // Extract local binding names between `j` and `from_idx`
         let p = j
         while p < from_idx {
             let tok = ts[p]
-            if tok.text == "{" {
+            if tok_punct(tok, "{") {
                 p += 1
-                while p < from_idx && ts[p].text != "}" {
+                while p < from_idx && !tok_punct(ts[p], "}") {
                     if ts_is_named_item_type_modifier(ts, p, from_idx) { p += 1 }
                     if p < from_idx && ts[p].kind == JTK_STR && p + 2 < from_idx &&
-                       ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                       tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
                         imports.push(TsImport { name: ts[p + 2].text.clone(), line: ts[p + 2].line.to_u64() })
                         p += 3
                     } else if p < from_idx && ts[p].kind == JTK_IDENT {
                         let local = ts[p].text.clone()
                         let iline = ts[p].line.to_u64()
-                        if p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                        if p + 2 < from_idx && tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
                             local = ts[p + 2].text.clone()
                             iline = ts[p + 2].line.to_u64()
                             p += 3
@@ -921,7 +950,8 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, src: [u8], ts: [JsTok], 
                         imports.push(TsImport { name: move local, line: iline })
                     } else { p += 1 }
                 }
-            } else if tok.text == "*" && p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                if p < from_idx { p += 1 }
+            } else if tok_op(tok, "*") && p + 2 < from_idx && tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
                 imports.push(TsImport { name: ts[p + 2].text.clone(), line: ts[p + 2].line.to_u64() })
                 p += 3
             } else if tok.kind == JTK_IDENT {
@@ -973,14 +1003,14 @@ priv fn ts_collect_script_idents(src: [u8], start_line: u32, mut used: Set<str>)
     let import_mask = Vec.filled<bool>(ts.len(), false)
     let i: u64 = 0
     while i < ts.len() {
-        if ts[i].kind == JTK_IDENT && ts[i].text == "import" &&
-           (i == 0 || !is_one(ts[i - 1].text, [".", "?."])) &&
-           (i + 1 >= ts.len() || !is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"])) {
+        if tok_ident(ts[i], "import") &&
+           (i == 0 || !tok_non_str_one(ts[i - 1], [".", "?."])) &&
+           (i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"])) {
             let k = ts_find_import_from(ts, i + 1)
             if k < ts.len() {
                 let end = k + 1
                 if end < ts.len() && ts[end].kind == JTK_STR { end += 1 }
-                if end < ts.len() && ts[end].text == ";" { end += 1 }
+                if end < ts.len() && tok_punct(ts[end], ";") { end += 1 }
                 for m in i..end { import_mask[m] = true }
                 i = end
                 continue

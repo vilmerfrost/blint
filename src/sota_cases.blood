@@ -1816,12 +1816,157 @@ priv fn qa_recheck2_regressions() -> bool
     m_res.stdout == "1"
 }
 
+// QA Re-Check #3 regressions:
+// 1. Token-kind guard for quoted punctuation export names `";"`, `"{"`, `"}"` as `console` (and other aliases).
+// 2. Exact TypeScript `type` modifier grammar in named import specifiers (`type`, `type as`, `type as foo`,
+//    `type as as`, `type as as Foo`, `type Foo`, `type ";" as Bar`).
+// 3. 2-Pass RHS-before-LHS evaluation for Python simultaneous tuple assignment (`a, b = [], a` and swap `a, b = b, a`).
+priv fn qa_recheck3_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let ts_cfg = Config { packs: ["ts"] }
+    // 1. Quoted punctuation export names shadowing `console` must never be misparsed as punctuation.
+    for keep_src in [
+        "import { \";\" as console } from './side.js';\nconsole.log('saved');\n",
+        "import { \"{\" as console } from './side.js';\nconsole.log('saved');\n",
+        "import { \"}\" as console } from './side.js';\nconsole.log('saved');\n",
+        "import { \",\" as console } from './side.js';\nconsole.log('saved');\n",
+        "import { \"from\" as console } from './side.js';\nconsole.log('saved');\n",
+        "import { \"[\" as console } from './side.js';\nconsole.log('saved');\n",
+        "import { type as console } from './side.js';\nconsole.log('saved');\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/qp.ts", keep_src, mut r)
+        if !r.findings.is_empty() { return false }
+        if fix_ts(ts_cfg, "src/qp.ts", keep_src) != keep_src { return false }
+    }
+    // Type-only quoted punctuation and `type as as console` must NOT shadow runtime `console`.
+    for drop_src in [
+        "import { type \";\" as console } from './side.js';\nconsole.log('GLOBAL');\n",
+        "import { type \"{\" as console } from './side.js';\nconsole.log('GLOBAL');\n",
+        "import { type \"}\" as console } from './side.js';\nconsole.log('GLOBAL');\n",
+        "import { type as as console } from './side.js';\nconsole.log('GLOBAL');\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/qp_drop.ts", drop_src, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/qp_drop.ts", drop_src) != "import './side.js';\n" { return false }
+    }
+
+    // 2. Exact TypeScript `type` modifier grammar in named import specifiers.
+    if fix_ts(ts_cfg, "src/t1.js", "import unused, { type as as } from './side.js';\nconsole.info(as);\n") !=
+       "import { type as as } from './side.js';\nconsole.info(as);\n" { return false }
+    if fix_ts(ts_cfg, "src/t2.js", "import unused, { type as foo } from './side.js';\nconsole.info(foo);\n") !=
+       "import { type as foo } from './side.js';\nconsole.info(foo);\n" { return false }
+    if fix_ts(ts_cfg, "src/t3.js", "import unused, { type } from './side.js';\nconsole.info(type);\n") !=
+       "import { type } from './side.js';\nconsole.info(type);\n" { return false }
+    if fix_ts(ts_cfg, "src/t4.ts", "import unused, { type as } from './side.js';\nexport type T = as;\n") !=
+       "import { type as } from './side.js';\nexport type T = as;\n" { return false }
+    if fix_ts(ts_cfg, "src/t5.ts", "import { type as } from './side.js';\nexport const ok = 1;\n") !=
+       "import './side.js';\nexport const ok = 1;\n" { return false }
+    if fix_ts(ts_cfg, "src/t6.ts", "import unused, { type as as Foo } from './side.js';\nexport type T = Foo;\n") !=
+       "import { type as as Foo } from './side.js';\nexport type T = Foo;\n" { return false }
+    if fix_ts(ts_cfg, "src/t7.ts", "import { type as as Foo } from './side.js';\nexport const ok = 1;\n") !=
+       "import './side.js';\nexport const ok = 1;\n" { return false }
+    if fix_ts(ts_cfg, "src/t8.js", "import unused, { \";\" as a, \"{\" as b, \"}\" as c } from './side.js';\nconsole.info(a, b, c);\n") !=
+       "import { \";\" as a, \"{\" as b, \"}\" as c } from './side.js';\nconsole.info(a, b, c);\n" { return false }
+    for clean_ts in [
+        "import { type as as } from './side.js';\nconsole.info(as);\n",
+        "import { type as } from './side.js';\nexport type T = as;\n",
+        "import { type as as Foo } from './side.js';\nexport type T = Foo;\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/t_clean.ts", clean_ts, mut r)
+        if !r.findings.is_empty() { return false }
+    }
+
+    // 3. Python 2-pass RHS-before-LHS simultaneous tuple assignment (`a, b = [], a` and swap `a, b = b, a`).
+    let py_cfg = Config { packs: ["python"] }
+    for bad_py in [
+        "import body_rules as br\na = br.SIZES\na, b = [], a\nb.clear()\ndef test_sizes():\n    for size in br.SIZES:\n        assert size\n",
+        "import body_rules as br\na = br.SIZES\nb = []\na, b = b, a\nb.clear()\ndef test_sizes():\n    for size in br.SIZES:\n        assert size\n",
+        "import body_rules as br\ndef test_sizes():\n    a = br.SIZES\n    a, b = [], a\n    b.clear()\n    for size in br.SIZES:\n        assert size\n",
+        "import body_rules as br\ndef test_sizes():\n    a = br.SIZES\n    b = []\n    a, b = b, a\n    b.clear()\n    for size in br.SIZES:\n        assert size\n",
+        "def test_local_tuple():\n    sizes = [1, 2]\n    a = sizes\n    a, b = [], a\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        "def test_local_swap():\n    sizes = [1, 2]\n    a = sizes\n    b = []\n    a, b = b, a\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        "def test_branch_swap(flag):\n    sizes = [1, 2]\n    a = sizes\n    b = []\n    if flag:\n        a, b = b, a\n        b.clear()\n    for size in sizes:\n        assert size\n",
+        "import body_rules as br\nm = br\nm, n = object(), m\nn.SIZES.clear()\ndef test_mod_tuple():\n    for size in br.SIZES:\n        assert size\n",
+        "import body_rules as br\nm = br\nn = object()\nm, n = n, m\nn.SIZES.clear()\ndef test_mod_swap():\n    for size in br.SIZES:\n        assert size\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "tests/test_py_tuple_bad.py", bad_py, mut r)
+        if !contains_rule(r, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+    for clean_py in [
+        "import body_rules as br\na = br.SIZES\nb = []\na, b = b, a\na.clear()\ndef test_sizes():\n    for size in br.SIZES:\n        assert size\n",
+        "def test_local_swap_clean():\n    sizes = [1, 2]\n    a = sizes\n    b = []\n    a, b = b, a\n    a.clear()\n    for size in sizes:\n        assert size\n",
+        "import body_rules as br\nimport other_rules as ot\na = br.SIZES\nb = ot.ITEMS\na, b = b, a\nb.clear()\ndef test_items_clean():\n    for item in ot.ITEMS:\n        assert item\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "tests/test_py_tuple_clean.py", clean_py, mut r)
+        if contains_rule(r, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+
+    // End-to-end `blint fix --pack ts` + `blint check --pack ts` + live Node execution for all 3 quoted punct + `type as as`.
+    let tmp = std.r#test.TempDir.with_prefix("blint-rc3")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let side_js = "globalThis.__saved = [];\nconst fakeConsole = { log(m) { globalThis.__saved.push(m); } };\nconst typeVal = 1;\nexport default 0;\nexport { fakeConsole as \";\", fakeConsole as \"{\", fakeConsole as \"}\", typeVal as type };\n"
+    let semi_js = "import { \";\" as console } from './side.js';\nconsole.log('saved');\n"
+    let lbrace_js = "import { \"{\" as console } from './side.js';\nconsole.log('saved');\n"
+    let rbrace_js = "import { \"}\" as console } from './side.js';\nconsole.log('saved');\n"
+    let type_as_as_js = "import unused, { type as as } from './side.js';\nconsole.info(as);\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("src/side.js", side_js),
+        ("src/semi.js", semi_js.clone()),
+        ("src/lbrace.js", lbrace_js.clone()),
+        ("src/rbrace.js", rbrace_js.clone()),
+        ("src/type_as_as.js", type_as_as_js),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    if (pinned(root, "src/semi.js", 65536) ?? "") != semi_js { return false }
+    if (pinned(root, "src/lbrace.js", 65536) ?? "") != lbrace_js { return false }
+    if (pinned(root, "src/rbrace.js", 65536) ?? "") != rbrace_js { return false }
+    if (pinned(root, "src/type_as_as.js", 65536) ?? "") != "import { type as as } from './side.js';\nconsole.info(as);\n" { return false }
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+
+    let node_p = std.sys.command("node")
+    node_p.cwd = root.clone()
+    node_p.args = [
+        "--input-type=module", "-e",
+        "await import('./src/semi.js'); await import('./src/lbrace.js'); await import('./src/rbrace.js'); process.stdout.write(globalThis.__saved.join('|'));"
+    ]
+    node_p.timeout_ns = 15000000000
+    let p_res = std.sys.Process.run(node_p) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    if p_res.stdout != "saved|saved|saved" { return false }
+
+    let node_t = std.sys.command("node")
+    node_t.cwd = root.clone()
+    node_t.args = ["./src/type_as_as.js"]
+    node_t.timeout_ns = 15000000000
+    let t_res = std.sys.Process.run(node_t) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    t_res.stdout.trim() == "1"
+}
+
 priv fn sota_cold_stress4_blockers_and_precision() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
     cold_stress4_runtime_fixers()? && cold_stress4_precision_cases() &&
-        astra_fn_regression_cases()? && qa_audit6_regressions()? && qa_recheck2_regressions()?
+        astra_fn_regression_cases()? && qa_audit6_regressions()? && qa_recheck2_regressions()? &&
+        qa_recheck3_regressions()?
 }
 
 // Torture #51: Independent QA audit regression suite (all items).
@@ -1874,6 +2019,9 @@ test "QA audit 6 fixes (object methods, TS namespace, expr/var scopes, Python al
 }
 test "QA re-check #2 fixes (keyword object methods, legacy TS module, ES2022 quoted imports, mixed import fixed point, Python alias tracking)" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_recheck2_regressions()? }
+}
+test "QA re-check #3 fixes (quoted punctuation imports, TS type modifier grammar, Python simultaneous tuple assignment)" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_recheck3_regressions()? }
 }
 test "Cold Stress Test #4 runtime fixer blockers and secrets/Python precision" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress4_blockers_and_precision()? }

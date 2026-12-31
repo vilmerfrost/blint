@@ -774,54 +774,81 @@ priv fn invalidate_py_target(target: str, mut module_vars: Set<str>, module_grou
     for name in drop { invalidate_known_group(name, mut module_vars, module_group) }
 }
 
+priv enum PyFileAliasAction {
+    Unlink { lhs: str },
+    ModAlias { lhs: str, canon_mod: str },
+    ValAlias { lhs: str, root: str },
+}
+
 priv fn track_py_file_aliases(ts: [JsTok], ends: [u64], k: u64, in_local: bool, module_vars: Set<str>,
                               module_group: Map<str, u64>,
                               mut mod_val: Map<str, str>, mut mod_mod: Map<str, str>,
                               mut local_val: Map<str, str>, mut local_mod: Map<str, str>) {
     let .Some((pairs, _)) = parse_py_assign_stmt(ts, ends, k, ts.len()) else { return }
+    // Pass 1: resolve every RHS against pre-assignment alias maps (Python evaluates all RHS before LHS).
+    let actions: Vec<PyFileAliasAction> = []
     for pair in pairs {
         let lhs = pair.lhs.clone()
+        let resolved = false
         if pair.rhs_start < pair.rhs_end {
             if py_bare_ident_rhs(ts, ends, pair.rhs_start, pair.rhs_end) is .Some(rhs_ident) {
                 if resolve_py_mod_name(rhs_ident, module_vars, local_mod, mod_mod, in_local) is .Some(canon_mod) {
-                    if rhs_ident != lhs {
-                        if in_local {
-                            local_mod.insert(lhs.clone(), move canon_mod)
-                            local_val.insert(move lhs, "@none")
-                        } else {
-                            mod_mod.insert(lhs.clone(), move canon_mod)
-                            let _ = mod_val.remove(lhs)
-                        }
+                    if rhs_ident != lhs || pairs.len() > 1 {
+                        actions.push(PyFileAliasAction.ModAlias { lhs: lhs.clone(), canon_mod: move canon_mod })
                     }
-                    continue
+                    resolved = true
                 }
             }
-            if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, module_vars, local_mod, mod_mod, in_local) is .Some(rhs_key) {
-                if rhs_key == lhs { continue }
-                let root = if rhs_key.starts_with("@attr:") {
-                    rhs_key
-                } else {
-                    resolve_py_val_alias(rhs_key, local_val, mod_val, in_local) ?? rhs_key
-                }
-                if root.starts_with("@attr:") || module_vars.contains(root) || module_group.contains(root) {
-                    if in_local {
-                        local_val.insert(lhs.clone(), move root)
-                        local_mod.insert(move lhs, "@none")
+            if !resolved {
+                if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, module_vars, local_mod, mod_mod, in_local) is .Some(rhs_key) {
+                    let root = if rhs_key.starts_with("@attr:") {
+                        rhs_key.clone()
                     } else {
-                        mod_val.insert(lhs.clone(), move root)
-                        let _ = mod_mod.remove(lhs)
+                        resolve_py_val_alias(rhs_key, local_val, mod_val, in_local) ?? rhs_key.clone()
                     }
-                    continue
+                    if rhs_key == lhs && pairs.len() == 1 {
+                        resolved = true
+                    } else if root.starts_with("@attr:") || module_vars.contains(root) || module_group.contains(root) {
+                        actions.push(PyFileAliasAction.ValAlias { lhs: lhs.clone(), root: move root })
+                        resolved = true
+                    }
                 }
             }
         }
-        // Rebound to a non-alias expression: unlink from any previous alias target or module alias.
-        if in_local {
-            local_val.insert(lhs.clone(), "@none")
-            local_mod.insert(move lhs, "@none")
-        } else {
-            let _ = mod_val.remove(lhs)
-            let _ = mod_mod.remove(lhs)
+        if !resolved {
+            actions.push(PyFileAliasAction.Unlink { lhs: move lhs })
+        }
+    }
+    // Pass 2: apply all LHS updates after every RHS has been resolved.
+    for act in move actions {
+        match move act {
+            PyFileAliasAction.ModAlias { lhs, canon_mod } => {
+                if in_local {
+                    local_mod.insert(lhs.clone(), move canon_mod)
+                    local_val.insert(move lhs, "@none")
+                } else {
+                    mod_mod.insert(lhs.clone(), move canon_mod)
+                    let _ = mod_val.remove(lhs)
+                }
+            },
+            PyFileAliasAction.ValAlias { lhs, root } => {
+                if in_local {
+                    local_val.insert(lhs.clone(), move root)
+                    local_mod.insert(move lhs, "@none")
+                } else {
+                    mod_val.insert(lhs.clone(), move root)
+                    let _ = mod_mod.remove(lhs)
+                }
+            },
+            PyFileAliasAction.Unlink { lhs } => {
+                if in_local {
+                    local_val.insert(lhs.clone(), "@none")
+                    local_mod.insert(move lhs, "@none")
+                } else {
+                    let _ = mod_val.remove(lhs)
+                    let _ = mod_mod.remove(lhs)
+                }
+            },
         }
     }
 }
@@ -1365,49 +1392,93 @@ priv fn bind_assigned_var(lhs: str, ts: [JsTok], ends: [u64], rhs_start: u64, rh
     }
 }
 
-priv fn bind_py_assign_pair(pair: PyAssignPair, ts: [JsTok], ends: [u64],
-                            mut known: Set<str>, mut group: Map<str, u64>, mut next_gid: u64,
-                            mut mod_alias: Map<str, str>) {
-    let lhs = pair.lhs
+priv enum PyLocalAssignAction {
+    Unlink { lhs: str },
+    ModAlias { lhs: str, canon_mod: str },
+    JoinGroup { lhs: str, gid: u64, is_nonempty: bool },
+    FreshNonempty { lhs: str },
+}
+
+priv fn bind_py_assign_pairs(pairs: [PyAssignPair], ts: [JsTok], ends: [u64],
+                             mut known: Set<str>, mut group: Map<str, u64>, mut next_gid: u64,
+                             mut mod_alias: Map<str, str>) {
     let empty_m = Map.new<str, str>()
-    if pair.rhs_start < pair.rhs_end {
-        if py_bare_ident_rhs(ts, ends, pair.rhs_start, pair.rhs_end) is .Some(rhs_ident) {
-            if resolve_py_mod_name(rhs_ident, known, mod_alias, empty_m, true) is .Some(canon_mod) {
-                if rhs_ident != lhs {
-                    mod_alias.insert(lhs.clone(), move canon_mod)
-                    let _ = group.remove(lhs)
-                    let _ = known.remove(lhs)
-                    let _ = known.remove("@mod:$lhs")
+    // Pass 1: evaluate every RHS against pre-assignment state.
+    let actions: Vec<PyLocalAssignAction> = []
+    for pair in pairs {
+        let lhs = pair.lhs.clone()
+        let resolved = false
+        if pair.rhs_start < pair.rhs_end {
+            if py_bare_ident_rhs(ts, ends, pair.rhs_start, pair.rhs_end) is .Some(rhs_ident) {
+                if resolve_py_mod_name(rhs_ident, known, mod_alias, empty_m, true) is .Some(canon_mod) {
+                    if rhs_ident != lhs || pairs.len() > 1 {
+                        actions.push(PyLocalAssignAction.ModAlias { lhs: lhs.clone(), canon_mod: move canon_mod })
+                    }
+                    resolved = true
                 }
-                return
+            }
+            if !resolved {
+                if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, known, mod_alias, empty_m, true) is .Some(rhs_name) {
+                    if rhs_name == lhs && pairs.len() == 1 {
+                        resolved = true
+                    } else {
+                        let rhs_is_attr = rhs_name.starts_with("@attr:")
+                        let rhs_valid = if rhs_is_attr {
+                            !known.contains("@badattr:${rhs_name[6..rhs_name.len()]}")
+                        } else {
+                            known.contains(rhs_name)
+                        }
+                        let gid = group.get(rhs_name) ?? 0u64
+                        if gid == 0 && (rhs_valid || rhs_is_attr) {
+                            next_gid += 1
+                            gid = next_gid
+                            group.insert(rhs_name.clone(), gid)
+                        }
+                        if gid != 0 {
+                            actions.push(PyLocalAssignAction.JoinGroup { lhs: lhs.clone(), gid, is_nonempty: rhs_valid })
+                            resolved = true
+                        }
+                    }
+                } else if nonempty_iterable(ts, ends, pair.rhs_start, pair.rhs_end, known) {
+                    actions.push(PyLocalAssignAction.FreshNonempty { lhs: lhs.clone() })
+                    resolved = true
+                }
             }
         }
-        let _ = mod_alias.remove(lhs)
-        if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, known, mod_alias, empty_m, true) is .Some(rhs_name) {
-            if rhs_name == lhs { return }
-            if link_alias_group(lhs, rhs_name, known, mut group, mut next_gid) {
-                let _ = known.insert(lhs.clone())
-            } else {
-                let _ = known.remove(lhs)
-            }
-            let _ = known.remove("@mod:$lhs")
-            return
+        if !resolved {
+            actions.push(PyLocalAssignAction.Unlink { lhs: move lhs })
         }
-        let _ = group.remove(lhs)
-        if nonempty_iterable(ts, ends, pair.rhs_start, pair.rhs_end, known) {
-            next_gid += 1
-            group.insert(lhs.clone(), next_gid)
-            let _ = known.insert(lhs.clone())
-        } else {
-            let _ = known.remove(lhs)
-        }
-        let _ = known.remove("@mod:$lhs")
-        return
     }
-    let _ = mod_alias.remove(lhs)
-    let _ = group.remove(lhs)
-    let _ = known.remove(lhs)
-    let _ = known.remove("@mod:$lhs")
+    // Pass 2: apply all LHS updates after every RHS has been resolved.
+    for act in move actions {
+        match move act {
+            PyLocalAssignAction.ModAlias { lhs, canon_mod } => {
+                mod_alias.insert(lhs.clone(), move canon_mod)
+                let _ = group.remove(lhs)
+                let _ = known.remove(lhs)
+                let _ = known.remove("@mod:$lhs")
+            },
+            PyLocalAssignAction.JoinGroup { lhs, gid, is_nonempty } => {
+                let _ = mod_alias.remove(lhs)
+                group.insert(lhs.clone(), gid)
+                if is_nonempty { let _ = known.insert(lhs.clone()) } else { let _ = known.remove(lhs) }
+                let _ = known.remove("@mod:$lhs")
+            },
+            PyLocalAssignAction.FreshNonempty { lhs } => {
+                let _ = mod_alias.remove(lhs)
+                next_gid += 1
+                group.insert(lhs.clone(), next_gid)
+                let _ = known.insert(lhs.clone())
+                let _ = known.remove("@mod:$lhs")
+            },
+            PyLocalAssignAction.Unlink { lhs } => {
+                let _ = mod_alias.remove(lhs)
+                let _ = group.remove(lhs)
+                let _ = known.remove(lhs)
+                let _ = known.remove("@mod:$lhs")
+            },
+        }
+    }
 }
 
 priv fn track_branch_alias(ts: [JsTok], ends: [u64], k: u64, a: u64, b: u64, py: bool,
@@ -1420,28 +1491,69 @@ priv fn track_branch_alias(ts: [JsTok], ends: [u64], k: u64, a: u64, b: u64, py:
         if !at_stmt { return }
         let .Some((pairs, _)) = parse_py_assign_stmt(ts, ends, k, b) else { return }
         let empty_m = Map.new<str, str>()
+        // Pass 1: resolve every RHS against pre-assignment branch maps.
+        let actions: Vec<PyLocalAssignAction> = []
         for pair in pairs {
-            let lhs = pair.lhs
+            let lhs = pair.lhs.clone()
+            let resolved = false
             if pair.rhs_start < pair.rhs_end {
                 if py_bare_ident_rhs(ts, ends, pair.rhs_start, pair.rhs_end) is .Some(rhs_ident) {
                     if resolve_py_mod_name(rhs_ident, known, bmod, empty_m, true) is .Some(canon_mod) {
-                        if rhs_ident != lhs {
-                            bmod.insert(lhs.clone(), move canon_mod)
-                            let _ = bgroup.remove(lhs)
+                        if rhs_ident != lhs || pairs.len() > 1 {
+                            actions.push(PyLocalAssignAction.ModAlias { lhs: lhs.clone(), canon_mod: move canon_mod })
                         }
-                        continue
+                        resolved = true
                     }
                 }
-                let _ = bmod.remove(lhs)
-                if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, known, bmod, empty_m, true) is .Some(rhs_name) {
-                    if rhs_name != lhs {
-                        let _ = link_alias_group(lhs, rhs_name, known, mut bgroup, mut next_gid)
+                if !resolved {
+                    if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, known, bmod, empty_m, true) is .Some(rhs_name) {
+                        if rhs_name == lhs && pairs.len() == 1 {
+                            resolved = true
+                        } else {
+                            let rhs_is_attr = rhs_name.starts_with("@attr:")
+                            let rhs_valid = if rhs_is_attr {
+                                !known.contains("@badattr:${rhs_name[6..rhs_name.len()]}")
+                            } else {
+                                known.contains(rhs_name)
+                            }
+                            let gid = bgroup.get(rhs_name) ?? 0u64
+                            if gid == 0 && (rhs_valid || rhs_is_attr) {
+                                next_gid += 1
+                                gid = next_gid
+                                bgroup.insert(rhs_name.clone(), gid)
+                            }
+                            if gid != 0 {
+                                actions.push(PyLocalAssignAction.JoinGroup { lhs: lhs.clone(), gid, is_nonempty: rhs_valid })
+                                resolved = true
+                            }
+                        }
                     }
-                    continue
                 }
             }
-            let _ = bmod.remove(lhs)
-            let _ = bgroup.remove(lhs)
+            if !resolved {
+                actions.push(PyLocalAssignAction.Unlink { lhs: move lhs })
+            }
+        }
+        // Pass 2: apply all LHS updates after every RHS has been resolved.
+        for act in move actions {
+            match move act {
+                PyLocalAssignAction.ModAlias { lhs, canon_mod } => {
+                    bmod.insert(lhs.clone(), move canon_mod)
+                    let _ = bgroup.remove(lhs)
+                },
+                PyLocalAssignAction.JoinGroup { lhs, gid, .. } => {
+                    let _ = bmod.remove(lhs)
+                    bgroup.insert(move lhs, gid)
+                },
+                PyLocalAssignAction.FreshNonempty { lhs } => {
+                    let _ = bmod.remove(lhs)
+                    let _ = bgroup.remove(lhs)
+                },
+                PyLocalAssignAction.Unlink { lhs } => {
+                    let _ = bmod.remove(lhs)
+                    let _ = bgroup.remove(lhs)
+                },
+            }
         }
         return
     }
@@ -1613,9 +1725,7 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
         // Track Python local assignments (simple, chained `a = b = x`, unpacking `a, = (x,)`, module aliases, and rebind unlinking).
         if py && stmt_start && (ts[i].kind == JTK_IDENT || token_at(ts, i, "(") || token_at(ts, i, "[")) {
             if parse_py_assign_stmt(ts, ends, i, end) is .Some((pairs, _)) {
-                for pair in pairs {
-                    bind_py_assign_pair(pair, ts, ends, mut known, mut group, mut next_gid, mut mod_alias)
-                }
+                bind_py_assign_pairs(pairs, ts, ends, mut known, mut group, mut next_gid, mut mod_alias)
             }
         }
         if token_at(ts, i, "(") || token_at(ts, i, "[") { pdepth += 1; i += 1; continue }
