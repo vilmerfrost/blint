@@ -1,6 +1,6 @@
 # blint v2.8.0
 
-Torture cases 46–54 cover Vue `<script setup>` private-helper visibility (only
+Torture cases 46–55 cover Vue `<script setup>` private-helper visibility (only
 `defineExpose(...)` or exported symbols are public API), exact `symbol` + `file:line`
 reporting in text and JSON, non-empty collection/range/guard negative cases for
 `VACUOUS_PRECONDITION_ASSERT`, polyglot `--pack vue`, `--pack ts`, and `--pack python`
@@ -111,6 +111,6 @@ check the function sizes. Run the following in this checkout before committing.
     ./blint check --repo . --pack contracts --json
     bsynth scan --repo . --json
 
-Require zero lint findings, 54/54 torture passes and zero hazards. Review must
+Require zero lint findings, 84 unit tests, 55/55 torture passes and zero hazards. Review must
 read policy from the base and always scan changed lines for credentials,
 including excluded paths.

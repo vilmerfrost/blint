@@ -262,6 +262,39 @@ priv fn bare_side_effect_import(raw_line: str, indent: str, ts: [JsTok], from_id
     .Some("${indent}import $mod_tail")
 }
 
+priv fn parse_named_import_specs(ts: [JsTok], open: u64, close: u64, is_type: bool, unused: Set<str>) -> (Vec<str>, bool, bool, bool) {
+    let kept: Vec<str> = []
+    let dropped = false
+    let has_value_spec = false
+    let kept_value_spec = false
+    let k = open + 1
+    while k < close {
+        let item_type = false
+        if ts[k].text == "type" && k + 1 < close && ts[k + 1].kind == JTK_IDENT && ts[k + 1].text != "as" {
+            item_type = true
+            k += 1
+        }
+        if ts[k].kind == JTK_IDENT {
+            let is_val = !is_type && !item_type
+            if is_val { has_value_spec = true }
+            let imported = ts[k].text.clone()
+            let local = imported.clone()
+            let rendered = if item_type { "type $imported" } else { imported.clone() }
+            if k + 2 < close && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT {
+                local = ts[k + 2].text.clone()
+                rendered = if item_type { "type $imported as $local" } else { "$imported as $local" }
+                k += 3
+            } else { k += 1 }
+            if unused.contains(local) { dropped = true }
+            else {
+                kept.push(move rendered)
+                if is_val { kept_value_spec = true }
+            }
+        } else { k += 1 }
+    }
+    (move kept, dropped, has_value_spec, kept_value_spec)
+}
+
 // Rewrite a single-line ES import by dropping unused bindings while preserving module side effects.
 // Only top-level `import type ...` statements are deleted when all bindings are unused;
 // value imports and inline-type imports (`import { type Spare } from './side.js'`, which emit
@@ -307,38 +340,41 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
         }
         return .None
     }
+    // Handle mixed `import Default, * as NS from '...'` and `import Default, { ... } from '...'`
+    if !is_type && j + 2 < from_idx && ts[j].kind == JTK_IDENT && ts[j + 1].text == "," {
+        let def_name = ts[j].text
+        let keep_def = !unused.contains(def_name)
+        let from_at = ts[from_idx].start.to_u64()
+        if from_at >= raw_line.len() { return .None }
+        let tail = raw_line[from_at..raw_line.len()]
+        if j + 5 == from_idx && ts[j + 2].text == "*" && ts[j + 3].text == "as" && ts[j + 4].kind == JTK_IDENT {
+            let ns_name = ts[j + 4].text
+            let keep_ns = !unused.contains(ns_name)
+            if keep_def && keep_ns { return .None }
+            if !keep_def && !keep_ns { return bare_side_effect_import(raw_line, indent, ts, from_idx) }
+            if keep_def { return .Some("${indent}import $def_name $tail") }
+            return .Some("${indent}import * as $ns_name $tail")
+        }
+        if ts[j + 2].text == "{" && ends[j + 2] + 1 == from_idx {
+            let (kept, dropped_named, _, kept_value_spec) = parse_named_import_specs(ts, j + 2, ends[j + 2], false, unused)
+            if keep_def && !dropped_named { return .None }
+            if !keep_def && kept.is_empty() { return bare_side_effect_import(raw_line, indent, ts, from_idx) }
+            if keep_def && kept.is_empty() { return .Some("${indent}import $def_name $tail") }
+            if keep_def { return .Some("${indent}import $def_name, { ${std.text.join(kept, ", ")} } $tail") }
+            if !kept_value_spec {
+                let mod_start = ts[from_idx + 1].start.to_u64()
+                let mod_end = ts[from_idx + 1].end.to_u64()
+                if mod_start < mod_end && mod_end <= raw_line.len() {
+                    let mod_str = raw_line[mod_start..mod_end]
+                    return .Some("${indent}import $mod_str; import { ${std.text.join(kept, ", ")} } $tail")
+                }
+            }
+            return .Some("${indent}import { ${std.text.join(kept, ", ")} } $tail")
+        }
+    }
     // Handle `import [type] { A, B as C } from '...'` (pure named imports on one line)
     if j < from_idx && ts[j].text == "{" && ends[j] + 1 == from_idx {
-        let close = ends[j]
-        let kept: Vec<str> = []
-        let dropped = false
-        let has_value_spec = false
-        let kept_value_spec = false
-        let k = j + 1
-        while k < close {
-            let item_type = false
-            if ts[k].text == "type" && k + 1 < close && ts[k + 1].kind == JTK_IDENT && ts[k + 1].text != "as" {
-                item_type = true
-                k += 1
-            }
-            if ts[k].kind == JTK_IDENT {
-                let is_val = !is_type && !item_type
-                if is_val { has_value_spec = true }
-                let imported = ts[k].text.clone()
-                let local = imported.clone()
-                let rendered = if item_type { "type $imported" } else { imported.clone() }
-                if k + 2 < close && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT {
-                    local = ts[k + 2].text.clone()
-                    rendered = if item_type { "type $imported as $local" } else { "$imported as $local" }
-                    k += 3
-                } else { k += 1 }
-                if unused.contains(local) { dropped = true }
-                else {
-                    kept.push(move rendered)
-                    if is_val { kept_value_spec = true }
-                }
-            } else { k += 1 }
-        }
+        let (kept, dropped, has_value_spec, kept_value_spec) = parse_named_import_specs(ts, j, ends[j], is_type, unused)
         if !dropped { return .None }
         if kept.is_empty() {
             if is_type {
@@ -363,7 +399,7 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     .None
 }
 
-priv fn fix_ts_scoped(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) {
+priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) {
     if !js_path(path) || text.len() > MAX_SOURCE_BYTES { return (text.clone(), only_lines.clone()) }
     let r = Report {}
     ts_pack_scan(cfg, path, text, mut r)
@@ -424,6 +460,21 @@ priv fn fix_ts_scoped(cfg: Config, path: str, text: str, only_lines: Option<Set<
         out_line += 1
     }
     (lossy(out), if has_scope { .Some(move next_allowed) } else { .None })
+}
+
+// Run to fixed point (bounded) so deleting a `console.log(...)` that was the sole
+// reference to an import (e.g. `import type { console } from './types'`) also cleans
+// up the newly unused import in the same pass and stays strictly idempotent.
+priv fn fix_ts_scoped(cfg: Config, path: str, text: str, only_lines: Option<Set<u64>>) -> (str, Option<Set<u64>>) {
+    let cur = text.clone()
+    let allowed = only_lines.clone()
+    for _ in 0..8 {
+        let (next, next_allowed) = fix_ts_once(cfg, path, cur, allowed)
+        if next == cur { return (move cur, move allowed) }
+        cur = move next
+        allowed = move next_allowed
+    }
+    (move cur, move allowed)
 }
 
 priv fn fix_ts(cfg: Config, path: str, text: str) -> str {

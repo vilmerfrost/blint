@@ -1539,11 +1539,124 @@ def test_except_skip(parent):
     !contains_rule(wr, "PY_DIRECT_CLOCK")
 }
 
+// QA Audit #6 regressions: object-method & TS namespace console shadowing, function/class expression & var
+// scope containment, Python imported-const alias mutation invalidation, type-only console import fix convergence,
+// and mixed unused default + inline-type import side-effect preservation (plus live Node execution check).
+priv fn qa_audit6_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let ts_cfg = Config { packs: ["ts"] }
+    // 1. Object methods (multiline brace, string-keyed, numeric-keyed, computed) and TS `namespace console`.
+    for keep_src in [
+        "export const f = { run(console: { log(m: string): void })\n  {\n    console.log('saved');\n  } };\n",
+        "export const f = { 'run'(console: { log(m: string): void }) { console.log('saved'); } };\n",
+        "export const f = { 0(console: { log(m: string): void }) { console.log('saved'); } };\n",
+        "export const f = { [key](console) { console.log('saved'); } };\n",
+        "export const f = { [key](console)\n  {\n    console.log('saved');\n  } };\n",
+        "namespace console { export function log(m: string) {} }\nconsole.log('saved');\n",
+        "export namespace console { export function log(m: string) {} }\nconsole.log('saved');\n",
+        "function console() {}\nconsole.log('saved');\n",
+        "class console {}\nconsole.log('saved');\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/shadow.ts", keep_src, mut r)
+        if contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/shadow.ts", keep_src) != keep_src { return false }
+    }
+
+    // 2. Named function/class expressions, arrow `var console`, and ambient `declare namespace` must NOT leak out.
+    for (src, expect_keep) in [
+        ("export const f = function console() {};\nconsole.log('GLOBAL');\n", false),
+        ("export const f = function console() {\n  console.log('saved');\n};\nconsole.log('GLOBAL');\n", true),
+        ("export const f = class console {};\nconsole.log('GLOBAL');\n", false),
+        ("export const f = class console {\n  m() { console.log('saved'); }\n};\nconsole.log('GLOBAL');\n", true),
+        ("export const f = x => {\n  var console = x;\n  console.log('saved');\n};\nconsole.log('GLOBAL');\n", true),
+        ("export const f = async x => {\n  var console = x;\n  console.log('saved');\n};\nconsole.log('GLOBAL');\n", true),
+        ("declare namespace console { export function log(m: string): void; }\nconsole.log('GLOBAL');\n", false),
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/scope.ts", src, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        let fixed = fix_ts(ts_cfg, "src/scope.ts", src)
+        if fixed.contains("console.log('GLOBAL');") { return false }
+        if expect_keep && !fixed.contains("console.log('saved');") { return false }
+    }
+
+    // 3. Python imported-module constant mutation through local/module/chained aliases.
+    let py_cfg = Config { packs: ["python"] }
+    for bad_py in [
+        "import body_rules as br\nalias = br.SIZES\nalias.clear()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\na = br.SIZES\nb = a\nb.pop()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "from body_rules import SIZES\na = SIZES\nb = a\nb[:] = []\ndef test_empty():\n    for x in SIZES:\n        assert x\n",
+        "import body_rules as br\ndef test_empty():\n    a = br.SIZES\n    b = a\n    b.remove(1)\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\ndef setup():\n    a = br.SIZES\n    del a[0]\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\ndef test_empty(flag):\n    if flag:\n        a = br.SIZES\n        a.clear()\n    for x in br.SIZES:\n        assert x\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "tests/test_alias_mut.py", bad_py, mut r)
+        if !contains_rule(r, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+    let clean_rebind = "import body_rules as br\nalias = br.SIZES\nalias = []\ndef test_ok():\n    for x in br.SIZES:\n        assert x\n"
+    let cr = Report {}
+    check_source(py_cfg, "tests/test_alias_rebind.py", clean_rebind, mut cr)
+    if contains_rule(cr, "VACUOUS_PRECONDITION_ASSERT") { return false }
+
+    // 4 & 5. End-to-end `blint fix --pack ts` on `import type { console }`, mixed `import unused, { type A }`,
+    //        and live Node execution of fixed multiline & string-keyed method fixtures proving `'saved'` still prints.
+    if fix_ts(ts_cfg, "src/m1.ts", "import unused, { type A } from './side.js';\nexport const ok = 1;\n") !=
+       "import './side.js';\nexport const ok = 1;\n" { return false }
+    if fix_ts(ts_cfg, "src/m2.ts", "import unused, { type Used } from './side.js';\nexport type T = Used;\n") !=
+       "import './side.js'; import { type Used } from './side.js';\nexport type T = Used;\n" { return false }
+    if fix_ts(ts_cfg, "src/m3.ts", "import used, { type A } from './side.js';\nexport const x = used;\n") !=
+       "import used from './side.js';\nexport const x = used;\n" { return false }
+    if fix_ts(ts_cfg, "src/m4.ts", "import unused, * as NS from './side.js';\nexport const ok = 1;\n") !=
+       "import './side.js';\nexport const ok = 1;\n" { return false }
+
+    let tmp = std.r#test.TempDir.with_prefix("blint-qa6")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let type_console_ts = "import type { console } from './types';\nconsole.log('GLOBAL');\n"
+    let mixed_imp_ts = "import unused, { type A } from './side.js';\nexport const ok = 1;\n"
+    let multiline_ts = "export const f = {\n  run(console: { log(m: string): void })\n  {\n    console.log('saved');\n  }\n};\n"
+    let string_key_ts = "const key = 'dyn';\nexport const g = {\n  'run'(console: { log(m: string): void }) { console.log('saved'); },\n  [key](console: { log(m: string): void }) { console.log('saved'); }\n};\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("src/type_console.ts", type_console_ts),
+        ("src/mixed_imp.ts", mixed_imp_ts),
+        ("src/multiline.ts", multiline_ts.clone()),
+        ("src/string_key.ts", string_key_ts.clone()),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    if (pinned(root, "src/type_console.ts", 65536) ?? "ERR") != "" { return false }
+    if (pinned(root, "src/mixed_imp.ts", 65536) ?? "") != "import './side.js';\nexport const ok = 1;\n" { return false }
+    if (pinned(root, "src/multiline.ts", 65536) ?? "") != multiline_ts { return false }
+    if (pinned(root, "src/string_key.ts", 65536) ?? "") != string_key_ts { return false }
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    // Live Node execution check on the post-fix multiline and string-keyed method fixtures.
+    let node_cmd = std.sys.command("node")
+    node_cmd.cwd = root.clone()
+    node_cmd.args = [
+        "--input-type=module", "-e",
+        "import { f } from './src/multiline.ts'; import { g } from './src/string_key.ts'; const out = []; const rec = { log(m) { out.push(m); } }; f.run(rec); g['run'](rec); g['dyn'](rec); process.stdout.write(out.join('|'));"
+    ]
+    node_cmd.timeout_ns = 15000000000
+    let node_res = std.sys.Process.run(node_cmd) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    node_res.stdout == "saved|saved|saved"
+}
+
 priv fn sota_cold_stress4_blockers_and_precision() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
-    cold_stress4_runtime_fixers()? && cold_stress4_precision_cases() && astra_fn_regression_cases()?
+    cold_stress4_runtime_fixers()? && cold_stress4_precision_cases() &&
+        astra_fn_regression_cases()? && qa_audit6_regressions()?
 }
 
 // Torture #51: Independent QA audit regression suite (all items).
@@ -1590,6 +1703,9 @@ test "Lockfile SRI hashes, benign UI/storage keys, TS literal array loops, and P
 }
 test "Astra QA audit false-negative regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert astra_fn_regression_cases()? }
+}
+test "QA audit 6 fixes (object methods, TS namespace, expr/var scopes, Python alias mutations, type-only & mixed imports)" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_audit6_regressions()? }
 }
 test "Cold Stress Test #4 runtime fixer blockers and secrets/Python precision" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress4_blockers_and_precision()? }
