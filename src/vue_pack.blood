@@ -1,0 +1,409 @@
+namespace blint
+
+priv struct VueAttr {
+    name: str,
+    value: str,
+    line: u64,
+}
+
+priv struct VueTag {
+    name: str,
+    line: u64,
+    self_closing: bool,
+    attrs: Vec<VueAttr> = [],
+}
+
+priv fn vue_attr_val(attrs: [VueAttr], name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+priv fn vue_has_attr(attrs: [VueAttr], names: [str]) -> bool {
+    for a in attrs {
+        if is_one(a.name, names) { return true }
+    }
+    false
+}
+
+priv fn vue_comment_reason(raw: [u8], tag_line: u64) -> str {
+    let cur: u64 = 1
+    let pos: u64 = 0
+    while pos < raw.len() && cur + 1 < tag_line {
+        if raw[pos] == '\n' { cur += 1 }
+        pos += 1
+    }
+    let end = pos
+    while end < raw.len() && cur <= tag_line {
+        if raw[end] == '\n' { cur += 1 }
+        end += 1
+    }
+    let window = slice_to_str(raw, pos, end)
+    let at = find(window, 0, "blint-ok:")
+    if at == NOPOS { return "" }
+    let rest = window[at + 9..window.len()]
+    let stop = find(rest, 0, "-->")
+    let raw_reason = if stop != NOPOS { rest[0..stop] } else { rest }
+    let nl = std.bytes.find_byte(raw_reason, 0, raw_reason.len(), '\n')
+    raw_reason[0..nl].trim()
+}
+
+priv fn parse_vue_open_tag(raw: [u8], mut c: VueCursor, move name: str, tag_line: u64) -> VueTag {
+    let tag = VueTag { name: move name, line: tag_line, self_closing: false }
+    let n = raw.len()
+    while c.pos < n {
+        vue_space(raw, mut c)
+        if c.pos >= n { break }
+        if raw[c.pos] == '>' { c.pos += 1; return tag }
+        if starts_at(raw, c.pos, "/>") { c.pos += 2; tag.self_closing = true; return tag }
+        let start = c.pos
+        let attr_line = c.line.to_u64()
+        while c.pos < n && !std.bytes.is_space(raw[c.pos]) && raw[c.pos] != '=' &&
+              raw[c.pos] != '>' && !starts_at(raw, c.pos, "/>") { c.pos += 1 }
+        let aname = slice_to_str(raw, start, c.pos)
+        vue_space(raw, mut c)
+        if c.pos >= n || raw[c.pos] != '=' {
+            if !aname.is_empty() { tag.attrs.push(VueAttr { name: move aname, value: "", line: attr_line }) }
+            continue
+        }
+        c.pos += 1
+        vue_space(raw, mut c)
+        if c.pos >= n { break }
+        let q = raw[c.pos]
+        let quoted = q == '"' || q == '\'' || q == '`'
+        if quoted { c.pos += 1 }
+        let vstart = c.pos
+        if quoted {
+            let vend = std.bytes.find_byte(raw, vstart, n, q)
+            vue_advance(raw, mut c, vend)
+            let aval = slice_to_str(raw, vstart, c.pos)
+            tag.attrs.push(VueAttr { name: move aname, value: move aval, line: attr_line })
+            if vend < n { c.pos += 1 }
+        } else {
+            while c.pos < n && !std.bytes.is_space(raw[c.pos]) && raw[c.pos] != '>' &&
+                  !starts_at(raw, c.pos, "/>") { c.pos += 1 }
+            let aval = slice_to_str(raw, vstart, c.pos)
+            tag.attrs.push(VueAttr { name: move aname, value: move aval, line: attr_line })
+        }
+    }
+    tag
+}
+
+priv fn vue_is_icon_button_tag(name: str) -> bool {
+    let lo = name.lower()
+    lo == "uiiconbutton" || lo == "ui-icon-button" || lo.ends_with("iconbutton") || lo.ends_with("-icon-button")
+}
+
+priv fn vue_has_a11y_attr(attrs: [VueAttr], icon_btn: bool) -> bool {
+    if vue_has_attr(attrs, [
+        "aria-label", ":aria-label", "v-bind:aria-label",
+        "aria-labelledby", ":aria-labelledby", "v-bind:aria-labelledby",
+        "title", ":title", "v-bind:title",
+        "v-text", "v-html", "v-bind"
+    ]) { return true }
+    if vue_attr_val(attrs, "aria-hidden") is .Some(v) && v.trim() == "true" { return true }
+    if icon_btn && vue_has_attr(attrs, ["label", ":label", "v-bind:label", "tooltip", ":tooltip", "v-bind:tooltip"]) {
+        return true
+    }
+    false
+}
+
+priv fn vue_has_key_attr(attrs: [VueAttr]) -> bool {
+    vue_has_attr(attrs, [":key", "v-bind:key", "key", "v-bind"])
+}
+
+priv fn vue_v_for_item(expr: str) -> str {
+    let s = expr.trim()
+    let cut = find(s, 0, " in ")
+    if cut == NOPOS { cut = find(s, 0, " of ") }
+    if cut == NOPOS { return s }
+    let lhs = s[0..cut].trim()
+    if lhs.starts_with("(") && lhs.ends_with(")") && lhs.len() >= 2 {
+        let inner = lhs[1..lhs.len() - 1]
+        let comma = std.bytes.find_byte(inner, 0, inner.len(), ',')
+        return inner[0..comma].trim()
+    }
+    lhs
+}
+
+priv fn vue_tag_symbol(tag: VueTag) -> str {
+    if vue_attr_val(tag.attrs, "@click") is .Some(handler) {
+        let clean = handler.trim()
+        let cut = std.bytes.find_byte3(clean, 0, clean.len(), '(', ' ', '\n')
+        let name = clean[0..cut].trim()
+        if !name.is_empty() && name.len() <= 40 { return "<${tag.name} @click=\"$name\">" }
+    }
+    if vue_attr_val(tag.attrs, "id") is .Some(id) {
+        let clean = id.trim()
+        if !clean.is_empty() && clean.len() <= 40 { return "<${tag.name}#$clean>" }
+    }
+    "<${tag.name}>"
+}
+
+// Inspect inner markup between `<tag ...>` and `</tag>` for visible text,
+// slots, sr-only/visually-hidden text, child aria-label/alt, or icon tags.
+// Returns (has_accessible_content, has_icon_child, has_child_key).
+priv fn vue_inner_a11y(inner: [u8]) -> (bool, bool, bool) {
+    let has_text = false
+    let has_icon = false
+    let has_child_key = false
+    let c = VueCursor {}
+    let n = inner.len()
+    while c.pos < n {
+        if starts_at(inner, c.pos, "<!--") {
+            let end = find(inner, c.pos + 4, "-->")
+            c.pos = if end == NOPOS { n } else { end + 3 }
+            continue
+        }
+        if starts_at(inner, c.pos, "{{") {
+            has_text = true
+            let line = c.line
+            let end = js_binding_end(inner, c.pos + 2, '}', mut line)
+            c.pos = if end == n { n } else { end + 2 }
+            continue
+        }
+        if inner[c.pos] == '<' {
+            c.pos += 1
+            if c.pos < n && inner[c.pos] == '/' {
+                let end = std.bytes.find_byte(inner, c.pos, n, '>')
+                c.pos = if end == n { n } else { end + 1 }
+                continue
+            }
+            if c.pos >= n || !is_alpha(inner[c.pos]) { continue }
+            let tstart = c.pos
+            c.pos = vue_tag_end(inner, tstart)
+            let cname = slice_to_str(inner, tstart, c.pos)
+            let lo = cname.lower()
+            if lo == "slot" { has_text = true }
+            if lo == "svg" || lo == "i" || lo == "icon" || lo.ends_with("icon") || lo.ends_with("-icon") {
+                has_icon = true
+            }
+            let ctag = parse_vue_open_tag(inner, mut c, move cname, 1)
+            if vue_has_key_attr(ctag.attrs) { has_child_key = true }
+            if vue_has_attr(ctag.attrs, ["aria-label", ":aria-label", "title", ":title", "v-text", "v-html"]) {
+                has_text = true
+            }
+            if lo == "img" {
+                if vue_attr_val(ctag.attrs, "alt") is .Some(alt) && !alt.trim().is_empty() { has_text = true }
+                if vue_has_attr(ctag.attrs, [":alt", "v-bind:alt"]) { has_text = true }
+            }
+            if vue_attr_val(ctag.attrs, "class") is .Some(cls) {
+                if has_word(cls, "sr-only", true) || has_word(cls, "visually-hidden", true) { has_text = true }
+            }
+            continue
+        }
+        if !std.bytes.is_space(inner[c.pos]) { has_text = true }
+        c.pos += 1
+    }
+    (has_text, has_icon, has_child_key)
+}
+
+// Find the matching closing tag `</name>` respecting nested `<name>` elements.
+priv fn vue_find_close(raw: [u8], from: u64, name: str) -> Option<u64> {
+    let n = raw.len()
+    let depth: u64 = 1
+    let pos = from
+    while pos < n {
+        if starts_at(raw, pos, "<!--") {
+            let end = find(raw, pos + 4, "-->")
+            pos = if end == NOPOS { n } else { end + 3 }
+            continue
+        }
+        if raw[pos] != '<' { pos += 1; continue }
+        let closing = pos + 1 < n && raw[pos + 1] == '/'
+        let tstart = pos + (if closing { 2u64 } else { 1u64 })
+        if tstart >= n || !is_alpha(raw[tstart]) { pos += 1; continue }
+        let tend = vue_tag_end(raw, tstart)
+        let same_tag = same(raw[tstart..tend], name)
+        if closing {
+            let gt = std.bytes.find_byte(raw, tend, n, '>')
+            if same_tag {
+                depth -= 1
+                if depth == 0 { return .Some(pos) }
+            }
+            pos = if gt == n { n } else { gt + 1 }
+        } else {
+            let c = VueCursor { pos: tend }
+            let inner_tag = parse_vue_open_tag(raw, mut c, "", 1)
+            if same_tag && !inner_tag.self_closing { depth += 1 }
+            pos = c.pos
+        }
+    }
+    .None
+}
+
+priv fn vue_scan_template(cfg: Config, path: str, raw: [u8], start_pos: u64, end_pos: u64, start_line: u32, mut out: Report) {
+    let c = VueCursor { pos: start_pos, line: start_line }
+    while c.pos < end_pos {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { end_pos } else { std.num.min(end + 3, end_pos) })
+            continue
+        }
+        if starts_at(raw, c.pos, "{{") {
+            let line = c.line
+            let end = js_binding_end(raw, c.pos + 2, '}', mut line)
+            vue_advance(raw, mut c, if end >= end_pos { end_pos } else { end + 2 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= end_pos || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        let reason = vue_comment_reason(raw, tag.line)
+        let has_v_for = vue_attr_val(tag.attrs, "v-for")
+        let has_v_if = vue_has_attr(tag.attrs, ["v-if"])
+        if has_v_for is .Some(vfor_expr) {
+            if has_v_if {
+                let sym = "${tag.name}[v-if+v-for]"
+                emit_sym(mut out, cfg, path, tag.line, "VUE_V_IF_WITH_V_FOR", sym,
+                    ("HIGH", "Element <${tag.name}> combines v-if and v-for on the same node."), "$sym:${tag.line}", reason)
+            }
+            if !vue_has_key_attr(tag.attrs) {
+                let child_key = false
+                if tag.name == "template" && !tag.self_closing {
+                    if vue_find_close(raw, c.pos, tag.name) is .Some(close_at) {
+                        let (_, _, has_ck) = vue_inner_a11y(raw[c.pos..close_at])
+                        child_key = has_ck
+                    }
+                }
+                if !child_key {
+                    let item = vue_v_for_item(vfor_expr)
+                    let sym = "${tag.name}[v-for=$item]"
+                    emit_sym(mut out, cfg, path, tag.line, "VUE_V_FOR_KEY", sym,
+                        ("HIGH", "v-for on <${tag.name}> (item '$item') is missing a :key binding."), "$sym:${tag.line}", reason)
+                }
+            }
+        }
+        let lo = tag.name.lower()
+        let icon_btn = vue_is_icon_button_tag(tag.name)
+        let is_button = lo == "button" || icon_btn
+        let is_link = lo == "a" && vue_has_attr(tag.attrs, ["href", ":href", "v-bind:href", "@click"])
+        if (is_button || is_link) && !vue_has_a11y_attr(tag.attrs, icon_btn) {
+            let sym = vue_tag_symbol(tag)
+            if tag.self_closing {
+                if is_button {
+                    emit_sym(mut out, cfg, path, tag.line, "VUE_ICON_BUTTON_A11Y", sym,
+                        ("HIGH", "Icon-only button $sym has no visible text or accessible label."), "$sym:${tag.line}", reason)
+                }
+            } else if vue_find_close(raw, c.pos, tag.name) is .Some(close_at) && close_at <= end_pos {
+                let (has_text, has_icon, _) = vue_inner_a11y(raw[c.pos..close_at])
+                if !has_text && (is_button || has_icon) {
+                    let kind = if is_link { "Icon-only link" } else { "Icon-only button" }
+                    emit_sym(mut out, cfg, path, tag.line, "VUE_ICON_BUTTON_A11Y", sym,
+                        ("HIGH", "$kind $sym has no visible text or accessible label."), "$sym:${tag.line}", reason)
+                }
+            }
+        }
+    }
+}
+
+priv fn vue_scan_prop_mutations(cfg: Config, path: str, body: [u8], start_line: u32, mut out: Report) {
+    let (ts, comments, _, ok) = lex_js(body, start_line, MAX_TOKENS)
+    if !ok { return }
+    let reasons = Map.new<u64, str>()
+    for c in comments {
+        let r = reason_of(c.text)
+        if !r.is_empty() { reasons.insert(c.line.to_u64(), move r) }
+    }
+    let props_vars = Set.new<str>()
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT || !is_one(ts[i].text, ["const", "let", "var"]) { continue }
+        if i + 3 >= ts.len() || ts[i + 1].kind != JTK_IDENT || ts[i + 2].text != "=" { continue }
+        let rhs = i + 3
+        if ts[rhs].kind == JTK_IDENT && ts[rhs].text == "defineProps" {
+            props_vars.insert(ts[i + 1].text.clone())
+        } else if ts[rhs].kind == JTK_IDENT && ts[rhs].text == "withDefaults" &&
+                  rhs + 2 < ts.len() && ts[rhs + 1].text == "(" && ts[rhs + 2].text == "defineProps" {
+            props_vars.insert(ts[i + 1].text.clone())
+        }
+    }
+    if props_vars.is_empty() { return }
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT || !props_vars.contains(ts[i].text) { continue }
+        if i + 2 >= ts.len() || ts[i + 1].text != "." || ts[i + 2].kind != JTK_IDENT { continue }
+        let prop_name = ts[i + 2].text
+        let sym = "${ts[i].text}.$prop_name"
+        let line = ts[i].line.to_u64()
+        let reason = reasons.get(line) ?? ""
+        let mutated = false
+        if i > 0 && is_one(ts[i - 1].text, ["delete", "++", "--"]) { mutated = true }
+        else if i + 3 < ts.len() && is_one(ts[i + 3].text, ["=", "+=", "-=", "*=", "/=", "%=", "??=", "||=", "&&=", "++", "--"]) {
+            mutated = true
+        }
+        if mutated {
+            emit_sym(mut out, cfg, path, line, "VUE_PROP_MUTATION", sym,
+                ("HIGH", "Direct mutation of defineProps field '$sym'."), "$sym:$line", reason)
+        }
+    }
+}
+
+priv fn vue_pack_scan(cfg: Config, path: str, src: str, mut out: Report) {
+    if !path.ends_with(".vue") || src.len() > MAX_SOURCE_BYTES { return }
+    mark_rules(mut out, "vue")
+    let raw: [u8] = src
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        if tag.self_closing { continue }
+        if tag.name == "template" {
+            let body_start = c.pos
+            let body_line = c.line
+            if vue_find_close(raw, body_start, "template") is .Some(close_at) {
+                vue_scan_template(cfg, path, raw, body_start, close_at, body_line, mut out)
+                vue_advance(raw, mut c, close_at)
+            }
+        } else if tag.name == "script" {
+            let body_start = c.pos
+            let body_line = c.line
+            let end = body_start
+            while end < raw.len() {
+                end = std.bytes.find_byte(raw, end, raw.len(), '<')
+                if end == raw.len() { break }
+                let next = end + 8
+                if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+                end += 1
+            }
+            if vue_has_attr(tag.attrs, ["setup"]) {
+                vue_scan_prop_mutations(cfg, path, raw[body_start..end], body_line, mut out)
+            }
+            vue_advance(raw, mut c, end)
+        } else if is_one(tag.name, ["style", "textarea"]) {
+            let end = c.pos
+            let close_pat = "</${tag.name}"
+            while end < raw.len() {
+                end = std.bytes.find_byte(raw, end, raw.len(), '<')
+                if end == raw.len() { break }
+                if starts_at(raw, end, close_pat) { break }
+                end += 1
+            }
+            vue_advance(raw, mut c, end)
+        }
+    }
+}

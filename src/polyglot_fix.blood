@@ -1,0 +1,182 @@
+namespace blint
+
+// Safe, 100% unambiguous mechanical auto-fixers for polyglot files:
+// 1. Blood: whitespace normalization outside multiline literals (existing `fix_blood`)
+// 2. Markdown / Docs: trailing space, CRLF, missing final newline outside fenced code blocks
+// 3. TS / JS / Vue: standalone leftover `debugger;` and `console.log/debug(...)` lines,
+//    plus provably unused single-line ES imports (full line removal or named-specifier pruning).
+
+priv fn fix_docs(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+    let fence = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line_text = text[start..end]
+        let trim = line_text.trim()
+        if trim.starts_with("```") || trim.starts_with("~~~") {
+            let run_end = doc_run_end(trim, 0)
+            let rest = trim[run_end..trim.len()]
+            if !fence.is_empty() {
+                if trim.starts_with(fence) && rest.trim().is_empty() { fence = "" }
+                out.push_str(line_text)
+                out.push_byte('\n')
+                continue
+            }
+            if trim.starts_with("~~~") || !rest.contains("`") {
+                fence = trim[0..run_end].clone()
+                out.push_str(line_text)
+                out.push_byte('\n')
+                continue
+            }
+        }
+        if !fence.is_empty() {
+            out.push_str(line_text)
+            out.push_byte('\n')
+            continue
+        }
+        let stop = end
+        while stop > start && is_one_byte(text.byte(stop - 1), " \t") { stop -= 1 }
+        out.push_str(text[start..stop])
+        out.push_byte('\n')
+    }
+    lossy(out)
+}
+
+// Check if a single trimmed line is strictly a standalone `debugger;` or
+// `console.log(...)` / `console.debug(...)` statement with balanced delimiters.
+priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
+    if raw_line.contains("blint-ok:") { return false }
+    let t = raw_line.trim()
+    if t == "debugger" || t == "debugger;" { return true }
+    if skip_log { return false }
+    if !t.starts_with("console.log(") && !t.starts_with("console.debug(") { return false }
+    let open = std.bytes.find_byte(t, 0, t.len(), '(')
+    let (ts, _, _, ok) = lex_js(t, 1, 256)
+    if !ok || ts.len() < 5 { return false }
+    let f = Facts {}
+    let ends = js_delimiters(ts, mut f)
+    if !f.parsed { return false }
+    if ts[0].text != "console" || ts[1].text != "." || !is_one(ts[2].text, ["log", "debug"]) || ts[3].text != "(" { return false }
+    let close = ends[3]
+    if close >= ts.len() || open >= t.len() { return false }
+    close + 1 == ts.len() || (close + 2 == ts.len() && ts[close + 1].text == ";")
+}
+
+// Rewrite a single-line named import `import { a, b as c } from '...'` by dropping unused bindings.
+// Returns .Some("") to delete the entire line, .Some(rewritten) to replace, or .None to keep unchanged.
+priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
+    if raw_line.contains("blint-ok:") { return .None }
+    let t = raw_line.trim()
+    if !t.starts_with("import ") || !t.contains(" from ") { return .None }
+    let (ts, _, _, ok) = lex_js(raw_line, 1, 256)
+    if !ok || ts.len() < 4 || ts[0].text != "import" { return .None }
+    let f = Facts {}
+    let ends = js_delimiters(ts, mut f)
+    if !f.parsed { return .None }
+    let from_idx = ts.len()
+    for i in 1..ts.len() { if ts[i].kind == JTK_IDENT && ts[i].text == "from" { from_idx = i; break } }
+    if from_idx == ts.len() { return .None }
+    // Handle `import Default from '...'` or `import * as NS from '...'`
+    let j: u64 = 1
+    let is_type = false
+    if j < from_idx && ts[j].text == "type" { is_type = true; j += 1 }
+    if j + 1 == from_idx && ts[j].kind == JTK_IDENT {
+        if unused.contains(ts[j].text) { return .Some("") }
+        return .None
+    }
+    if j + 3 == from_idx && ts[j].text == "*" && ts[j + 1].text == "as" && ts[j + 2].kind == JTK_IDENT {
+        if unused.contains(ts[j + 2].text) { return .Some("") }
+        return .None
+    }
+    // Handle `import { A, B as C } from '...'` (pure named imports on one line)
+    if j < from_idx && ts[j].text == "{" && ends[j] + 1 == from_idx {
+        let close = ends[j]
+        let kept: Vec<str> = []
+        let dropped = false
+        let k = j + 1
+        while k < close {
+            let item_type = false
+            if ts[k].text == "type" && k + 1 < close && ts[k + 1].kind == JTK_IDENT { item_type = true; k += 1 }
+            if ts[k].kind == JTK_IDENT {
+                let imported = ts[k].text.clone()
+                let local = imported.clone()
+                let rendered = if item_type { "type $imported" } else { imported.clone() }
+                if k + 2 < close && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT {
+                    local = ts[k + 2].text.clone()
+                    rendered = if item_type { "type $imported as $local" } else { "$imported as $local" }
+                    k += 3
+                } else { k += 1 }
+                if unused.contains(local) { dropped = true } else { kept.push(move rendered) }
+            } else { k += 1 }
+        }
+        if !dropped { return .None }
+        if kept.is_empty() { return .Some("") }
+        let indent_end: u64 = 0
+        while indent_end < raw_line.len() && is_one_byte(raw_line.byte(indent_end), " \t") { indent_end += 1 }
+        let indent = raw_line[0..indent_end]
+        let from_at = find(raw_line, 0, " from ")
+        if from_at == NOPOS { return .None }
+        let tail = raw_line[from_at..raw_line.len()]
+        let type_kw = if is_type { "type " } else { "" }
+        return .Some("${indent}import ${type_kw}{ ${std.text.join(kept, ", ")} }$tail")
+    }
+    .None
+}
+
+priv fn fix_ts(cfg: Config, path: str, text: str) -> str {
+    if !js_path(path) || text.len() > MAX_SOURCE_BYTES { return text.clone() }
+    let r = Report {}
+    ts_pack_scan(cfg, path, text, mut r)
+    let debug_lines = Set.new<u64>()
+    let unused_by_line = Map.new<u64, Set<str>>()
+    for h in r.findings {
+        if h.rule == "TS_DEBUG_LEFTOVER" { debug_lines.insert(h.line) }
+        else if h.rule == "TS_UNUSED_IMPORT" && !h.symbol.is_empty() {
+            let set = unused_by_line.get(h.line) ?? Set.new<str>()
+            set.insert(h.symbol.clone())
+            unused_by_line.insert(h.line, move set)
+        }
+    }
+    if debug_lines.is_empty() && unused_by_line.is_empty() { return text.clone() }
+    let skip_log = ts_test_or_script_path(path)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let term = text[end..at]
+        let raw_line = text[start..end]
+        line += 1
+        if debug_lines.contains(line) && is_safe_removable_debug_line(raw_line, skip_log) {
+            continue
+        }
+        if unused_by_line.get_view(line) is .Some(unused) {
+            if rewrite_import_line(raw_line, unused) is .Some(rewritten) {
+                if !rewritten.is_empty() {
+                    out.push_str(rewritten)
+                    out.push_str(term)
+                }
+                continue
+            }
+        }
+        out.push_str(raw_line)
+        out.push_str(term)
+    }
+    lossy(out)
+}
+
+priv fn can_fix_path(cfg: Config, path: str) -> bool {
+    path.ends_with(".blood") && enabled(cfg, "blood") ||
+        js_path(path) && enabled(cfg, "ts") ||
+        markdown(path) && enabled(cfg, "docs")
+}
+
+priv fn fix_file_content(cfg: Config, path: str, text: str) -> str {
+    if path.ends_with(".blood") && enabled(cfg, "blood") { return fix_blood(cfg, text) }
+    if js_path(path) && enabled(cfg, "ts") { return fix_ts(cfg, path, text) }
+    if markdown(path) && enabled(cfg, "docs") { return fix_docs(text) }
+    text.clone()
+}

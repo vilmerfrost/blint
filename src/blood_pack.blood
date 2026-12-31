@@ -4,6 +4,7 @@ namespace blint
 // code count. A signature can contain several effect rows before its body.
 priv struct BloodScope {
     depth: u64 = 0, start: u64 = 0, body: bool = false, hidden: bool = false,
+    fnName: str = "", wantName: bool = false,
     statStep: u64 = 0, statLine: u64 = 0, catchStep: u64 = 0, catchLine: u64 = 0,
     row: bool = false, provider: u64 = 0,
     providerLine: u64 = 0, providerDepth: u64 = 0,
@@ -23,7 +24,7 @@ priv fn blood_patterns(mut st: BloodScope, word: str, line: u64, cfg: Config, pa
     let stat = ["std", ".", "sys", ".", "Fs", ".", "stat", "("]
     if st.statStep == stat.len() {
         if executable_name(word) {
-            emit(mut out, cfg, path, st.statLine, "BLOOD_STAT", ("MEDIUM", "Plain stat on an executable or shim"), "stat", "")
+            emit_sym(mut out, cfg, path, st.statLine, "BLOOD_STAT", st.fnName, ("MEDIUM", "Plain stat on an executable or shim."), "stat", "")
         }
         st.statStep = 0
     }
@@ -42,7 +43,7 @@ priv fn blood_patterns(mut st: BloodScope, word: str, line: u64, cfg: Config, pa
             st.catchStep == 8 && word == "None" { st.catchStep = 9 }
     else {
         if st.catchStep == 9 && is_one(word, [",","}"]) {
-            emit(mut out, cfg, path, st.catchLine, "BLOOD_SILENT_CATCH", ("HIGH", "silent_catch discards a wildcard failure"), "catch", "")
+            emit_sym(mut out, cfg, path, st.catchLine, "BLOOD_SILENT_CATCH", st.fnName, ("HIGH", "silent_catch discards a wildcard failure."), "catch", "")
         }
         st.catchStep = 0
     }
@@ -50,6 +51,12 @@ priv fn blood_patterns(mut st: BloodScope, word: str, line: u64, cfg: Config, pa
 
 priv fn blood_token(mut st: BloodScope, word: str, line: u64, cfg: Config, path: str, mut out: Report) {
     blood_patterns(mut st, word, line, cfg, path, mut out)
+    if st.wantName {
+        st.wantName = false
+        if !word.is_empty() && (is_ident_start(word.byte(0)) || word.byte(0) >= 128) {
+            st.fnName = word.clone()
+        }
+    }
     if st.depth == 0 && word == "test" { st.hidden = true }
     if !st.hidden && path != "main.blood" && !path.ends_with("/main.blood") {
         // Braces take precedence over partial paths. Only match at the list's outer level.
@@ -64,7 +71,7 @@ priv fn blood_token(mut st: BloodScope, word: str, line: u64, cfg: Config, path:
             else { st.provider = 0 }
         } else if st.providerDepth == 1 {
             if st.provider == 6 && word == "Host" {
-                emit(mut out, cfg, path, st.providerLine, "BLOOD_HOST", ("HIGH", "std.sys.Host provided outside main.blood or a test"), "provide", "")
+                emit_sym(mut out, cfg, path, st.providerLine, "BLOOD_HOST", st.fnName, ("HIGH", "std.sys.Host provided outside main.blood or a test."), "provide", "")
             }
             if word == "std" { st.provider = 3 }
             else if st.provider == 3 && word == "." { st.provider = 4 }
@@ -83,12 +90,14 @@ priv fn blood_token(mut st: BloodScope, word: str, line: u64, cfg: Config, path:
             let count = line - st.start + 1
             if count > cfg.maxFnLines || count > 500 {
                 let level = if count > 500 { "HIGH" } else { "MEDIUM" }
-                emit(mut out, cfg, path, st.start, "BLOOD_FN_LINES", (level, "$count lines inclusive (warning above ${cfg.maxFnLines}, error above 500)"), "$count", "")
+                let label = if st.fnName.is_empty() { "" } else { "fn ${st.fnName}: " }
+                emit_sym(mut out, cfg, path, st.start, "BLOOD_FN_LINES", st.fnName, (level, "$label$count lines inclusive (warning above ${cfg.maxFnLines}, error above 500)."), "$count", "")
             }
             st = BloodScope {}
         }
     } else if st.depth == 0 && word == "fn" && st.start == 0 {
         st.start = line
+        st.wantName = true
     } else if st.depth == 0 && word == ";" { st = BloodScope {} }
     st.row = word == "needs" || word == "fails" || word == "from"
 }
@@ -162,7 +171,7 @@ priv fn blood_line(mut lex: BloodLex, mut scope: BloodScope, s: str, line: u64, 
         if is_ident_cont(c) || c >= 128 {
             while i < s.len() && (is_ident_cont(s.byte(i)) || s.byte(i) >= 128) { i += 1 }
         }
-        if !path.is_empty() { blood_token(mut scope, s[a..i], line, cfg, path, mut out) }
+        if !path.is_empty() { blood_token(mut scope, s[a..i].clone(), line, cfg, path, mut out) }
     }
 }
 

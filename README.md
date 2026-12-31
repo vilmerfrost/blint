@@ -8,10 +8,10 @@ Use `blint review --base HEAD --format json` for working changes. Exit 0 means c
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v11 to invalidate earlier contract results. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by severity (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`), showing `[RULE] file:line (symbol) — explanation. Fix: ...` followed by `Explore deeper:` follow-up commands (`follow_ups[]` in JSON and `--handle`). Cache keys use v12 to invalidate earlier contract results. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
-Review a Git change before running CI, or lint a checkout with seven portable
-rule packs. The implementation and tests use Blood 0.0.28 throughout, with
+Review a Git change before running CI, or lint a checkout with ten polyglot
+rule packs (`vue`, `ts`, `python`, `blood`, `docs`, `contracts`, `subprocess`, `secrets`, `shell-portable`, `fail-open`). The implementation and tests use Blood 0.0.28 throughout, with
 0% Python. Source under review is treated as data.
 
 ## Local telemetry
@@ -141,18 +141,21 @@ struct HandleReport {
     elapsed_ms: u64, rule_coverage: Vec<str>, edits: Vec<Edit>,
     active_total: u64, total: u64, warning_count: u64, edit_count: u64, counts: Split,
     rule_counts: Vec<RuleCount>, top_files: Vec<FileCount>,
+    @std.Json(omit_empty) follow_ups: Vec<str> = [],
     truncated: bool, next_cursor: Option<str>,
 }
 ```
 
 [Finding, Edit, Split and FileCount](src/report.blood) use the same fields
-as the plain JSON page. See [the handle encoder](src/shared.blood).
+as the plain JSON page (including exact `symbol` on findings and `follow_ups[]` for progressive drill-down). See [the handle encoder](src/shared.blood).
 
 ```sh
+blint review --base main --pack vue,ts,python --json
 blint review --base main --pack blood --json
 blint review --base main --pack docs --json
 blint review --base main --pack blood,docs --pack contracts --handle
 blint check --repo . --pack contracts --handle
+blint explain VUE_ICON_BUTTON_A11Y
 ```
 
 ### Review before a merge
@@ -165,7 +168,11 @@ JSON retains redacted paths with standard JSON escaping.
 
 | Rule | Signal |
 | --- | --- |
-| SIGNATURE_BREAK | A public definition disappears or accepts fewer call shapes, such as a new required keyword |
+| SIGNATURE_BREAK | A public definition disappears or accepts fewer call shapes (private Vue `<script setup>` helpers are ignored unless exposed via `defineExpose`) |
+| PR_API_ROUTE_DRIFT | A backend API route was removed or renamed while frontend/client code in the repo still calls it |
+| PR_VUE_PROP_CONTRACT | A Vue parent template passes a removed prop/emit or omits a newly required prop from a changed child component |
+| PR_DANGLING_EXPORT_REF | A removed or renamed exported symbol is still imported from that module elsewhere in the repo |
+| PR_DOC_FLAG_DRIFT | A CLI `--flag` removed in code is still documented in Markdown docs |
 | GUTTED_TEST | A test disappears without adequate replacement, loses its checks or becomes empty |
 | REMOVED_ASSERTION | A function or file has fewer assertions |
 | SILENT_EXCEPTION | A new silent handler or ignored critical shell check |
@@ -238,6 +245,9 @@ directories proven to be inside the repository.
 
 | Pack | Checks |
 | --- | --- |
+| vue | VUE_ICON_BUTTON_A11Y (icon-only buttons/links missing accessible labels), VUE_V_FOR_KEY, VUE_V_IF_WITH_V_FOR, VUE_PROP_MUTATION |
+| ts | TS_UNJUSTIFIED_ANY (`: any`, `as any`, `@ts-ignore` without reason), TS_DEBUG_LEFTOVER (`console.log`/`debugger`), TS_UNUSED_IMPORT (Vue template-aware), TS_BROKEN_LINK (preserves `/src/...` preview paths) |
+| python | PY_MUTABLE_DEFAULT, PY_BARE_EXCEPT, PY_GENERIC_ERROR, PY_DIRECT_CLOCK (plus silent-exception and vacuous-test checks when run standalone) |
 | blood | BLOOD_FN_LINES, BLOOD_HOST, BLOOD_STAT, BLOOD_SILENT_CATCH, TRAILING_WHITESPACE, CRLF, FINAL_NEWLINE and BLOOD_COMPILER |
 | contracts | ROUTE_FRESHNESS_CONTRACT and VACUOUS_PRECONDITION_ASSERT |
 | docs | DOC_LINK for missing targets, DOC_COUNT for conflicting totals and DOC_FLAG for undeclared flags |
@@ -245,6 +255,15 @@ directories proven to be inside the repository.
 | secrets | HARDCODED_SECRET for credential literals and token shapes, SECRET_FILE for fenced Git index paths and SECRET_REFERENCE for named file references |
 | shell-portable | SED_IN_PLACE, READLINK_F, UNQUOTED_GLOB and ERREXIT for set -e without pipefail on that line |
 | fail-open | SILENT_EXCEPTION for discarded exceptions and IGNORED_EXIT for discarded subprocess status or critical checks followed by `\|\| true` |
+
+Run `blint explain <RULE>` (or `blint explain <RULE> --json`) for why any rule matters, bad/good examples, false-positive guardrails, and fix guidance.
+
+### Mechanical auto-fix (`check --fix`, `review --fix`, `fix`)
+
+`blint check --fix`, `blint fix`, and `blint review --fix` (each supporting `--dry-run`) apply unambiguous, byte-verified atomic fixes:
+- **Blood (`blood`):** trailing whitespace, CRLF, and missing final newline outside string literals.
+- **TypeScript/JS/Vue (`ts`):** standalone `debugger;` and `console.log`/`console.debug` lines, plus dead single-line imports and partial named-import pruning.
+- **Markdown (`docs`):** trailing whitespace, CRLF, and missing final newline outside fenced code blocks.
 
 ### Route and test contracts
 
@@ -265,7 +284,10 @@ early exits, trivial self-comparisons and tests whose only checks can
 be skipped by an empty loop or a false condition. Assert that the input
 is nonempty before iterating, or check each branch. A setup-only
 `if/else` cannot guard a later loop or early return. An empty branch
-or `else: pass` leaves a path unchecked. Nonempty literal lists are safe.
+or `else: pass` leaves a path unchecked. Nonempty literal tuples, lists,
+sets, dicts, positive `range(...)` / Blood ranges, wrapper calls (`enumerate`,
+`sorted`, etc.), and variables guarded by `assert` or `if not x: raise/fail`
+are statically recognized as non-empty and stay clean.
 Both rules use lexical evidence. They cannot infer an external middleware
 policy or prove arbitrary control flow.
 
@@ -420,7 +442,7 @@ blood build --release -o ./blint
 bsynth scan --repo . --json
 ```
 
-Expect 45/45 torture passes. Cases 43–45 check review packs, receipts,
+Expect 50/50 torture passes. Cases 46–50 check Vue `<script setup>` visibility and exact symbol reporting, non-empty collection loops and guards for `VACUOUS_PRECONDITION_ASSERT`, polyglot Vue/TS/Python packs (with diff noise isolation), cross-file PR contract intelligence (`PR_API_ROUTE_DRIFT`, `PR_VUE_PROP_CONTRACT`, `PR_DANGLING_EXPORT_REF`, `PR_DOC_FLAG_DRIFT`), `blint explain <RULE>`, `Explore deeper:` / `follow_ups[]`, and polyglot mechanical `--fix`. Cases 43–45 check review packs, receipts,
 freshness and vacuous test patterns. Case 45 reports cold self-check time
 against a one-second target. Run the suite from the package root with the
 binary named `./blint`. Cases 38–42 check at least 99% less stdout on 4,001 findings, exit-zero compiler advice, docs, coverage and edit receipts. Keep blood on PATH. Cases 34–37 cover glob parity, Blood rules,

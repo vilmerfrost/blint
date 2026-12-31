@@ -1,0 +1,349 @@
+namespace blint
+
+priv fn ts_source_path(path: str) -> bool {
+    path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".mts") || path.ends_with(".cts")
+}
+
+priv fn ts_test_or_script_path(path: str) -> bool {
+    let lo = path.lower()
+    lo.contains(".test.") || lo.contains(".spec.") || lo.contains("__tests__/") ||
+        lo.starts_with("tests/") || lo.contains("/tests/") ||
+        lo.starts_with("scripts/") || lo.contains("/scripts/") ||
+        lo.starts_with("bin/") || lo.contains("/bin/")
+}
+
+priv fn to_kebab(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 8)
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            if i > 0 && name.byte(i - 1) != '-' { out.push_byte('-') }
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    lossy(out)
+}
+
+priv fn ts_has_justification(comments: [JsComment], line: u64) -> bool {
+    for c in comments {
+        let cl = c.line.to_u64()
+        if cl != line && cl + 1 != line { continue }
+        let t = c.text.trim()
+        if t.starts_with("@ts-ignore") || t.starts_with("@ts-nocheck") { continue }
+        if char_count(t) >= 8 { return true }
+    }
+    false
+}
+
+priv fn ts_comment_reason(comments: [JsComment], line: u64) -> str {
+    for c in comments {
+        let cl = c.line.to_u64()
+        if cl == line || cl + 1 == line {
+            let r = reason_of(c.text)
+            if !r.is_empty() { return r }
+        }
+    }
+    ""
+}
+
+// Find enclosing symbol name (function/const/method) for an index in token stream.
+priv fn ts_enclosing_symbol(ts: [JsTok], i: u64) -> str {
+    let j = i
+    let steps: u64 = 0
+    while j > 0 && steps < 48 {
+        j -= 1
+        steps += 1
+        if ts[j].kind != JTK_IDENT { continue }
+        if is_one(ts[j].text, ["function", "const", "let", "var", "class", "interface", "type"]) &&
+           j + 1 < ts.len() && ts[j + 1].kind == JTK_IDENT {
+            return ts[j + 1].text.clone()
+        }
+    }
+    ""
+}
+
+priv fn ts_check_directives(cfg: Config, path: str, comments: [JsComment], mut out: Report) {
+    for c in comments {
+        let t = c.text.trim()
+        let directive = ""
+        if t.starts_with("@ts-ignore") { directive = "@ts-ignore" }
+        else if t.starts_with("@ts-nocheck") { directive = "@ts-nocheck" }
+        if directive.is_empty() { continue }
+        let rest = t[directive.len()..t.len()].trim()
+        while !rest.is_empty() && is_one_byte(rest.byte(0), ":-–— ") {
+            rest = rest[1..rest.len()].trim()
+        }
+        if char_count(rest) < 8 {
+            let line = c.line.to_u64()
+            emit_sym(mut out, cfg, path, line, "TS_UNJUSTIFIED_ANY", directive,
+                ("MEDIUM", "$directive used without a justification comment."), "$directive:$line", "")
+        }
+    }
+}
+
+priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, ts: [JsTok], comments: [JsComment], mut out: Report) {
+    let skip_log = ts_test_or_script_path(path)
+    let ternary_line: u32 = 0
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if t.text == "?" { ternary_line = t.line }
+        if t.kind != JTK_IDENT { continue }
+        let line = t.line.to_u64()
+        // Check `debugger`
+        if t.text == "debugger" && (i == 0 || ts[i - 1].text != ".") {
+            let enc = ts_enclosing_symbol(ts, i)
+            let sym = if enc.is_empty() { "debugger" } else { "debugger in $enc" }
+            let reason = ts_comment_reason(comments, line)
+            emit_sym(mut out, cfg, path, line, "TS_DEBUG_LEFTOVER", sym,
+                ("MEDIUM", "Leftover 'debugger' statement."), "debugger:$line", reason)
+            continue
+        }
+        // Check `console.log(` / `console.debug(`
+        if !skip_log && t.text == "console" && i + 3 < ts.len() && ts[i + 1].text == "." &&
+           is_one(ts[i + 2].text, ["log", "debug"]) && ts[i + 3].text == "(" &&
+           (i == 0 || ts[i - 1].text != ".") {
+            let call = "console.${ts[i + 2].text}"
+            let enc = ts_enclosing_symbol(ts, i)
+            let sym = if enc.is_empty() { call.clone() } else { "$call in $enc" }
+            let reason = ts_comment_reason(comments, line)
+            emit_sym(mut out, cfg, path, line, "TS_DEBUG_LEFTOVER", sym,
+                ("LOW", "Leftover $call() call in production code."), "$call:$line", reason)
+            continue
+        }
+        // Check `: any` and `as any` in TypeScript code
+        if !is_ts || t.text != "any" { continue }
+        if i == 0 { continue }
+        let prev = ts[i - 1].text
+        let next_bad = i + 1 < ts.len() && is_one(ts[i + 1].text, [".", "("])
+        if next_bad { continue }
+        let is_as_any = prev == "as"
+        let is_colon_any = prev == ":" && ternary_line != t.line &&
+            (i + 1 == ts.len() || ts[i + 1].line > t.line ||
+             is_one(ts[i + 1].text, [",", ")", ";", "=", "|", "&", "[", ">", "{", "=>", "}"]))
+        if !is_as_any && !is_colon_any { continue }
+        if ts_has_justification(comments, line) { continue }
+        let form = if is_as_any { "as any" } else { ": any" }
+        let sym = if is_colon_any && i >= 2 && ts[i - 2].kind == JTK_IDENT {
+            ts[i - 2].text.clone()
+        } else {
+            let enc = ts_enclosing_symbol(ts, i)
+            if enc.is_empty() { form.clone() } else { "$enc ($form)" }
+        }
+        let reason = ts_comment_reason(comments, line)
+        emit_sym(mut out, cfg, path, line, "TS_UNJUSTIFIED_ANY", sym,
+            ("MEDIUM", "Unjustified '$form' weakens TypeScript type safety."), "$form:$sym:$line", reason)
+    }
+}
+
+priv struct TsImport {
+    name: str,
+    line: u64,
+}
+
+priv fn ts_check_unused_imports(cfg: Config, path: str, ts: [JsTok], comments: [JsComment], vue_template: str, mut out: Report) {
+    if path.ends_with(".d.ts") { return }
+    let imports: Vec<TsImport> = []
+    let import_mask = Vec.filled<bool>(ts.len(), false)
+    let i: u64 = 0
+    while i < ts.len() {
+        if ts[i].kind != JTK_IDENT || ts[i].text != "import" { i += 1; continue }
+        if i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", "."]) { i += 1; continue }
+        let stmt_start = i
+        let j = i + 1
+        if j < ts.len() && ts[j].text == "type" { j += 1 }
+        // Side-effect import: `import './styles.css'`
+        if j < ts.len() && ts[j].kind == JTK_STR { i = j + 1; continue }
+        // Scan until `from` keyword
+        let from_idx = ts.len()
+        let k = j
+        while k < ts.len() {
+            if ts[k].kind == JTK_IDENT && ts[k].text == "from" { from_idx = k; break }
+            if ts[k].text == ";" { break }
+            k += 1
+        }
+        if from_idx == ts.len() { i += 1; continue }
+        let stmt_end = from_idx + 1
+        if stmt_end < ts.len() && ts[stmt_end].kind == JTK_STR { stmt_end += 1 }
+        if stmt_end < ts.len() && ts[stmt_end].text == ";" { stmt_end += 1 }
+        for m in stmt_start..stmt_end { import_mask[m] = true }
+        // Extract local binding names between `j` and `from_idx`
+        let p = j
+        while p < from_idx {
+            let tok = ts[p]
+            if tok.text == "{" {
+                p += 1
+                while p < from_idx && ts[p].text != "}" {
+                    if ts[p].text == "type" && p + 1 < from_idx && ts[p + 1].kind == JTK_IDENT { p += 1 }
+                    if ts[p].kind == JTK_IDENT {
+                        let local = ts[p].text.clone()
+                        let iline = ts[p].line.to_u64()
+                        if p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                            local = ts[p + 2].text.clone()
+                            iline = ts[p + 2].line.to_u64()
+                            p += 3
+                        } else {
+                            p += 1
+                        }
+                        imports.push(TsImport { name: move local, line: iline })
+                    } else { p += 1 }
+                }
+            } else if tok.text == "*" && p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                imports.push(TsImport { name: ts[p + 2].text.clone(), line: ts[p + 2].line.to_u64() })
+                p += 3
+            } else if tok.kind == JTK_IDENT {
+                imports.push(TsImport { name: tok.text.clone(), line: tok.line.to_u64() })
+                p += 1
+            } else {
+                p += 1
+            }
+        }
+        i = stmt_end
+    }
+    if imports.is_empty() { return }
+    let used = Set.new<str>()
+    for idx in 0..ts.len() {
+        if import_mask[idx] || ts[idx].kind != JTK_IDENT { continue }
+        used.insert(ts[idx].text.clone())
+    }
+    let jsx = path.ends_with(".jsx") || path.ends_with(".tsx")
+    for imp in imports {
+        if imp.name.starts_with("_") { continue }
+        if jsx && is_one(imp.name, ["React", "h", "Fragment"]) { continue }
+        if used.contains(imp.name) { continue }
+        if !vue_template.is_empty() {
+            if has_word(vue_template, imp.name, true) { continue }
+            let kebab = to_kebab(imp.name)
+            if !kebab.is_empty() && has_word(vue_template, kebab, true) { continue }
+        }
+        let reason = ts_comment_reason(comments, imp.line)
+        emit_sym(mut out, cfg, path, imp.line, "TS_UNUSED_IMPORT", imp.name,
+            ("MEDIUM", "Unused import '${imp.name}'."), "unused:${imp.name}", reason)
+    }
+}
+
+priv fn ts_scan_block(cfg: Config, path: str, is_ts: bool, src: [u8], start_line: u32, vue_template: str, mut out: Report) {
+    let (ts, comments, _, ok) = lex_js(src, start_line, MAX_TOKENS)
+    if !ok { return }
+    ts_check_directives(cfg, path, comments, mut out)
+    ts_check_any_and_debug(cfg, path, is_ts, ts, comments, mut out)
+    ts_check_unused_imports(cfg, path, ts, comments, vue_template, mut out)
+}
+
+priv fn ts_pack_scan(cfg: Config, path: str, src: str, mut out: Report) {
+    if !js_path(path) || src.len() > MAX_SOURCE_BYTES { return }
+    mark_rules(mut out, "ts")
+    if !path.ends_with(".vue") {
+        ts_scan_block(cfg, path, ts_source_path(path), src, 1, "", mut out)
+        return
+    }
+    // For Vue SFCs, extract <template> text for cross-block import usage checks,
+    // and scan each <script> block with accurate lang="ts" detection.
+    let raw: [u8] = src
+    let tpl_text = ""
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    let scripts: Vec<(u64, u64, u32, bool)> = []
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        if tag.self_closing { continue }
+        if tag.name == "template" {
+            let body_start = c.pos
+            if vue_find_close(raw, body_start, "template") is .Some(close_at) {
+                tpl_text.push(slice_to_str(raw, body_start, close_at))
+                tpl_text.push("\n")
+                vue_advance(raw, mut c, close_at)
+            }
+        } else if tag.name == "script" {
+            let body_start = c.pos
+            let body_line = c.line
+            let end = body_start
+            while end < raw.len() {
+                end = std.bytes.find_byte(raw, end, raw.len(), '<')
+                if end == raw.len() { break }
+                let next = end + 8
+                if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+                end += 1
+            }
+            let lang_ts = if vue_attr_val(tag.attrs, "lang") is .Some(l) { is_one(l.lower().trim(), ["ts", "tsx"]) } else { false }
+            scripts.push((body_start, end, body_line, lang_ts))
+            vue_advance(raw, mut c, end)
+        }
+    }
+    for s in scripts {
+        ts_scan_block(cfg, path, s.3, raw[s.0..s.1], s.2, tpl_text, mut out)
+    }
+}
+
+// Check relative links in JS/TS comments (`[text](./path)`) and Vue template
+// href/src (`./...` or `../...`), while explicitly recognizing valid
+// web-root-relative `/src/...` preview paths!
+priv fn ts_link_target_ok(root: str, path: str, target: str) -> bool needs { std.sys.Fs } {
+    let clean = target.trim()
+    if clean.is_empty() || clean.contains(":") || clean.starts_with("#") || clean.contains(r#"${"#) { return true }
+    // Recognize valid web-root-relative `/src/...` (and other `/...` app/preview paths).
+    if clean.starts_with("/") { return true }
+    if !clean.starts_with("./") && !clean.starts_with("../") { return true }
+    doc_target(root, path, clean)
+}
+
+priv fn ts_links_scan(root: str, cfg: Config, path: str, src: str, mut out: Report) needs { std.sys.Fs } {
+    if !js_path(path) || src.len() > MAX_SOURCE_BYTES { return }
+    let line: u64 = 0
+    for s in src.lines() {
+        line += 1
+        // Check Markdown links inside `//` or `*` comments
+        let trim = s.trim()
+        if (trim.starts_with("//") || trim.starts_with("*") || trim.starts_with("/*")) && s.contains("](") {
+            let i: u64 = 0
+            while i < s.len() {
+                let at = find(s, i, "](")
+                if at == NOPOS { break }
+                let start = at + 2
+                let end = std.bytes.find_byte(s, start, s.len(), ')')
+                if end >= s.len() { break }
+                let arg = s[start..end].trim()
+                if !ts_link_target_ok(root, path, arg) {
+                    emit_sym(mut out, cfg, path, line, "TS_BROKEN_LINK", arg,
+                        ("MEDIUM", "Broken relative link '$arg' in comment."), "link:$arg", "")
+                }
+                i = end + 1
+            }
+        }
+        // Check static relative href="./..." or src="./..." in Vue/JSX markup
+        if path.ends_with(".vue") && (s.contains("href=") || s.contains("src=")) {
+            for attr in ["href=\"", "href='", "src=\"", "src='"] {
+                let at = find(s, 0, attr)
+                if at == NOPOS { continue }
+                // Skip bound `:href=` / `:src=` / `v-bind:`
+                if at > 0 && (s.byte(at - 1) == ':' || is_ident_cont(s.byte(at - 1))) { continue }
+                let q = attr.byte(attr.len() - 1)
+                let start = at + attr.len()
+                let end = std.bytes.find_byte(s, start, s.len(), q)
+                if end >= s.len() { continue }
+                let arg = s[start..end].trim()
+                if !ts_link_target_ok(root, path, arg) {
+                    emit_sym(mut out, cfg, path, line, "TS_BROKEN_LINK", arg,
+                        ("MEDIUM", "Broken relative link '$arg' in template."), "link:$arg", "")
+                }
+            }
+        }
+    }
+}

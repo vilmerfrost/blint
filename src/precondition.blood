@@ -46,30 +46,215 @@ priv fn conditional_body(ts: [JsTok], ends: [u64], i: u64, end: u64, py: bool) -
     .Some((first,j))
 }
 
-// A literal list with an item cannot skip every iteration. Keep empty
-// lists, comprehensions and spreads eligible for the diagnostic.
-priv fn guaranteed_branch(ts: [JsTok], ends: [u64], i: u64, body: u64) -> bool {
+priv fn parse_signed_int(ts: [JsTok], idx: u64, limit: u64) -> Option<(i64, u64)> {
+    let i = idx
+    let neg = false
+    if i < limit && (token_at(ts, i, "-") || token_at(ts, i, "+")) {
+        neg = token_at(ts, i, "-")
+        i += 1
+    }
+    if i >= limit || ts[i].kind != JTK_NUM { return .None }
+    let raw = ts[i].text.replace("_", "")
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(mag) = parsed else { return .None }
+    if mag > 9223372036854775807u64 { return .None }
+    let v = mag.to_i64()
+    .Some((if neg { -v } else { v }, i + 1))
+}
+
+priv fn has_top_level_tok(ts: [JsTok], ends: [u64], start: u64, end: u64, word: str) -> bool {
+    let k = start
+    while k < end {
+        if token_at(ts, k, word) { return true }
+        if ends[k] < end { k = ends[k] }
+        k += 1
+    }
+    false
+}
+
+priv fn nonempty_range(ts: [JsTok], ends: [u64], j: u64, limit: u64) -> bool {
+    if j + 1 >= limit || !token_at(ts, j + 1, "(") { return false }
+    let close = ends[j + 1]
+    if close >= limit || close <= j + 2 { return false }
+    let args: Vec<(u64, u64)> = []
+    let a = j + 2
+    let k = a
+    while k < close {
+        if token_at(ts, k, ",") {
+            args.push((a, k))
+            a = k + 1
+        } else if ends[k] < close {
+            k = ends[k]
+        }
+        k += 1
+    }
+    if a < close { args.push((a, close)) }
+    if args.len() == 1 {
+        let .Some((n, end)) = parse_signed_int(ts, args[0].0, args[0].1) else { return false }
+        return end == args[0].1 && n > 0
+    }
+    if args.len() == 2 {
+        let .Some((lo, e0)) = parse_signed_int(ts, args[0].0, args[0].1) else { return false }
+        let .Some((hi, e1)) = parse_signed_int(ts, args[1].0, args[1].1) else { return false }
+        return e0 == args[0].1 && e1 == args[1].1 && hi > lo
+    }
+    if args.len() == 3 {
+        let .Some((lo, e0)) = parse_signed_int(ts, args[0].0, args[0].1) else { return false }
+        let .Some((hi, e1)) = parse_signed_int(ts, args[1].0, args[1].1) else { return false }
+        let .Some((step, e2)) = parse_signed_int(ts, args[2].0, args[2].1) else { return false }
+        return e0 == args[0].1 && e1 == args[1].1 && e2 == args[2].1 &&
+            ((step > 0 && hi > lo) || (step < 0 && hi < lo))
+    }
+    false
+}
+
+priv fn nonempty_literal_container(ts: [JsTok], ends: [u64], j: u64, limit: u64, known: Set<str>) -> Option<u64> {
+    if j >= limit { return .None }
+    // Non-empty string literal
+    if ts[j].kind == JTK_STR && !ts[j].text.is_empty() { return .Some(j + 1) }
+    // List [...] or Set/Dict {...}
+    if token_at(ts, j, "[") || token_at(ts, j, "{") {
+        let close = ends[j]
+        if close >= limit || close == j + 1 { return .None }
+        if token_at(ts, j + 1, "*") || token_at(ts, j + 1, "**") || token_at(ts, j + 1, "...") || token_at(ts, j + 1, ".") { return .None }
+        if has_top_level_tok(ts, ends, j + 1, close, "for") { return .None }
+        return .Some(close + 1)
+    }
+    // Tuple (...) — must have top-level comma or wrap a provably non-empty expression.
+    if token_at(ts, j, "(") {
+        let close = ends[j]
+        if close >= limit || close == j + 1 { return .None }
+        if token_at(ts, j + 1, "*") || token_at(ts, j + 1, "...") { return .None }
+        if has_top_level_tok(ts, ends, j + 1, close, "for") { return .None }
+        if has_top_level_tok(ts, ends, j + 1, close, ",") { return .Some(close + 1) }
+        if nonempty_iterable(ts, ends, j + 1, close, known) { return .Some(close + 1) }
+        return .None
+    }
+    .None
+}
+
+priv fn nonempty_iterable(ts: [JsTok], ends: [u64], start: u64, limit: u64, known: Set<str>) -> bool {
+    if start >= limit { return false }
+    // Unparenthesized tuple: e.g. `for x in "a", "b":`
+    if !token_at(ts, start, "*") && has_top_level_tok(ts, ends, start, limit, ",") &&
+       !has_top_level_tok(ts, ends, start, limit, "for") {
+        return true
+    }
+    // Blood numeric range: 0..5 or 1..=5
+    if parse_signed_int(ts, start, limit) is .Some((lo, after_lo)) {
+        if sequence(ts, after_lo, [".", "."]) {
+            let inclusive = token_at(ts, after_lo + 2, "=")
+            let rhs_start = after_lo + (if inclusive { 3u64 } else { 2u64 })
+            if parse_signed_int(ts, rhs_start, limit) is .Some((hi, after_hi)) {
+                if after_hi == limit && (if inclusive { hi >= lo } else { hi > lo }) { return true }
+            }
+        }
+    }
+    // Literal container (optionally followed by .items() / .keys() / .values())
+    if nonempty_literal_container(ts, ends, start, limit, known) is .Some(after) {
+        if after == limit { return true }
+        if after + 3 < limit && token_at(ts, after, ".") &&
+           is_one(ts[after + 1].text, ["items", "keys", "values"]) &&
+           token_at(ts, after + 2, "(") && ends[after + 2] + 1 == limit { return true }
+    }
+    // range(...)
+    if ts[start].kind == JTK_IDENT && ts[start].text == "range" {
+        return nonempty_range(ts, ends, start, limit)
+    }
+    // Wrapper functions: enumerate/reversed/sorted/list/tuple/set/frozenset/iter
+    if ts[start].kind == JTK_IDENT && is_one(ts[start].text, ["enumerate", "reversed", "sorted", "list", "tuple", "set", "frozenset", "iter"]) &&
+       start + 1 < limit && token_at(ts, start + 1, "(") && ends[start + 1] < limit {
+        let close = ends[start + 1]
+        if close + 1 == limit {
+            let arg_end = close
+            let k = start + 2
+            while k < close {
+                if token_at(ts, k, ",") { arg_end = k; break }
+                if ends[k] < close { k = ends[k] }
+                k += 1
+            }
+            return nonempty_iterable(ts, ends, start + 2, arg_end, known)
+        }
+    }
+    // Object.keys / Object.values / Object.entries around a non-empty object literal or known var
+    if ts[start].kind == JTK_IDENT && ts[start].text == "Object" &&
+       start + 3 < limit && token_at(ts, start + 1, ".") &&
+       is_one(ts[start + 2].text, ["keys", "values", "entries"]) &&
+       token_at(ts, start + 3, "(") && ends[start + 3] + 1 == limit {
+        return nonempty_iterable(ts, ends, start + 4, ends[start + 3], known)
+    }
+    // Known non-empty or guarded variable (or var.items() / var.keys() / var.values())
+    if ts[start].kind == JTK_IDENT && known.contains(ts[start].text) {
+        if start + 1 == limit { return true }
+        if start + 4 < limit && token_at(ts, start + 1, ".") &&
+           is_one(ts[start + 2].text, ["items", "keys", "values"]) &&
+           token_at(ts, start + 3, "(") && ends[start + 3] + 1 == limit { return true }
+    }
+    false
+}
+
+// A non-empty literal collection (list, tuple, set, dict, string, positive range)
+// or previously guarded variable cannot skip every iteration.
+// Keep empty literals, comprehensions, spreads and unguarded variables eligible.
+priv fn guaranteed_branch(ts: [JsTok], ends: [u64], i: u64, body: u64, known: Set<str>) -> bool {
     if token_at(ts, i, "if") {
         let j = if token_at(ts, i+1, "(") { i+2 } else { i+1 }
         return j+1 < ts.len() && ts[j].kind == JTK_IDENT && is_one(ts[j].text, ["True","true"]) &&
             (token_at(ts, j+1, ":") || token_at(ts, j+1, "{") || token_at(ts, j+1, ")"))
     }
     for j in i+1..body {
-        if !(token_at(ts,j,"in") || token_at(ts,j,"of")) || !token_at(ts,j+1,"[") { continue }
-        let close = ends[j+1]
-        if close >= body || close == j+2 || token_at(ts,j+2,"*") || token_at(ts,j+2,".") { return false }
-        for k in j+2..close { if token_at(ts,k,"for") { return false } }
-        return token_at(ts,close+1,":") || token_at(ts,close+1,"{") || token_at(ts,close+1,")")
+        if !(token_at(ts, j, "in") || token_at(ts, j, "of")) { continue }
+        let stop = if token_at(ts, i + 1, "(") && ends[i + 1] < body { ends[i + 1] } else { body }
+        while stop > j + 1 && is_one(ts[stop - 1].text, [":", "{", ";"]) { stop -= 1 }
+        if nonempty_iterable(ts, ends, j + 1, stop, known) { return true }
     }
     false
 }
 
+// Detect early-fail guards like `if not rows: raise ...`, `if len(rows) == 0: pytest.fail(...)`,
+// or `if (!rows.length) throw ...` and return the guarded variable name.
+priv fn guarded_nonempty_var(ts: [JsTok], ends: [u64], i: u64, a: u64, b: u64, py: bool) -> str {
+    if !token_at(ts, i, "if") || a >= b { return "" }
+    let aborts = for k in a..b {
+        if ts[k].kind != JTK_IDENT { continue }
+        if is_one(ts[k].text, ["raise", "throw", "fail"]) ||
+           (py && sequence(ts, k, ["pytest", ".", "fail", "("])) { break true }
+    } else { false }
+    if !aborts { return "" }
+    let c = i + 1
+    let cend = a
+    if !py && token_at(ts, c, "(") && ends[c] < a { cend = ends[c]; c += 1 }
+    else { while cend > c && is_one(ts[cend - 1].text, [":", "{", ";"]) { cend -= 1 } }
+    // Python: `if not rows:`
+    if py && token_at(ts, c, "not") && c + 1 < cend && ts[c + 1].kind == JTK_IDENT && c + 2 == cend {
+        return ts[c + 1].text.clone()
+    }
+    // Python: `if len(rows) == 0:` or `if len(rows) < 1:` or `if len(rows) <= 0:`
+    if py && token_at(ts, c, "len") && c + 5 < cend && token_at(ts, c + 1, "(") &&
+       ts[c + 2].kind == JTK_IDENT && token_at(ts, c + 3, ")") &&
+       ((token_at(ts, c + 4, "==") || token_at(ts, c + 4, "<=")) && token_at(ts, c + 5, "0") ||
+        token_at(ts, c + 4, "<") && token_at(ts, c + 5, "1")) {
+        return ts[c + 2].text.clone()
+    }
+    // JS/TS: `if (!rows.length)` or `if (rows.length === 0)` or `if (rows.length == 0)`
+    if !py && token_at(ts, c, "!") && c + 3 < cend && ts[c + 1].kind == JTK_IDENT &&
+       sequence(ts, c + 2, [".", "length"]) {
+        return ts[c + 1].text.clone()
+    }
+    if !py && c + 4 < cend && ts[c].kind == JTK_IDENT && sequence(ts, c + 1, [".", "length"]) &&
+       (token_at(ts, c + 3, "===") || token_at(ts, c + 3, "==")) && token_at(ts, c + 4, "0") {
+        return ts[c].text.clone()
+    }
+    ""
+}
+
 // A conditional-only test can finish without checking anything. Restrict
 // this diagnosis to tests with no independent, unconditional assertion.
-priv fn test_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], start: u64, end: u64, mut out: Report) {
+priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u64], start: u64, end: u64, mut out: Report) {
     let py = python_path(path)
     let checked = false
     let condition = end
+    let known = Set.new<str>()
     let i = start
     while i < end {
         if ts[i].kind != JTK_IDENT { i += 1; continue }
@@ -77,6 +262,34 @@ priv fn test_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], start: u
         if !py && is_one(word, ["const","let","var"]) {
             let last = js_helper_end(ts, ends, i, end)
             if last > i { i = last; continue }
+            if i + 3 < end && ts[i + 1].kind == JTK_IDENT {
+                let eq = i + 2
+                if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, end) }
+                if eq + 1 < end && token_at(ts, eq, "=") {
+                    let rhs_end = eq + 1
+                    while rhs_end < end && !token_at(ts, rhs_end, ";") && ts[rhs_end].line == ts[eq + 1].line {
+                        if ends[rhs_end] < end { rhs_end = ends[rhs_end] }
+                        rhs_end += 1
+                    }
+                    if nonempty_iterable(ts, ends, eq + 1, rhs_end, known) { known.insert(ts[i + 1].text.clone()) }
+                    else { let _ = known.remove(ts[i + 1].text) }
+                }
+            }
+        }
+        // Track Python local assignments to non-empty literals: `cases = ("a", "b")`
+        if py && i + 2 < end && (i == start || token_at(ts, i - 1, ";") || token_at(ts, i - 1, "{") || ts[i - 1].line < ts[i].line) &&
+           !is_one(word, ["if", "for", "while", "def", "return", "assert", "class", "with", "try", "except", "elif", "else", "from", "import"]) {
+            let eq = i + 1
+            if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, end) }
+            if eq + 1 < end && token_at(ts, eq, "=") {
+                let rhs_end = eq + 1
+                while rhs_end < end && !token_at(ts, rhs_end, ";") {
+                    if ends[rhs_end] < end { rhs_end = ends[rhs_end] }
+                    rhs_end += 1
+                }
+                if nonempty_iterable(ts, ends, eq + 1, rhs_end, known) { known.insert(word.clone()) }
+                else { let _ = known.remove(word) }
+            }
         }
         if is_one(word, ["def","function"]) {
             if py {
@@ -92,7 +305,11 @@ priv fn test_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], start: u
                 let arm = i
                 let bounds = pair
                 let all_assert = true
-                let guaranteed = guaranteed_branch(ts, ends, i, pair.0)
+                let guaranteed = guaranteed_branch(ts, ends, i, pair.0, known)
+                if word == "if" {
+                    let gvar = guarded_nonempty_var(ts, ends, i, pair.0, pair.1, py)
+                    if !gvar.is_empty() { known.insert(move gvar) }
+                }
                 while arm < end {
                     let (a,b) = bounds
                     if b > end { return }
@@ -100,7 +317,7 @@ priv fn test_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], start: u
                     for j in a..b {
                         if !assertion_start(ts, j) { continue }
                         asserted = true
-                        if tautology(ts, ends, j, b) { vacuous(cfg, path, ts[j], "Assertion compares a value with itself or checks a constant", mut out) }
+                        if tautology(ts, ends, j, b) { vacuous(cfg, path, symbol, ts[j], "Assertion compares a value with itself or checks a constant", mut out) }
                     }
                     if asserted && condition == end && word != "while" { condition = i }
                     all_assert = all_assert && asserted
@@ -124,22 +341,23 @@ priv fn test_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], start: u
                 i += 1
                 continue
             }
-            vacuous(cfg, path, ts[i], "Test exits unconditionally before checking a result", mut out)
+            vacuous(cfg, path, symbol, ts[i], "Test exits unconditionally before checking a result", mut out)
             return
         }
         if assertion_start(ts, i) {
             checked = true
-            if tautology(ts, ends, i, end) { vacuous(cfg, path, ts[i], "Assertion compares a value with itself or checks a constant", mut out) }
+            if tautology(ts, ends, i, end) { vacuous(cfg, path, symbol, ts[i], "Assertion compares a value with itself or checks a constant", mut out) }
         }
         i += 1
     }
     if !checked && condition != end {
         let reason = if ts[condition].text == "for" { "Loop may check zero items. Assert a nonempty collection first." }
             else { "All checks depend on a condition that may be false." }
-        vacuous(cfg, path, ts[condition], reason, mut out)
+        vacuous(cfg, path, symbol, ts[condition], reason, mut out)
     }
 }
 
-priv fn vacuous(cfg: Config, path: str, t: JsTok, reason: str, mut out: Report) {
-    emit(mut out, cfg, path, t.line.to_u64(), "VACUOUS_PRECONDITION_ASSERT", ("HIGH",reason.clone()), reason, "")
+priv fn vacuous(cfg: Config, path: str, symbol: str, t: JsTok, reason: str, mut out: Report) {
+    let msg = if symbol.is_empty() { reason.clone() } else { "In '$symbol': $reason" }
+    emit_sym(mut out, cfg, path, t.line.to_u64(), "VACUOUS_PRECONDITION_ASSERT", symbol, ("HIGH", msg), reason, "")
 }

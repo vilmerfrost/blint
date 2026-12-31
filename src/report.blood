@@ -2,7 +2,9 @@ namespace blint
 
 @derive(std.Json)
 struct Finding {
-    rule: str, severity: str, path: str, line: u64, evidence: str,
+    rule: str, severity: str, path: str, line: u64,
+    @std.Json(omit_empty) symbol: str = "",
+    evidence: str,
     fingerprint: str, reasonHash: str = "", state: str = "new",
 }
 @derive(std.Json)
@@ -19,6 +21,7 @@ struct Report { findings: Vec<Finding> = [], suppressed: Vec<Finding> = [], warn
     elapsed_ms: u64 = 0, rule_coverage: Vec<str> = [], edits: Vec<Edit> = [],
     active_total: u64 = 0, total: u64 = 0, warning_count: u64 = 0, edit_count: u64 = 0, counts: Split = Split {},
     by_rule: Map<str,u64> = Map.new(), top_files: Vec<FileCount> = [],
+    @std.Json(omit_empty) follow_ups: Vec<str> = [],
     truncated: bool = false, next_cursor: Option<str> = .None }
 
 priv fn display_path(path: str) -> str {
@@ -48,6 +51,22 @@ priv fn fix_hint(rule: str) -> str {
         "BLOOD_SILENT_CATCH" => "Propagate the failure or report it explicitly.",
         "BLOOD_HOST" => "Declare the required services and provide Host in main or a test.",
         "TRAILING_WHITESPACE" | "CRLF" | "FINAL_NEWLINE" => "Use blint check --fix for whitespace outside literals.",
+        "VUE_ICON_BUTTON_A11Y" => "Add aria-label, title, or sr-only text describing the control action.",
+        "VUE_V_FOR_KEY" => "Add a unique :key binding to the v-for element.",
+        "VUE_V_IF_WITH_V_FOR" => "Move v-if to a wrapper or filter the list in a computed property.",
+        "VUE_PROP_MUTATION" => "Emit an event or copy the prop into local reactive state instead of mutating it.",
+        "TS_UNJUSTIFIED_ANY" => "Use a concrete type or unknown, or add a justification comment.",
+        "TS_DEBUG_LEFTOVER" => "Remove debug console.log/debugger statements before merging.",
+        "TS_UNUSED_IMPORT" => "Remove the unused import or reference the imported symbol.",
+        "TS_BROKEN_LINK" => "Fix the relative link target or verify the referenced file exists.",
+        "PY_MUTABLE_DEFAULT" => "Default to None and initialize the mutable container inside the function body.",
+        "PY_BARE_EXCEPT" => "Catch a specific exception class (e.g. except ValueError:) instead of bare except:.",
+        "PY_GENERIC_ERROR" => "Include the failing entity, reason, or next-step context in the error message.",
+        "PY_DIRECT_CLOCK" => "Accept an injectable clock/now parameter (defaulting to the system clock) for deterministic tests.",
+        "PR_API_ROUTE_DRIFT" => "Update the frontend/client caller to the new route or restore the removed endpoint.",
+        "PR_VUE_PROP_CONTRACT" => "Update the parent template to match the child component's defineProps/defineEmits contract.",
+        "PR_DANGLING_EXPORT_REF" => "Update or remove the broken import to match the renamed or removed export.",
+        "PR_DOC_FLAG_DRIFT" => "Remove or update the stale CLI flag reference in documentation.",
         "PARSE_ERROR" => "Check syntax and supply the complete source.",
         _ => "Verify that the input is a readable regular file inside the checkout.",
     }
@@ -56,12 +75,19 @@ priv fn fix_hint(rule: str) -> str {
 // Never include source literals, even when a redactor cannot classify a new credential format.
 priv fn emit(mut report: Report, cfg: Config, path: str, line: u64, rule: str,
              detail: (str, str), anchor: str, reason: str) {
+    emit_sym(mut report, cfg, path, line, rule, "", detail, anchor, reason)
+}
+
+priv fn emit_sym(mut report: Report, cfg: Config, path: str, line: u64, rule: str, symbol: str,
+                 detail: (str, str), anchor: str, reason: str) {
     let (level, message) = detail
     let severity = if level == "CRITICAL" { level.clone() } else { cfg.severity.get(rule) ?? level.clone() }
     let hidden = severity != "CRITICAL" && char_count(reason.trim()) >= 8
     let safe = bsafe.redact.redact(path)
+    let safe_sym = if symbol.is_empty() { "" } else { bsafe.redact.redact(symbol) }
     let hit = Finding {
         rule: rule.clone(), severity: move severity, path: move safe, line: std.num.max(1u64, line),
+        symbol: move safe_sym,
         evidence: bsafe.redact.redact("$message Fix: ${fix_hint(rule)}"),
         fingerprint: digest([path, rule, anchor]),
         state: if hidden { "suppressed" } else { "new" },

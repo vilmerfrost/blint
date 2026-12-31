@@ -113,7 +113,7 @@ priv fn fix_examples() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     let preview = check_repo(opt, cfg, "")?
     if !contains_rule(preview, "CRLF") || !contains_rule(preview, "FINAL_NEWLINE") ||
        !contains_rule(preview, "TRAILING_WHITESPACE") || std.sys.Fs.stat(file)? != before { return false }
-    if !options(["check", "--check"])?.preview || (try options(["review", "--fix"])).is_ok() { return false }
+    if !options(["check", "--check"])?.preview || (try options(["review", "--diff", "a.patch", "--fix"])).is_ok() { return false }
     opt.preview = false
     if !check_repo(opt, cfg, "")?.findings.is_empty() || lossy(std.sys.Fs.read(file)?) != clean { return false }
     let after = std.sys.Fs.stat(file)?

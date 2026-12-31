@@ -1,0 +1,270 @@
+namespace blint
+
+priv fn py_test_path(path: str) -> bool {
+    let lo = path.lower()
+    let base = lossy(base_name(lo))
+    base.starts_with("test_") || base.ends_with("_test.py") || base == "conftest.py" ||
+        lo.starts_with("tests/") || lo.contains("/tests/")
+}
+
+priv fn py_cli_entrypoint(path: str) -> bool {
+    let lo = path.lower()
+    let base = lossy(base_name(lo))
+    base == "main.py" || base == "__main__.py" || base == "cli.py" ||
+        lo.starts_with("scripts/") || lo.contains("/scripts/")
+}
+
+priv fn py_unquote_str(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let i: u64 = 0
+    while i < s.len() && is_one_byte(s.byte(i), "rRuUbB") { i += 1 }
+    if i >= s.len() { return .None }
+    let q = s.byte(i)
+    if q != '"' && q != '\'' { return .None }
+    let triple = i + 2 < s.len() && s.byte(i + 1) == q && s.byte(i + 2) == q
+    let pad = if triple { 3u64 } else { 1u64 }
+    if s.len() < i + pad * 2 { return .None }
+    .Some(s[i + pad..s.len() - pad].clone())
+}
+
+priv fn py_is_generic_error_msg(msg: str) -> bool {
+    let s = msg.trim().lower()
+    while !s.is_empty() && is_one_byte(s.byte(s.len() - 1), ".!:") {
+        s = s[0..s.len() - 1].trim()
+    }
+    is_one(s, [
+        "", "error", "failed", "failure", "unknown error", "something went wrong",
+        "an error occurred", "unexpected error", "internal error", "invalid",
+        "invalid input", "bad request", "not found", "operation failed"
+    ])
+}
+
+priv fn py_mutable_default_kind(d: [u8], t: Ast, node_id: u32) -> str {
+    let n = t.nodes[node_id.to_u64()]
+    if n.kind == N_LIST { return "[]" }
+    if n.kind == N_DICT { return "{}" }
+    if n.kind == N_SET { return "{...}" }
+    if n.kind == N_CALL {
+        let func = t.nodes[n.first.to_u64()]
+        if func.kind == N_NAME {
+            let name = lossy(text_of(d, func))
+            if is_one(name, ["list", "dict", "set", "defaultdict", "deque", "Counter", "OrderedDict"]) {
+                return "$name()"
+            }
+        } else if func.kind == N_ATTR {
+            let attr = lossy(text_of(d, func))
+            if is_one(attr, ["defaultdict", "deque", "Counter", "OrderedDict"]) {
+                return "$attr()"
+            }
+        }
+    }
+    ""
+}
+
+priv fn py_fn_has_clock_param(d: [u8], t: Ast, def_node: Node) -> bool {
+    let child = def_node.first
+    while child != NIL {
+        let c = t.nodes[child.to_u64()]
+        if c.kind == N_PARAMS && c.role == R_PARAMS {
+            let p = c.first
+            while p != NIL {
+                let pn = t.nodes[p.to_u64()]
+                if pn.kind == N_PARAM {
+                    if pn.op == 2 { return true }
+                    let pname = lossy(text_of(d, pn)).lower()
+                    if pname.contains("clock") || pname.contains("now") || pname.contains("time") ||
+                       pname.contains("today") || pname.contains("date") || pname.contains("monotonic") {
+                        return true
+                    }
+                }
+                p = pn.next
+            }
+        }
+        child = c.next
+    }
+    false
+}
+
+priv fn py_handler_reraises(t: Ast, h: Node) -> bool {
+    let last_body: u32 = NIL
+    let at = h.first
+    while at != NIL {
+        let item = t.nodes[at.to_u64()]
+        if item.role == R_BODY { last_body = at }
+        at = item.next
+    }
+    if last_body == NIL { return false }
+    let stmt = t.nodes[last_body.to_u64()]
+    stmt.kind == N_STMT && stmt.op == S_RAISE && stmt.first == NIL
+}
+
+priv fn py_check_raise_generic(d: [u8], py: Python, cfg: Config, path: str, n: Node, fn_name: str, mut out: Report) {
+    let val_id = n.first
+    if val_id == NIL { return }
+    let call = py.t.nodes[val_id.to_u64()]
+    if call.kind != N_CALL { return }
+    let func = py.t.nodes[call.first.to_u64()]
+    let exc_name = lossy(text_of(d, func))
+    if exc_name.is_empty() { return }
+    // Check first positional string arg or `detail=` / `message=` keyword string arg
+    let msg_node: u32 = NIL
+    let first_arg = func.next
+    if first_arg != NIL {
+        let fa = py.t.nodes[first_arg.to_u64()]
+        if fa.role == R_ARG && fa.kind == N_STR { msg_node = first_arg }
+    }
+    if msg_node == NIL {
+        let detail = keyword(d, py.t, val_id, "detail")
+        if detail != NIL && py.t.nodes[detail.to_u64()].kind == N_STR { msg_node = detail }
+    }
+    if msg_node == NIL {
+        let message = keyword(d, py.t, val_id, "message")
+        if message != NIL && py.t.nodes[message.to_u64()].kind == N_STR { msg_node = message }
+    }
+    if msg_node == NIL { return }
+    let mn = py.t.nodes[msg_node.to_u64()]
+    let raw = lossy(d[mn.a.to_u64()..mn.b.to_u64()])
+    let .Some(unquoted) = py_unquote_str(raw) else { return }
+    if !py_is_generic_error_msg(unquoted) { return }
+    let line = n.line.to_u64()
+    let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
+    let sym = if fn_name.is_empty() { exc_name.clone() } else { "$fn_name -> $exc_name" }
+    emit_sym(mut out, cfg, path, line, "PY_GENERIC_ERROR", sym,
+        ("LOW", "Generic unactionable $exc_name message lacks context or next step."), "$sym:$line", reason)
+}
+
+priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
+    if !python_path(path) { return }
+    mark_rules(mut out, "python")
+    let py = parse_python(text) catch { Bad { .. } => { return } }
+    let d: [u8] = text
+    let is_test = py_test_path(path)
+    let is_cli = py_cli_entrypoint(path)
+    // Track enclosing function name & whether it accepts an injected clock.
+    let fn_names: Vec<str> = [""]
+    let fn_has_clock: Vec<bool> = [true]
+    let scopes = Vec.filled<u64>(py.t.nodes.len(), 0)
+    for idx in py.order {
+        let i = idx.to_u64()
+        let n = py.t.nodes[i]
+        let scope = scopes[i]
+        if n.kind == N_STMT && (n.op == S_DEF || n.op == S_ASYNCDEF) {
+            let name = lossy(text_of(d, n))
+            let full = if scope == 0 || fn_names[scope].is_empty() { name.clone() } else { "${fn_names[scope]}.$name" }
+            let lo = name.lower()
+            let clock_ok = is_test || is_cli ||
+                is_one(lo, ["main", "now", "default_clock", "system_clock", "get_time", "current_time", "elapsed"]) ||
+                py_fn_has_clock_param(d, py.t, n)
+            fn_names.push(move full)
+            fn_has_clock.push(clock_ok)
+            scope = fn_names.len() - 1
+            // Check mutable default arguments on this function
+            let child = n.first
+            while child != NIL {
+                let c = py.t.nodes[child.to_u64()]
+                if c.kind == N_PARAMS && c.role == R_PARAMS {
+                    let p = c.first
+                    while p != NIL {
+                        let pn = py.t.nodes[p.to_u64()]
+                        let nxt = pn.next
+                        if pn.kind == N_PARAM && nxt != NIL && py.t.nodes[nxt.to_u64()].role == R_DEFAULT {
+                            let kind = py_mutable_default_kind(d, py.t, nxt)
+                            if !kind.is_empty() {
+                                let pname = lossy(text_of(d, pn))
+                                let sym = "${fn_names[scope]}($pname=$kind)"
+                                let line = pn.line.to_u64()
+                                let reason = py.reasons.get(line) ?? (py.reasons.get(n.line.to_u64()) ?? "")
+                                emit_sym(mut out, cfg, path, line, "PY_MUTABLE_DEFAULT", sym,
+                                    ("HIGH", "Mutable default argument '$pname=$kind' in '${fn_names[scope]}' is shared across calls."),
+                                    "mutdef:${fn_names[scope]}:$pname", reason)
+                            }
+                        }
+                        p = nxt
+                    }
+                }
+                child = c.next
+            }
+        } else if n.kind == N_STMT && n.op == S_CLASS {
+            let name = lossy(text_of(d, n))
+            let full = if scope == 0 || fn_names[scope].is_empty() { name.clone() } else { "${fn_names[scope]}.$name" }
+            fn_names.push(move full)
+            fn_has_clock.push(true)
+            scope = fn_names.len() - 1
+        } else {
+            let cur_fn = fn_names[scope]
+            // Check bare `except:`
+            if n.kind == N_BLOCK && n.op == B_HANDLER {
+                let has_type = false
+                let at = n.first
+                while at != NIL {
+                    let ch = py.t.nodes[at.to_u64()]
+                    if ch.role == R_TEST { has_type = true; break }
+                    at = ch.next
+                }
+                if !has_type && !py_handler_reraises(py.t, n) {
+                    let line = n.line.to_u64()
+                    let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
+                    let sym = if cur_fn.is_empty() { "except:" } else { "$cur_fn (except:)" }
+                    emit_sym(mut out, cfg, path, line, "PY_BARE_EXCEPT", sym,
+                        ("HIGH", "Bare 'except:' catches SystemExit and KeyboardInterrupt."), "bare_except:$line", reason)
+                }
+            }
+            // Check silent exception swallowing if fail-open pack isn't already emitting it
+            if !enabled(cfg, "fail-open") && swallow(d, py.t, n) {
+                let line = n.line.to_u64()
+                let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
+                let anchor = lossy(d[n.a.to_u64()..n.b.to_u64()])
+                let sym = if cur_fn.is_empty() { "except" } else { "$cur_fn (except)" }
+                emit_sym(mut out, cfg, path, line, "SILENT_EXCEPTION", sym,
+                    ("HIGH", "Handler silently discards a failure."), anchor, reason)
+            }
+            // Check generic unactionable raise messages (outside tests)
+            if !is_test && n.kind == N_STMT && n.op == S_RAISE {
+                py_check_raise_generic(d, py, cfg, path, n, cur_fn, mut out)
+            }
+            // Check direct system clock calls inside testable functions without injected clock
+            if !fn_has_clock[scope] && n.kind == N_CALL {
+                let func = py.t.nodes[n.first.to_u64()]
+                if func.kind == N_ATTR {
+                    let attr = lossy(text_of(d, func))
+                    let owner = py.t.nodes[func.first.to_u64()]
+                    let owner_name = if owner.kind == N_NAME || owner.kind == N_ATTR { lossy(text_of(d, owner)) } else { "" }
+                    let direct = (owner_name == "time" && is_one(attr, ["monotonic", "time", "perf_counter"])) ||
+                        (owner_name == "datetime" && is_one(attr, ["now", "utcnow"])) ||
+                        (owner_name == "date" && attr == "today")
+                    if direct {
+                        let line = n.line.to_u64()
+                        let reason = py.reasons.get(line) ?? (py.reasons.get(n.eline.to_u64()) ?? "")
+                        let sym = "$cur_fn -> $owner_name.$attr()"
+                        emit_sym(mut out, cfg, path, line, "PY_DIRECT_CLOCK", sym,
+                            ("LOW", "Direct $owner_name.$attr() call in '$cur_fn' without an injected clock."),
+                            "clock:$cur_fn:$owner_name.$attr", reason)
+                    }
+                }
+            }
+        }
+        let child = n.first
+        while child != NIL {
+            scopes[child.to_u64()] = scope
+            child = py.t.nodes[child.to_u64()].next
+        }
+    }
+    // Weak/vacuous test assertions when running `--pack python` without `contracts`
+    if !enabled(cfg, "contracts") && text.contains("test") {
+        let ts = python_tokens(text)
+        let facts = Facts {}
+        let ends = js_delimiters(ts, mut facts)
+        if facts.parsed {
+            for i in 0..ts.len() {
+                if ts[i].kind == JTK_IDENT && ts[i].text == "def" && i + 2 < ts.len() && ts[i + 1].text.starts_with("test_") {
+                    if py_suite(ts, ends, i + 2) is .Some(pair) {
+                        let (start, end) = pair
+                        if start < end && end <= ts.len() {
+                            test_contract(cfg, path, ts[i + 1].text, ts, ends, start, end, mut out)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

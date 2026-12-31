@@ -101,7 +101,8 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
         let path = if df.is_deleted { df.old_path.clone() } else { df.new_path.clone() }
         if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { fail refuse() }
         let full: Option<str> = .None
-        if (!cfg.explicitReview || enabled(cfg,"contracts") || enabled(cfg,"subprocess") || enabled(cfg,"fail-open")) &&
+        if (!cfg.explicitReview || enabled(cfg,"contracts") || enabled(cfg,"subprocess") || enabled(cfg,"fail-open") ||
+            enabled(cfg,"vue") || enabled(cfg,"ts") || enabled(cfg,"python")) &&
            selected(cfg, path) && !df.is_binary && !fenced(path) && !df.is_deleted && (python_path(path) || js_path(path)) {
             full = try { .Some(pinned(opt.repo, path, MAX_SOURCE_BYTES)?) } catch {
                 bsafe.pinned.PinnedError.NotFound => .None,
@@ -117,9 +118,43 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
         if !cfg.explicitReview && shell_path(path) { mark_rule(mut out, "SILENT_EXCEPTION") }
         if !df.is_deleted { review_pack(opt, cfg, facts, df, path, full, mut out) }
     }
+    cross_file_review(opt, cfg, files, mut out)
     finish_scope(mut out)
     if !opt.packName.is_empty() && enabled(cfg, "blood") { review_compiler(opt, cfg, files, mut out)? }
     out
+}
+
+// Apply safe mechanical auto-fixes to changed files in a Git review (or preview with --dry-run).
+priv fn review_apply_fixes(opt: Options) -> Vec<Edit>
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { NoAnswer }
+{
+    let cfg = config(review_settings(opt)?)?
+    if !opt.packName.is_empty() {
+        cfg.packs = opt.packName.split(",")
+        cfg.reviewAll = cfg.packs.contains("all")
+        cfg.explicitReview = !cfg.reviewAll
+    }
+    let patch = git(opt.repo, ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+        "--relative", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", opt.base.clone(), "--", "."])?
+    let files = parse_unified_diff(patch)?
+    let edits: Vec<Edit> = []
+    for df in files {
+        if df.is_deleted || df.is_binary { continue }
+        let path = df.new_path
+        if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") || fenced(path) || !selected(cfg, path) { continue }
+        if !can_fix_path(cfg, path) { continue }
+        let f = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, opt.repo, path, MAX_SOURCE_BYTES) catch {
+            bsafe.pinned.PinnedError.NotFound => continue,
+            _ => fail refuse(),
+        }
+        if f.rel != path || !std.bytes.is_valid_utf8(f.bytes) || std.bytes.find_byte(f.bytes, 0, f.bytes.len(), 0) < f.bytes.len() { continue }
+        let source = std.text.from_utf8_lossy(f.bytes)
+        let fixed = fix_file_content(cfg, path, source)
+        if fixed == source { continue }
+        if !opt.preview { replace_checked(cfg, opt.repo, path, f, fixed)? }
+        edits.append_move(receipts(path, source, fixed, opt.preview))
+    }
+    edits
 }
 
 priv fn walk_paths(root: str, cfg: Config) -> (Vec<str>, u64) needs { std.sys.Fs } fails { NoAnswer } {
@@ -145,6 +180,9 @@ priv fn walk_paths(root: str, cfg: Config) -> (Vec<str>, u64) needs { std.sys.Fs
                 if !enabled(cfg, "secrets") && !(enabled(cfg, "docs") && markdown(path)) &&
                    !(enabled(cfg, "contracts") && contract_path(path)) &&
                    !(enabled(cfg, "blood") && path.ends_with(".blood")) &&
+                   !(enabled(cfg, "vue") && path.ends_with(".vue")) &&
+                   !(enabled(cfg, "ts") && js_path(path)) &&
+                   !(enabled(cfg, "python") && python_path(path)) &&
                    !((enabled(cfg, "subprocess") || enabled(cfg, "fail-open")) && python_path(path)) &&
                    !((enabled(cfg, "shell-portable") || enabled(cfg, "fail-open")) && shell_path(path)) &&
                    (e.name.contains(".") || !(enabled(cfg, "fail-open") || enabled(cfg, "shell-portable") || enabled(cfg, "subprocess"))) {
@@ -169,7 +207,7 @@ priv fn checked_file(cfg: Config, path: str, text: str, storage: (str, str)) -> 
         return resolved
     }
     let file = "${short_hash(path)}.json"
-    let key = "v11/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
+    let key = "v12/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
     if !cache.is_empty() {
         let data = pinned(cache, file, 8388608) ?? ""
         let parts = data.split("\n")
@@ -226,20 +264,31 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
     }
     // Preserve original bytes for line ending diagnostics and cache identity.
     let blood = path.ends_with(".blood") && enabled(cfg, "blood")
-    if blood && opt.fix {
+    let fixable = can_fix_path(cfg, path)
+    if fixable && opt.fix {
         if f.rel != path || !std.bytes.is_valid_utf8(f.bytes) || std.bytes.find_byte(f.bytes, 0, f.bytes.len(), 0) < f.bytes.len() {
-            emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", "Refused linked or non-text Blood input"), path, "")
+            emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", "Refused linked or non-text input for --fix"), path, "")
             return out
         }
         let source = std.text.from_utf8_lossy(f.bytes)
-        let fixed = fix_blood(cfg, source)
+        let fixed = fix_file_content(cfg, path, source)
         if fixed != source {
             if !opt.preview { replace_checked(cfg, opt.repo, path, f, fixed)? }
-            let result = checked_file(cfg, path, if opt.preview { source } else { fixed }, (opt.cache.clone(), policy.clone()))?
-            if opt.handle { result.input_hash = short_hash(if opt.preview { source } else { fixed }) }
+            let active_src = if opt.preview { source.clone() } else { fixed.clone() }
+            let result = checked_file(cfg, path, active_src, (opt.cache.clone(), policy.clone()))?
+            if opt.handle { result.input_hash = short_hash(active_src) }
             result.edits = receipts(path, source, fixed, opt.preview)
             result.coverage.scanned = 1
-            mark_rules(mut result, "blood")
+            if blood { mark_rules(mut result, "blood") }
+            if js_path(path) && enabled(cfg, "ts") {
+                mark_rules(mut result, "ts")
+                ts_links_scan(opt.repo, cfg, path, active_src, mut result)
+            }
+            if path.ends_with(".vue") && enabled(cfg, "vue") { mark_rules(mut result, "vue") }
+            if markdown(path) && enabled(cfg, "docs") {
+                mark_rules(mut result, "docs")
+                docs_scan(opt.repo, facts, cfg, path, active_src, 0, mut result)
+            }
             if enabled(cfg, "secrets") { mark_rule(mut result, "HARDCODED_SECRET"); mark_rule(mut result, "SECRET_REFERENCE") }
             return result
         }
@@ -266,6 +315,12 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
         mark_rules(mut result, "docs")
         docs_scan(opt.repo, facts, cfg, path, src, 0, mut result)
     }
+    if js_path(path) && enabled(cfg, "ts") {
+        mark_rules(mut result, "ts")
+        ts_links_scan(opt.repo, cfg, path, src, mut result)
+    }
+    if path.ends_with(".vue") && enabled(cfg, "vue") { mark_rules(mut result, "vue") }
+    if py && enabled(cfg, "python") { mark_rules(mut result, "python") }
     result
 }
 

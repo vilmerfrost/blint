@@ -1,0 +1,336 @@
+namespace blint
+
+// Torture #46: Vue <script setup> visibility & exact symbol reporting in text + JSON.
+priv fn sota_vue_visibility_and_symbols() -> bool fails { NoAnswer } {
+    // 1. Removing/changing private <script setup> helpers MUST produce 0 findings (Arm A T532 fix).
+    let old_vue = r#"<template>
+  <div>{{ formatUser(name) }}</div>
+</template>
+<script setup lang="ts">
+function formatUser(n: string) { return n.trim() }
+const normalizeRole = (r: string) => r.toLowerCase()
+defineExpose({ reset })
+function reset() {}
+</script>"#
+    let clean_refactor = r#"<template>
+  <div>{{ name }}</div>
+</template>
+<script setup lang="ts">
+defineExpose({ reset })
+function reset() {}
+</script>"#
+    if !fixture("UsersView.vue", old_vue, clean_refactor)?.findings.is_empty() { return false }
+
+    // 2. Removing an explicitly defineExpose'd function MUST fire SIGNATURE_BREAK naming `reset`.
+    let broken_expose = r#"<template>
+  <div>{{ name }}</div>
+</template>
+<script setup lang="ts">
+function helperOnly() {}
+</script>"#
+    let r = fixture("UsersView.vue", old_vue, broken_expose)?
+    if r.findings.len() != 1 || r.findings[0].rule != "SIGNATURE_BREAK" || r.findings[0].symbol != "reset" {
+        return false
+    }
+    let text = render(r, "text")
+    let json = render(r, "json")
+    if !text.contains("(reset)") || !text.contains("UsersView.vue:") || !json.contains("\"symbol\":\"reset\"") {
+        return false
+    }
+
+    // 3. Companion <script> exported function narrowed MUST name exact symbol + file:line.
+    let old_comp = "<script lang=\"ts\">\nexport function fetchUsers(page: number) {}\n</script>"
+    let new_comp = "<script lang=\"ts\">\nexport function fetchUsers(page: number, orgId: string) {}\n</script>"
+    let r2 = fixture("UsersView.vue", old_comp, new_comp)?
+    if r2.findings.len() != 1 || r2.findings[0].symbol != "fetchUsers" || r2.findings[0].line != 2 { return false }
+
+    // 4. REMOVED_ASSERTION, ROUTE_FRESHNESS_CONTRACT, and BLOOD_FN_LINES all populate `symbol`.
+    let r3 = fixture("test_auth.py", "def test_login():\n    assert a\n    assert b\n", "def test_login():\n    assert a\n")?
+    if r3.findings.len() != 1 || r3.findings[0].symbol != "test_login" || !r3.findings[0].evidence.contains("2 -> 1") {
+        return false
+    }
+    let r4 = contract_hits("api.py", "@app.get('/api/users')\ndef list_users():\n    return db.query()\n")
+    if r4.findings.len() != 1 || !r4.findings[0].symbol.contains("/api/users") || !r4.findings[0].symbol.contains("list_users") {
+        return false
+    }
+    let b_src = "priv fn oversized_helper() {\n    let x = 1\n}\n"
+    let br = Report {}
+    check_source(Config { packs: ["blood"], maxFnLines: 1 }, "lib.blood", b_src, mut br)
+    br.findings.len() == 1 && br.findings[0].symbol == "oversized_helper"
+}
+
+// Torture #47: VACUOUS_PRECONDITION_ASSERT never fires on non-empty tuples, lists, sets, dicts,
+// positive ranges, or guarded variables, while still catching empty/unguarded loops with exact symbol.
+priv fn sota_vacuous_nonempty_loops() -> bool {
+    let clean_cases: Vec<(str, str)> = [
+        ("test_a.py", "def test_tuple():\n    for x in (\"a\", \"b\"):\n        assert check(x)\n"),
+        ("test_a.py", "def test_single_tuple():\n    for x in (\"only\",):\n        assert check(x)\n"),
+        ("test_a.py", "def test_bare_tuple():\n    for x in \"a\", \"b\":\n        assert check(x)\n"),
+        ("test_a.py", "def test_list():\n    for x in [1, 2]:\n        assert x > 0\n"),
+        ("test_a.py", "def test_dict():\n    for k, v in {\"a\": 1}.items():\n        assert v > 0\n"),
+        ("test_a.py", "def test_set():\n    for x in {\"a\", \"b\"}:\n        assert x\n"),
+        ("test_a.py", "def test_range2():\n    for i in range(1, 5):\n        assert i > 0\n"),
+        ("test_a.py", "def test_range1():\n    for i in range(3):\n        assert i >= 0\n"),
+        ("test_a.py", "def test_range_neg():\n    for i in range(5, 1, -1):\n        assert i > 0\n"),
+        ("test_a.py", "def test_enum():\n    for i, x in enumerate((\"a\", \"b\")):\n        assert x\n"),
+        ("test_a.py", "def test_local():\n    cases = (\"a\", \"b\")\n    for x in cases:\n        assert check(x)\n"),
+        ("test_a.py", "def test_if_not_raise():\n    if not rows:\n        raise AssertionError('empty')\n    for x in rows:\n        assert x.ok\n"),
+        ("test_a.py", "def test_if_len_fail():\n    if len(rows) == 0:\n        pytest.fail('empty')\n    for x in rows:\n        assert x.ok\n"),
+        ("a.ts", "it('guarded', () => { if (!rows.length) throw new Error('empty'); for (const r of rows) { expect(r.ok).toBe(true); } });"),
+        ("a.blood", "test \"range\" { for i in 0..5 { assert i >= 0 } }\n"),
+    ]
+    for (path, src) in clean_cases {
+        if !contract_hits(path, src).findings.is_empty() { return false }
+    }
+    let bad_cases: Vec<(str, str, str)> = [
+        ("test_b.py", "def test_empty_tuple():\n    for x in ():\n        assert x\n", "test_empty_tuple"),
+        ("test_b.py", "def test_empty_list():\n    for x in []:\n        assert x\n", "test_empty_list"),
+        ("test_b.py", "def test_empty_dict():\n    for x in {}:\n        assert x\n", "test_empty_dict"),
+        ("test_b.py", "def test_zero_range():\n    for i in range(0):\n        assert i >= 0\n", "test_zero_range"),
+        ("test_b.py", "def test_empty_range():\n    for i in range(5, 5):\n        assert i >= 0\n", "test_empty_range"),
+        ("test_b.py", "def test_paren_var():\n    for x in (rows):\n        assert x.ok\n", "test_paren_var"),
+        ("test_b.py", "def test_gen():\n    for x in (a for a in rows):\n        assert x.ok\n", "test_gen"),
+    ]
+    for (path, src, sym) in bad_cases {
+        let r = contract_hits(path, src)
+        if r.findings.len() != 1 || r.findings[0].rule != "VACUOUS_PRECONDITION_ASSERT" || r.findings[0].symbol != sym {
+            return false
+        }
+    }
+    true
+}
+
+// Torture #48: Polyglot Vue, TS/JS, and Python packs (positive + zero-FP negative + diff-new-only).
+priv fn sota_polyglot_packs() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    // 1. Vue pack: icon-only button a11y, v-for :key, v-if+v-for, defineProps mutation
+    let bad_vue = r#"<template>
+  <button @click="deleteUser"><TrashIcon /></button>
+  <UiIconButton @click="editUser" />
+  <li v-for="u in users">{{ u.name }}</li>
+  <li v-for="u in users" v-if="u.active" :key="u.id">{{ u.name }}</li>
+</template>
+<script setup lang="ts">
+const props = defineProps<{ count: number }>()
+props.count = 2
+</script>"#
+    let vr = Report {}
+    check_source(Config { packs: ["vue"] }, "UsersView.vue", bad_vue, mut vr)
+    if vr.findings.len() != 5 || !contains_rule(vr, "VUE_ICON_BUTTON_A11Y") ||
+       !contains_rule(vr, "VUE_V_FOR_KEY") || !contains_rule(vr, "VUE_V_IF_WITH_V_FOR") ||
+       !contains_rule(vr, "VUE_PROP_MUTATION") { return false }
+    for h in vr.findings { if h.symbol.is_empty() { return false } }
+
+    let good_vue = r#"<template>
+  <button @click="deleteUser" aria-label="Delete user"><TrashIcon /></button>
+  <button title="Close"><CloseIcon /></button>
+  <button><span class="sr-only">Edit</span><EditIcon /></button>
+  <button>Save</button>
+  <button>{{ label }}</button>
+  <button><slot /></button>
+  <UiIconButton aria-label="Refresh" />
+  <li v-for="u in activeUsers" :key="u.id">{{ u.name }}</li>
+</template>
+<script setup lang="ts">
+import UserCard from './UserCard.vue'
+const props = defineProps<{ count: number }>()
+const emit = defineEmits(['update:count'])
+function bump() { emit('update:count', props.count + 1) }
+</script>"#
+    let gr = Report {}
+    check_source(Config { packs: ["vue", "ts"] }, "UsersView.vue", good_vue, mut gr)
+    // UserCard is unused in good_vue template above, so let's verify Vue kebab-case template usage keeps it clean!
+    let good_vue_used = good_vue.replace("<button>Save</button>", "<user-card /><button>Save</button>")
+    let gr2 = Report {}
+    check_source(Config { packs: ["vue", "ts"] }, "UsersView.vue", good_vue_used, mut gr2)
+    if !gr2.findings.is_empty() { return false }
+
+    // 2. TS pack: unjustified any/@ts-ignore, debug leftover, unused import, relative links vs /src/...
+    let bad_ts = "import { usedFn, deadImport } from './util'\n// @ts-ignore\nexport function run(raw: any) {\n  console.log(raw)\n  debugger;\n  return usedFn(raw as any)\n}\n"
+    let tr = Report {}
+    check_source(Config { packs: ["ts"] }, "src/run.ts", bad_ts, mut tr)
+    if !contains_rule(tr, "TS_UNUSED_IMPORT") || !contains_rule(tr, "TS_UNJUSTIFIED_ANY") || !contains_rule(tr, "TS_DEBUG_LEFTOVER") {
+        return false
+    }
+    let clean_ts = "import { usedFn, type MyType } from './util'\n// @ts-ignore: upstream d.ts omits runtime field\nexport function run(raw: MyType) {\n  // legacy payload requires any cast for bridge\n  const v = raw as any\n  console.warn(v)\n  return usedFn(v)\n}\n"
+    let ctr = Report {}
+    check_source(Config { packs: ["ts"] }, "src/run.ts", clean_ts, mut ctr)
+    if !ctr.findings.is_empty() { return false }
+    // console.log in test file is clean
+    let test_ts = Report {}
+    check_source(Config { packs: ["ts"] }, "src/run.test.ts", "console.log('debug in test')\n", mut test_ts)
+    if !test_ts.findings.is_empty() { return false }
+
+    // TS relative links: broken ./missing.md flagged, valid /src/... preview path CLEAN
+    let tmp = std.r#test.TempDir.with_prefix("blint-sota-links")?
+    defer std.r#test.TempDir.close(move tmp)?
+    bsafe.fixture.write_fixture_tree(tmp.path(), [
+        ("src/exists.md", "ok\n"),
+        ("src/view.vue", "<template>\n  <a href=\"/src/views/UsersView.vue\">Preview</a>\n  <a href=\"./missing.html\">Dead</a>\n</template>\n<script setup lang=\"ts\">\n// See [ok](./exists.md) and [bad](./gone.md) and [preview](/src/app.ts)\n</script>\n"),
+    ])?
+    let lr = check_repo(Options { repo: tmp.path() }, Config { packs: ["ts"] }, "")?
+    if lr.findings.len() != 2 || lr.findings[0].rule != "TS_BROKEN_LINK" || lr.findings[1].rule != "TS_BROKEN_LINK" {
+        return false
+    }
+
+    // 3. Python pack: mutable default, bare except, generic error, direct clock (positive + negative)
+    let bad_py = "import time\ndef load(acc=[]):\n    try:\n        t = time.monotonic()\n    except:\n        return None\n    if not acc:\n        raise ValueError('Invalid input')\n    return t\n"
+    let pr = Report {}
+    check_source(Config { packs: ["python"] }, "app/service.py", bad_py, mut pr)
+    if !contains_rule(pr, "PY_MUTABLE_DEFAULT") || !contains_rule(pr, "PY_BARE_EXCEPT") ||
+       !contains_rule(pr, "PY_GENERIC_ERROR") || !contains_rule(pr, "PY_DIRECT_CLOCK") { return false }
+    let good_py = "import time\ndef load(acc=None, *, clock=time.monotonic):\n    acc = [] if acc is None else acc\n    try:\n        t = clock()\n    except:\n        cleanup()\n        raise\n    if not acc:\n        raise ValueError(f'load expected non-empty acc at t={t}')\n    return t\n"
+    let gpr = Report {}
+    check_source(Config { packs: ["python"] }, "app/service.py", good_py, mut gpr)
+    if !gpr.findings.is_empty() { return false }
+
+    // 4. PR review noise isolation: pre-existing `: any` on untouched lines does NOT fire in review!
+    let repo_tmp = std.r#test.TempDir.with_prefix("blint-sota-noise")?
+    defer std.r#test.TempDir.close(move repo_tmp)?
+    let root = repo_tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let ts_path = repo_tmp.join("legacy.ts")?
+    std.sys.Fs.write_atomic(ts_path, "export function old(x: any) { return x }\nexport const version = 1\n")?
+    let _ = commit_fixture(root)?
+    std.sys.Fs.write_atomic(ts_path, "export function old(x: any) { return x }\nexport const version = 2\n")?
+    let rev_clean = review(Options { repo: root.clone(), base: "HEAD" })?
+    rev_clean.findings.is_empty()
+}
+
+// Torture #49: Cross-file PR Contract Intelligence (route drift, Vue prop/emit contract,
+// dangling export ref, CLI doc flag drift).
+priv fn sota_cross_file_contracts() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-sota-xfile")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("backend/api.py", "@app.get('/api/v1/users')\ndef list_users(res):\n    res.headers['Cache-Control'] = 'no-store'\n    return db.query()\n"),
+        ("frontend/helpers.ts", "export function formatUser(name: string) { return name.trim() }\n"),
+        ("frontend/UserCard.vue", "<template><div>{{ props.name }}</div></template>\n<script setup lang=\"ts\">\nconst props = defineProps<{ name: string; legacyTag?: string }>()\nconst emit = defineEmits<{ (e: 'archived'): void }>()\nfunction internalHelper() { return 1 }\n</script>\n"),
+        ("frontend/UsersView.vue", "<template>\n  <UserCard :name=\"u\" :legacyTag=\"t\" @archived=\"onArch\" />\n</template>\n<script setup lang=\"ts\">\nimport { formatUser } from './helpers'\nimport UserCard from './UserCard.vue'\nconst data = fetch('/api/v1/users')\nconst u = formatUser('a')\n</script>\n"),
+        ("cli.py", "FLAGS = ['--legacy-scan']\n"),
+        ("README.md", "Run `tool --legacy-scan` for old behavior.\n"),
+    ])?
+    let _ = commit_fixture(root)?
+    // Introduce all 4 cross-file PR breaks + remove a private <script setup> helper (must NOT false-positive!).
+    bsafe.fixture.write_fixture_tree(root, [
+        ("backend/api.py", "@app.get('/api/v2/users')\ndef list_users(res):\n    res.headers['Cache-Control'] = 'no-store'\n    return db.query()\n"),
+        ("frontend/helpers.ts", "export function formatDisplayName(name: string) { return name.trim() }\n"),
+        ("frontend/UserCard.vue", "<template><div>{{ props.name }}</div></template>\n<script setup lang=\"ts\">\nconst props = defineProps<{ name: string; role: string }>()\nconst emit = defineEmits<{ (e: 'deleted'): void }>()\n</script>\n"),
+        ("cli.py", "FLAGS = ['--fast-scan']\n"),
+    ])?
+    let r = review(Options { repo: root.clone(), base: "HEAD" })?
+    let has_route = false
+    let has_prop_rem = false
+    let has_emit_rem = false
+    let has_prop_req = false
+    let has_export = false
+    let has_doc_flag = false
+    for h in r.findings {
+        if h.rule == "PR_API_ROUTE_DRIFT" && h.path == "frontend/UsersView.vue" && h.symbol == "/api/v1/users" { has_route = true }
+        if h.rule == "PR_VUE_PROP_CONTRACT" && h.symbol.contains("legacyTag") { has_prop_rem = true }
+        if h.rule == "PR_VUE_PROP_CONTRACT" && h.symbol.contains("archived") { has_emit_rem = true }
+        if h.rule == "PR_VUE_PROP_CONTRACT" && h.symbol.contains("role") { has_prop_req = true }
+        if h.rule == "PR_DANGLING_EXPORT_REF" && h.path == "frontend/UsersView.vue" && h.symbol == "formatUser" { has_export = true }
+        if h.rule == "PR_DOC_FLAG_DRIFT" && h.path == "README.md" && h.symbol == "--legacy-scan" { has_doc_flag = true }
+        if h.symbol == "internalHelper" { return false }
+    }
+    has_route && has_prop_rem && has_emit_rem && has_prop_req && has_export && has_doc_flag
+}
+
+// Torture #50: `blint explain <RULE>`, `Explore deeper:` / `follow_ups[]`, and polyglot mechanical `--fix`.
+priv fn sota_explain_followups_and_fix() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    // 1. Every single rule in `list_ids("all")` has complete explain docs!
+    for id in list_ids("all") {
+        let .Some(doc) = explain_doc(id) else { return false }
+        if doc.why.is_empty() || doc.bad_example.is_empty() || doc.good_example.is_empty() ||
+           doc.guardrails.is_empty() || doc.fix.is_empty() { return false }
+    }
+    provide { std.sys.Stdio.Capture } {
+        if run(["explain", "VUE_ICON_BUTTON_A11Y"])? != 0 { return false }
+        let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !txt.contains("Why it matters:") || !txt.contains("False-positive guardrails:") { return false }
+    }
+    provide { std.sys.Stdio.Capture } {
+        if run(["explain", "VACUOUS_PRECONDITION_ASSERT", "--json"])? != 0 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let .Ok(doc) = try std.json.decode<RuleDoc>(raw) else { return false }
+        if doc.rule != "VACUOUS_PRECONDITION_ASSERT" || doc.pack != "contracts" { return false }
+    }
+    provide { std.sys.Stdio.Capture } {
+        let unknown: Option<u8> = try run(["explain", "NOT_A_REAL_RULE"])
+        if unknown.is_some() { return false }
+    }
+
+    // 2. Crisp severity-grouped text + `Explore deeper:` + JSON `follow_ups[]` + scrubbed `--handle`.
+    let tmp = std.r#test.TempDir.with_prefix("blint-sota-fix")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let ts_file = tmp.join("app.ts")?
+    let md_file = tmp.join("NOTES.md")?
+    std.sys.Fs.write_atomic(ts_file, "import { keep } from './mod'\nexport const v = keep(1)\n")?
+    std.sys.Fs.write_atomic(md_file, "# Notes\n")?
+    let _ = commit_fixture(root)?
+    let dirty_ts = "import { keep, unusedOne } from './mod'\nimport deadDefault from './dead'\nexport function run() {\n  console.log('temp')\n  debugger;\n  return keep(2)\n}\n"
+    let dirty_md = "# Notes   \r\n```sh\nkeep trailing   \n```\ntail  "
+    std.sys.Fs.write_atomic(ts_file, dirty_ts)?
+    std.sys.Fs.write_atomic(md_file, dirty_md)?
+
+    // Check review text output has severity header, symbol, and Explore deeper:
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--base", "HEAD"])? != 1 { return false }
+        let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !txt.contains("MEDIUM (") || !txt.contains("Explore deeper:") ||
+           !txt.contains("blint explain ") || !txt.contains("bcode read app.ts --lines ") { return false }
+    }
+    // Check review --handle preserves follow_ups[] and symbol
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--base", "HEAD", "--handle"])? != 1 { return false }
+        let raw = (std.sys.Stdio.Capture.stdout_text() ?? "").trim()
+        let .Ok(env) = try bsafe.handle.decode_envelope(raw) else { return false }
+        let .Ok(p) = try std.json.decode<HandleReport>(env.payload_json) else { return false }
+        if p.follow_ups.len() < 3 || p.findings.is_empty() || p.findings[0].symbol.is_empty() { return false }
+    }
+
+    // 3. Polyglot `review --fix --dry-run` previews without modifying disk
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--base", "HEAD", "--fix", "--dry-run", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let .Ok(p) = try std.json.decode<Report>(raw) else { return false }
+        if p.edits.is_empty() || !p.edits[0].preview || lossy(std.sys.Fs.read(ts_file)?) != dirty_ts { return false }
+    }
+
+    // 4. Polyglot `review --fix` cleanly fixes TS (console.log, debugger, unused imports) + Docs whitespace (keeping fenced code!)
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--base", "HEAD", "--fix", "--json"])? != 0 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let .Ok(p) = try std.json.decode<Report>(raw) else { return false }
+        if !p.findings.is_empty() || p.edits.is_empty() || p.edits[0].preview { return false }
+    }
+    let clean_ts = lossy(std.sys.Fs.read(ts_file)?)
+    let clean_md = lossy(std.sys.Fs.read(md_file)?)
+    clean_ts == "import { keep } from './mod'\nexport function run() {\n  return keep(2)\n}\n" &&
+        clean_md == "# Notes\n```sh\nkeep trailing   \n```\ntail\n"
+}
+
+test "SOTA Vue script setup visibility and symbol names" { assert sota_vue_visibility_and_symbols()? }
+test "SOTA VACUOUS_PRECONDITION_ASSERT non-empty collections and guards" { assert sota_vacuous_nonempty_loops() }
+test "SOTA polyglot Vue, TS and Python packs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_polyglot_packs()? }
+}
+test "SOTA cross-file PR contract intelligence" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cross_file_contracts()? }
+}
+test "SOTA explain, follow_ups and polyglot mechanical auto-fix" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_explain_followups_and_fix()? }
+}

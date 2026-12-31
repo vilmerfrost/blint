@@ -84,6 +84,7 @@ priv fn route_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], i: u64,
     }
     let close = ends[i+3]
     let body: Option<(u64,u64)> = .None
+    let handler_name = ""
     if py {
         if i == 0 || !token_at(ts, i-1, "@") { return }
         let next = close+1
@@ -97,6 +98,7 @@ priv fn route_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], i: u64,
         }
         if token_at(ts, next, "async") { next += 1 }
         if !token_at(ts, next, "def") { return }
+        if next + 1 < ts.len() && ts[next + 1].kind == JTK_IDENT { handler_name = ts[next + 1].text.clone() }
         body = py_suite(ts, ends, next+2)
     } else {
         if i > 0 && token_at(ts, i-1, ".") || !token_at(ts, i+5, ",") { return }
@@ -117,6 +119,7 @@ priv fn route_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], i: u64,
     let .Some((start,end)) = body else { return }
     if start >= end || end > ts.len() || freshness_policy(ts, i+5, end) { return }
     if !serves_state(ts, ends, start, end, !py && token_at(ts, start-1, "=>")) { return }
-    emit(mut out, cfg, path, ts[i].line.to_u64(), "ROUTE_FRESHNESS_CONTRACT",
-        ("HIGH","GET handler returns mutable state without a freshness policy"), url, "")
+    let sym = if handler_name.is_empty() { "GET $url" } else { "GET $url ($handler_name)" }
+    emit_sym(mut out, cfg, path, ts[i].line.to_u64(), "ROUTE_FRESHNESS_CONTRACT", sym,
+        ("HIGH","GET handler '$url' returns mutable state without a freshness policy."), url, "")
 }

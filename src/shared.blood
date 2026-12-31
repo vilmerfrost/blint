@@ -10,6 +10,7 @@ struct HandleReport {
     elapsed_ms: u64, rule_coverage: Vec<str>, edits: Vec<Edit>,
     active_total: u64, total: u64, warning_count: u64, edit_count: u64, counts: Split,
     rule_counts: Vec<RuleCount>, top_files: Vec<FileCount>,
+    @std.Json(omit_empty) follow_ups: Vec<str> = [],
     truncated: bool, next_cursor: Option<str>,
 }
 
@@ -31,6 +32,7 @@ priv fn handle_page(move page: Report) -> HandleReport {
         edits: move page.edits, active_total: page.active_total, total: page.total,
         warning_count: page.warning_count, edit_count: page.edit_count, counts: page.counts,
         rule_counts: move rule_counts, top_files: move page.top_files,
+        follow_ups: move page.follow_ups,
         truncated: page.truncated, next_cursor: move page.next_cursor,
     }
 }

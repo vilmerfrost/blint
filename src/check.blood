@@ -158,8 +158,11 @@ test "shell lint keeps tabs, blank lines, CRLF and an unterminated final command
 priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
     if enabled(cfg, "contracts") && contract_path(path) { contract_scan(cfg, path, text, mut out) }
     if path.ends_with(".blood") && enabled(cfg, "blood") { let _ = blood_scan(cfg, path, text, mut out) }
+    if path.ends_with(".vue") && enabled(cfg, "vue") { vue_pack_scan(cfg, path, text, mut out) }
+    if js_path(path) && enabled(cfg, "ts") { ts_pack_scan(cfg, path, text, mut out) }
     let shell = shell_path(path) || text.starts_with("#!") && (text.starts_with("#!/bin/sh") || text.starts_with("#!/bin/bash") || text.starts_with("#!/usr/bin/env bash"))
     let python = python_path(path) || text.starts_with("#!/usr/bin/env python")
+    if python && enabled(cfg, "python") { python_pack_scan(cfg, path, text, mut out) }
     let inspectValues = enabled(cfg, "secrets")
     if shell || inspectValues {
         let syntax = secret_syntax(path)

@@ -28,17 +28,21 @@ priv fn vue_binding(name: [u8]) -> bool {
 
 // HTML quotes delimit the value, even around JS operators, nested literals
 // and tag-shaped strings. Only the contents of a directive are JavaScript.
-priv fn vue_open_tag(raw: [u8], mut c: VueCursor, mut facts: Facts) -> bool {
+// Returns (has_body, has_setup_attr).
+priv fn vue_open_tag(raw: [u8], mut c: VueCursor, mut facts: Facts) -> (bool, bool) {
     let n = raw.len()
+    let is_setup = false
     while c.pos < n {
         vue_space(raw, mut c)
         if c.pos == n { break }
-        if raw[c.pos] == '>' { c.pos += 1; return true }
-        if starts_at(raw, c.pos, "/>") { c.pos += 2; return false }
+        if raw[c.pos] == '>' { c.pos += 1; return (true, is_setup) }
+        if starts_at(raw, c.pos, "/>") { c.pos += 2; return (false, is_setup) }
         let start = c.pos
         while c.pos < n && !std.bytes.is_space(raw[c.pos]) && raw[c.pos] != '=' &&
               raw[c.pos] != '>' && !starts_at(raw, c.pos, "/>") { c.pos += 1 }
-        let bound = vue_binding(raw[start..c.pos])
+        let attr = raw[start..c.pos]
+        if same(attr, "setup") { is_setup = true }
+        let bound = vue_binding(attr)
         vue_space(raw, mut c)
         if c.pos == n || raw[c.pos] != '=' { continue }
         c.pos += 1
@@ -70,7 +74,7 @@ priv fn vue_open_tag(raw: [u8], mut c: VueCursor, mut facts: Facts) -> bool {
         }
         if quoted { c.pos += 1 }
     }
-    false
+    (false, is_setup)
 }
 
 priv fn vue_tag_end(raw: [u8], pos: u64) -> u64 {
@@ -81,7 +85,7 @@ priv fn vue_tag_end(raw: [u8], pos: u64) -> u64 {
 
 // Raw text ends at the matching HTML end tag, not a component with a
 // longer name. A detached diff may end partway through a script.
-priv fn vue_raw_block(raw: [u8], name: [u8], mut c: VueCursor, mut facts: Facts) {
+priv fn vue_raw_block(raw: [u8], name: [u8], script_setup: bool, mut c: VueCursor, mut facts: Facts) {
     let body = c.pos
     let line = c.line
     let end = body
@@ -94,7 +98,7 @@ priv fn vue_raw_block(raw: [u8], name: [u8], mut c: VueCursor, mut facts: Facts)
         end += 1
     }
     if starts_at(name, 0, "script") {
-        collect_js(raw[body..end], line, false, mut c.budget, mut facts)
+        collect_js_scoped(raw[body..end], line, false, script_setup, mut c.budget, mut facts)
     }
     vue_advance(raw, mut c, end)
 }
@@ -144,8 +148,9 @@ priv fn vue_facts(raw: [u8]) -> Facts {
         let start = c.pos
         c.pos = vue_tag_end(raw, start)
         let name = raw[start..c.pos]
-        if vue_open_tag(raw, mut c, mut facts) && is_one(name, ["script", "style", "textarea"]) {
-            vue_raw_block(raw, name, mut c, mut facts)
+        let (has_body, is_setup) = vue_open_tag(raw, mut c, mut facts)
+        if has_body && is_one(name, ["script", "style", "textarea"]) {
+            vue_raw_block(raw, name, is_setup, mut c, mut facts)
         }
     }
     facts

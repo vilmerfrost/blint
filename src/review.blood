@@ -147,16 +147,19 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts, hunks: [Dif
             let now = after.defs[matched[i]]
             let line = offset + now.line
             if prev.publicApi && !prev.testCase && breaks(prev, now) {
-                emit(mut out, cfg, path, line, "SIGNATURE_BREAK", ("CRITICAL", "Public call contract narrowed"), now.key, "")
+                emit_sym(mut out, cfg, path, line, "SIGNATURE_BREAK", now.key,
+                    ("CRITICAL", "Public call contract narrowed for '${now.key}'."), now.key, "")
             }
             if prev.testCase && (prev.assertions > 0 && now.assertions == 0 || before.parsed && after.parsed && prev.work > 0 && now.work == 0) {
                 if gutted.insert("$line:${now.key}") {
-                    emit(mut out, cfg, path, line, "GUTTED_TEST", ("HIGH", "Test ${now.key} lost its checks or body"), now.key, "")
+                    emit_sym(mut out, cfg, path, line, "GUTTED_TEST", now.key,
+                        ("HIGH", "Test '${now.key}' lost its checks or body."), now.key, "")
                 }
             }
             if prev.assertions > now.assertions {
                 removed = true
-                emit(mut out, cfg, path, line, "REMOVED_ASSERTION", ("HIGH", "Fewer assertions in function"), now.key, "")
+                emit_sym(mut out, cfg, path, line, "REMOVED_ASSERTION", now.key,
+                    ("HIGH", "Fewer assertions in '${now.key}' (${prev.assertions} -> ${now.assertions})."), now.key, "")
             }
         }
         if !exists && prev.testCase {
@@ -164,7 +167,8 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts, hunks: [Dif
             lostChecks += prev.assertions
             if seen.insert(prev.key.clone()) { lost.push(prev.key.clone()) }
         } else if !exists && prev.publicApi && before.parsed && after.parsed {
-            emit(mut out, cfg, path, first, "SIGNATURE_BREAK", ("CRITICAL", "Public definition removed"), prev.key, "")
+            emit_sym(mut out, cfg, path, first, "SIGNATURE_BREAK", prev.key,
+                ("CRITICAL", "Public definition '${prev.key}' removed (previously at line ${prev.line})."), prev.key, "")
         }
     }
     // Count definitions, even when names repeat. Only unmatched tests can
@@ -182,7 +186,8 @@ priv fn compare(cfg: Config, path: str, before: Facts, after: Facts, hunks: [Dif
         }
         if added < lostCount || !checked || addedChecks < lostChecks || after.assertions < before.assertions {
             let names = std.text.join(lost, ", ")
-            emit(mut out, cfg, path, first, "GUTTED_TEST", ("HIGH", "Tests $lostCount removed, $added added. Removed $names"), names, "")
+            emit_sym(mut out, cfg, path, first, "GUTTED_TEST", names,
+                ("HIGH", "Tests $lostCount removed, $added added. Removed $names."), names, "")
         }
     }
     if !removed && before.assertions > after.assertions {

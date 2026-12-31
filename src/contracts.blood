@@ -64,7 +64,8 @@ priv fn blood_test_tokens(text: str) -> Vec<JsTok> {
             if depth == 0 && word == "test" { active = true }
             if active {
                 if ts.len() >= MAX_TOKENS { return [] }
-                ts.push(JsTok { kind: if name { JTK_IDENT } else { JTK_PUNCT }, text: word.clone(), line })
+                let tk_kind = if is_digit(c) { JTK_NUM } else if name { JTK_IDENT } else { JTK_PUNCT }
+                ts.push(JsTok { kind: tk_kind, text: word.clone(), line })
             }
             if word == "{" { depth += 1 }
             if word == "}" && depth > 0 { depth -= 1; if depth == 0 { active = false } }
@@ -119,16 +120,20 @@ priv fn contract_scan(cfg: Config, path: str, text: str, mut out: Report) {
             route_contract(cfg, path, ts, ends, i, py, mut out)
         }
         let bounds: Option<(u64,u64)> = .None
+        let sym = ""
         if py && ts[i].text == "def" && i+2 < ts.len() && ts[i+1].text.starts_with("test_") {
+            sym = ts[i+1].text.clone()
             bounds = py_suite(ts, ends, i+2)
         } else if blood && ts[i].text == "test" && token_at(ts, i+2, "{") {
+            sym = "test@${ts[i].line}"
             bounds = .Some((i+3, ends[i+2]))
         } else if !blood && !py && is_one(ts[i].text, ["it","test"]) {
             bounds = js_callback(ts, ends, i)
+            if bounds.is_some() && i + 2 < ts.len() { sym = "case#${short_hash(ts[i+2].text)}" }
         }
         if bounds is .Some(pair) {
             let (start, end) = pair
-            if start < end && end <= ts.len() { test_contract(cfg, path, ts, ends, start, end, mut out) }
+            if start < end && end <= ts.len() { test_contract(cfg, path, sym, ts, ends, start, end, mut out) }
         }
     }
 }

@@ -19,7 +19,7 @@ priv fn replace_checked(cfg: Config, root: str, path: str, original: bsafe.pinne
 {
     if original.rel != path || original.stat.nlink != 1 || !(original.stat.kind is .File) ||
        !cfg.fence.check_path(path).is_allowed() || path.starts_with("/") || path.split("/").contains("..") ||
-       fixed.len() > MAX_SOURCE_BYTES || fix_blood(cfg, fixed) != fixed { fail refuse() }
+       fixed.len() > MAX_SOURCE_BYTES || fix_file_content(cfg, path, fixed) != fixed { fail refuse() }
     let parts = path.split("/")
     let leaf = parts[parts.len() - 1]
     let dir = fix_parent(root, parts) catch { _ => fail refuse() }
@@ -49,32 +49,76 @@ priv fn fix_blood(cfg: Config, text: str) -> str {
     blood_scan(cfg, "", text, mut out)
 }
 
-// Whitespace fixes never add or remove a logical line. Compare including
-// terminators, then coalesce adjacent changes without disclosing source text.
+// Compute redacted line-range receipts for both same-line edits (whitespace/import rewrite)
+// and whole-line removals (debugger / console.log / unused imports).
 priv fn receipts(path: str, before: str, after: str, preview: bool) -> Vec<Edit> {
+    let b_lines: Vec<str> = []
+    let a_lines: Vec<str> = []
+    let p: u64 = 0
+    while p < before.len() {
+        let s = p
+        let _ = std.bytes.next_line(before, mut p)
+        b_lines.push(before[s..p].clone())
+    }
+    p = 0
+    while p < after.len() {
+        let s = p
+        let _ = std.bytes.next_line(after, mut p)
+        a_lines.push(after[s..p].clone())
+    }
     let edits: Vec<Edit> = []
-    let a: u64 = 0
-    let b: u64 = 0
-    let line: u64 = 0
-    while a < before.len() {
-        let start = a
-        let dest = b
-        let _ = std.bytes.next_line(before, mut a)
-        let _ = std.bytes.next_line(after, mut b)
-        line += 1
-        let same: u64 = 0
-        while start + same < a && dest + same < b && before.byte(start + same) == after.byte(dest + same) { same += 1 }
-        if start + same == a && dest + same == b { continue }
-        let suffix: u64 = 0
-        if before.byte(a - 1) == '\n' && after.byte(b - 1) == '\n' { suffix = 1 }
+    let safe_path = bsafe.redact.redact(path)
+    // Fast same-line-count path (preserves exact byte deltas for whitespace fixes)
+    if b_lines.len() == a_lines.len() {
+        for i in 0..b_lines.len() {
+            let bl = b_lines[i]
+            let al = a_lines[i]
+            if bl == al { continue }
+            let same: u64 = 0
+            while same < bl.len() && same < al.len() && bl.byte(same) == al.byte(same) { same += 1 }
+            let suffix: u64 = if !bl.is_empty() && !al.is_empty() && bl.byte(bl.len() - 1) == '\n' && al.byte(al.len() - 1) == '\n' { 1 } else { 0 }
+            let line = i + 1
+            let n = edits.len()
+            if n == 0 || edits[n - 1].last + 1 != line {
+                edits.push(Edit { path: safe_path.clone(), first: line, last: line, removed_bytes: 0, added_bytes: 0, preview })
+            }
+            let idx = edits.len() - 1
+            edits[idx].last = line
+            edits[idx].removed_bytes += bl.len() - same - suffix
+            edits[idx].added_bytes += al.len() - same - suffix
+        }
+        return edits
+    }
+    // Line-deleting / rewriting path (monotone two-pointer sync on unchanged lines)
+    let bi: u64 = 0
+    let ai: u64 = 0
+    while bi < b_lines.len() {
+        if ai < a_lines.len() && b_lines[bi] == a_lines[ai] {
+            bi += 1
+            ai += 1
+            continue
+        }
+        let line = bi + 1
+        let rem_bytes = b_lines[bi].len()
+        let add_bytes: u64 = 0
+        // If next before line matches current after line, this line was deleted.
+        if ai < a_lines.len() && bi + 1 < b_lines.len() && b_lines[bi + 1] == a_lines[ai] {
+            bi += 1
+        } else if ai < a_lines.len() && (bi + 1 == b_lines.len() || (ai + 1 < a_lines.len() && b_lines[bi + 1] == a_lines[ai + 1])) {
+            add_bytes = a_lines[ai].len()
+            bi += 1
+            ai += 1
+        } else {
+            bi += 1
+        }
         let n = edits.len()
         if n == 0 || edits[n - 1].last + 1 != line {
-            edits.push(Edit { path: bsafe.redact.redact(path), first: line, last: line, removed_bytes: 0, added_bytes: 0, preview })
+            edits.push(Edit { path: safe_path.clone(), first: line, last: line, removed_bytes: 0, added_bytes: 0, preview })
         }
         let idx = edits.len() - 1
         edits[idx].last = line
-        edits[idx].removed_bytes += a - start - same - suffix
-        edits[idx].added_bytes += b - dest - same - suffix
+        edits[idx].removed_bytes += rem_bytes
+        edits[idx].added_bytes += add_bytes
     }
     edits
 }

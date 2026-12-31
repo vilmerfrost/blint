@@ -12,6 +12,10 @@ priv fn added_lines(df: DiffFile) -> Set<u64> {
     added
 }
 
+priv fn hygiene_new_only(rule: str) -> bool {
+    rule.starts_with("VUE_") || rule.starts_with("TS_") || rule.starts_with("PY_")
+}
+
 // Apply the same lexical checks to both images. Credentials on added
 // lines are mandatory and have already been checked by review_file.
 priv fn pack_image(root: str, cfg: Config, facts: DocFacts, path: str, src: str) -> Report needs { std.sys.Fs } {
@@ -22,6 +26,24 @@ priv fn pack_image(root: str, cfg: Config, facts: DocFacts, path: str, src: str)
     } else if path.ends_with(".blood") && enabled(cfg, "blood") {
         let _ = blood_scan(cfg, path, src, mut r)
         mark_rules(mut r, "blood")
+    }
+    if path.ends_with(".vue") && enabled(cfg, "vue") {
+        vue_pack_scan(cfg, path, src, mut r)
+    }
+    if js_path(path) && enabled(cfg, "ts") {
+        ts_pack_scan(cfg, path, src, mut r)
+        if !root.is_empty() { ts_links_scan(root, cfg, path, src, mut r) }
+    }
+    if python_path(path) && enabled(cfg, "python") {
+        let py_cfg = Config { packs: ["python", "fail-open", "contracts"], severity: cfg.severity.clone() }
+        if cfg.explicitReview && !enabled(cfg, "fail-open") && !enabled(cfg, "contracts") {
+            py_cfg.packs = ["python"]
+        } else if cfg.explicitReview && !enabled(cfg, "fail-open") {
+            py_cfg.packs = ["python", "contracts"]
+        } else if cfg.explicitReview && !enabled(cfg, "contracts") {
+            py_cfg.packs = ["python", "fail-open"]
+        }
+        python_pack_scan(py_cfg, path, src, mut r)
     }
     if enabled(cfg, "contracts") && contract_path(path) { contract_scan(cfg, path, src, mut r) }
     if cfg.explicitReview || cfg.reviewAll {
@@ -99,6 +121,7 @@ priv fn classify_pack(move prior: Report, move fresh: Report, hunks: [DiffHunk],
             hit.state = "pre_existing"
             total.insert(hit.fingerprint.clone(), n - 1)
         }
+        if hygiene_new_only(hit.rule) && hit.state != "new" { continue }
         hit.line += offset
         out.findings.push(move hit)
     }
@@ -111,8 +134,11 @@ priv fn review_pack(opt: Options, cfg: Config, facts: DocFacts, df: DiffFile, pa
 {
     let portable = enabled(cfg, "secrets") || python_path(path) && enabled(cfg, "subprocess") ||
         shell_path(path) && enabled(cfg, "shell-portable") || (python_path(path) || shell_path(path)) && enabled(cfg, "fail-open")
+    let polyglot = path.ends_with(".vue") && enabled(cfg, "vue") ||
+        js_path(path) && enabled(cfg, "ts") ||
+        python_path(path) && enabled(cfg, "python")
     if !(markdown(path) && enabled(cfg, "docs") || path.ends_with(".blood") && enabled(cfg, "blood") ||
-         contract_path(path) && enabled(cfg, "contracts") || (cfg.explicitReview || cfg.reviewAll) && portable) { return }
+         contract_path(path) && enabled(cfg, "contracts") || polyglot || (cfg.explicitReview || cfg.reviewAll) && portable) { return }
     let src = if full is .Some(text) { text.clone() } else { pinned(opt.repo, path, MAX_SOURCE_BYTES) ?? "" }
     if reconstruct_before_from_after(src, df) is .Some(before) {
         classify_pack(pack_image(opt.repo, cfg, facts, path, before), pack_image(opt.repo, cfg, facts, path, src),

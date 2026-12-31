@@ -2,6 +2,9 @@ namespace blint
 
 priv fn rules_for(pack: str) -> Vec<str> {
     match pack {
+        "vue" => ["VUE_ICON_BUTTON_A11Y", "VUE_V_FOR_KEY", "VUE_V_IF_WITH_V_FOR", "VUE_PROP_MUTATION"],
+        "ts" => ["TS_UNJUSTIFIED_ANY", "TS_DEBUG_LEFTOVER", "TS_UNUSED_IMPORT", "TS_BROKEN_LINK"],
+        "python" => ["PY_MUTABLE_DEFAULT", "PY_BARE_EXCEPT", "PY_GENERIC_ERROR", "PY_DIRECT_CLOCK"],
         "blood" => ["BLOOD_FN_LINES", "BLOOD_HOST", "BLOOD_STAT", "BLOOD_SILENT_CATCH", "TRAILING_WHITESPACE", "CRLF", "FINAL_NEWLINE"],
         "contracts" => ["ROUTE_FRESHNESS_CONTRACT", "VACUOUS_PRECONDITION_ASSERT"],
         "docs" => ["DOC_LINK", "DOC_COUNT", "DOC_FLAG"],
@@ -9,14 +12,15 @@ priv fn rules_for(pack: str) -> Vec<str> {
         "secrets" => ["SECRET_FILE", "HARDCODED_SECRET", "SECRET_REFERENCE"],
         "shell-portable" => ["UNQUOTED_GLOB", "SED_IN_PLACE", "READLINK_F", "ERREXIT"],
         "fail-open" => ["IGNORED_EXIT", "SILENT_EXCEPTION", "PARSE_ERROR"],
-        "review" => ["SIGNATURE_BREAK", "GUTTED_TEST", "REMOVED_ASSERTION", "SILENT_EXCEPTION", "SECRET_IN_DIFF", "PARSE_ERROR"],
+        "review" => ["SIGNATURE_BREAK", "GUTTED_TEST", "REMOVED_ASSERTION", "SILENT_EXCEPTION", "SECRET_IN_DIFF",
+                     "PR_API_ROUTE_DRIFT", "PR_VUE_PROP_CONTRACT", "PR_DANGLING_EXPORT_REF", "PR_DOC_FLAG_DRIFT", "PARSE_ERROR"],
         _ => [],
     }
 }
 
 priv fn list_ids(pack: str) -> Vec<str> {
     let ids: Vec<str> = []
-    for name in ["blood","docs","contracts","subprocess","secrets","shell-portable","fail-open","review"] {
+    for name in ["vue","ts","python","blood","docs","contracts","subprocess","secrets","shell-portable","fail-open","review"] {
         if pack != "" && pack != "all" && pack != name { continue }
         for id in rules_for(name) { if !ids.contains(id) { ids.push(id.clone()) } }
         if name == "blood" { ids.push("BLOOD_COMPILER") }
@@ -41,6 +45,42 @@ priv fn mark_rule(mut out: Report, id: str) {
 
 priv fn mark_rules(mut out: Report, pack: str) {
     for id in rules_for(pack) { mark_rule(mut out, id) }
+}
+
+priv fn severity_rank(level: str) -> u64 {
+    match level {
+        "CRITICAL" => 0,
+        "HIGH" => 1,
+        "MEDIUM" => 2,
+        _ => 3,
+    }
+}
+
+priv fn build_follow_ups(p: Report) -> Vec<str> {
+    let cmds: Vec<str> = []
+    if p.findings.is_empty() { return cmds }
+    let best: u64 = 0
+    let best_rank = severity_rank(p.findings[0].severity)
+    for i in 1..p.findings.len() {
+        let rank = severity_rank(p.findings[i].severity)
+        if rank < best_rank {
+            best = i
+            best_rank = rank
+        }
+    }
+    let top = p.findings[best]
+    cmds.push("blint explain ${top.rule}")
+    let from_line = if top.line > 5 { top.line - 5 } else { 1u64 }
+    let to_line = top.line + 10
+    cmds.push("bcode read ${display_path(top.path)} --lines $from_line..$to_line")
+    if !p.base.is_empty() && p.base != "patch" {
+        cmds.push("blint review --base ${p.base} --rule ${top.rule} --json")
+    } else if p.base == "patch" {
+        cmds.push("blint review --diff - --rule ${top.rule} --json")
+    } else {
+        cmds.push("blint check --rule ${top.rule} --json")
+    }
+    cmds
 }
 
 // Keep five leaders without sorting the entire set of paths. Break ties by path.
@@ -86,6 +126,7 @@ priv fn detail_page(r: Report, opt: Options) -> Report {
     }
     p.total = i - p.edit_count
     p.top_files = leaders(paths)
+    p.follow_ups = build_follow_ups(p)
     for hit in r.suppressed {
         if !opt.rule.is_empty() && hit.rule != opt.rule { continue }
         if i >= opt.cursor && i - opt.cursor < limit { p.suppressed.push(hit.clone()) }
@@ -108,13 +149,17 @@ priv fn present(report: Report, opt: Options) -> str {
     let s = ""
     if !p.base.is_empty() { s.push("base ${p.base}, files reviewed ${p.files_reviewed}\n") }
     for warning in p.warnings { s.push("WARNING $warning\n") }
-    let rules: Vec<str> = []
-    for (id, _) in p.by_rule.entries() { rules.push(id.clone()) }
-    rules.sort()
-    for rule in rules {
-        s.push("$rule (${p.by_rule.get(rule) ?? 0})\n")
-        for h in p.findings {
-            if h.rule == rule { s.push("  ${h.severity} ${display_path(h.path)}:${h.line} ${h.evidence}\n") }
+    if !p.findings.is_empty() {
+        for level in ["CRITICAL", "HIGH", "MEDIUM", "LOW"] {
+            let count: u64 = 0
+            for h in p.findings { if h.severity == level { count += 1 } }
+            if count == 0 { continue }
+            s.push("$level ($count)\n")
+            for h in p.findings {
+                if h.severity != level { continue }
+                let sym = if h.symbol.is_empty() { "" } else { " (${h.symbol})" }
+                s.push("  [${h.rule}] ${display_path(h.path)}:${h.line}$sym — ${h.evidence}\n")
+            }
         }
     }
     for h in p.suppressed { s.push("SUPPRESSED ${h.rule} ${display_path(h.path)}:${h.line} reason=${h.reasonHash}\n") }
@@ -123,10 +168,18 @@ priv fn present(report: Report, opt: Options) -> str {
         s.push("$action ${display_path(edit.path)}:${edit.first}-${edit.last} -${edit.removed_bytes} +${edit.added_bytes} bytes\n")
     }
     if p.truncated || opt.compact {
+        let rules: Vec<str> = []
+        for (id, _) in p.by_rule.entries() { rules.push(id.clone()) }
+        rules.sort()
+        for rule in rules { s.push("  $rule (${p.by_rule.get(rule) ?? 0})\n") }
         for f in p.top_files { s.push("  ${f.count} in ${display_path(f.path)}\n") }
         s.push("${p.warning_count} warnings, ${p.edit_count} edit ranges. Use --all or --rule ID")
         if p.next_cursor is .Some(next) { s.push(" or --limit 25 --cursor $next") }
         s.push("\n")
+    }
+    if !p.follow_ups.is_empty() && !opt.compact {
+        s.push("Explore deeper:\n")
+        for cmd in p.follow_ups { s.push("  $cmd\n") }
     }
     s.push("${p.total} findings, ${p.counts.suppressed} suppressed")
     if p.total != p.active_total { s.push(" (${p.active_total} active across all rules)") }

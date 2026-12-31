@@ -2,10 +2,12 @@ namespace blint
 
 const HELP: str = r#"Use this instead of a full CI run for a quick local lint pass (blint 2.8.0).
   blint check --repo . --pack all --json
+  blint review --base main --pack vue,ts,python --json
   blint review --base main --pack blood,docs --json
   blint check --pack contracts --handle
   blint fix --repo . --dry-run
-  blint rules --pack docs
+  blint rules --pack vue
+  blint explain VUE_ICON_BUTTON_A11Y
   blint torture-check --all
 Use COMMAND --help for scope and examples. Defaults show at most 25 details. Use --all for all results.
 Exit 0 clean, 1 active findings or failed torture check, 2 usage, config, diff or input error.
@@ -17,31 +19,35 @@ Text and JSON summarize over 25 results. --compact always summarizes. --limit pa
 Blood packages run blood lint, including exit-0 advice. --no-compiler-lint skips this step.
 Blood counts top-level fn through closing brace, warning above 450 lines and error above 500.
 Repeat --pack or separate names with commas on check and review. Use --handle for a scrubbed JSON receipt.
-The contracts pack checks stateful GET responses and vacuous tests. Run blint rules --pack contracts.
-Docs checks relative links and declared counts and flags. Run blint rules for IDs.
+Polyglot packs: vue, ts, python, blood, docs, contracts, subprocess, secrets, shell-portable, fail-open, all.
+Run blint rules for IDs and blint explain <RULE> for examples and false-positive guardrails.
 "#
 priv fn help_for(command: str) -> str {
     let body = match command {
         "check" => r#"Use this instead of a full CI run for a local lint pass.
   blint check --repo . --pack blood --json
-  check [--repo DIR] [--pack all|subprocess|secrets|shell-portable|fail-open|blood|docs|contracts]
+  check [--repo DIR] [--pack all|vue|ts|python|blood|docs|contracts|subprocess|secrets|shell-portable|fail-open]
         [--fix [--dry-run] | --check] [--cache-dir DIR] [--handle]
 Use an existing trusted cache directory outside the checkout. See blint fix --help for edits.
 "#,
-        "review" => r#"Use this instead of reading a whole diff to find broken contracts and lost tests.
-  blint review --repo . --base HEAD --pack blood --json
+        "review" => r#"Use this instead of reading a whole diff to find broken contracts, a11y gaps, and lost tests.
+  blint review --repo . --base HEAD --json
+  blint review --base main --pack vue,ts,python --json
+  blint review --base main --fix --dry-run
   blint review --base main --pack docs --pack contracts --handle
   git diff | blint review --diff -
-  review [--repo DIR] [--base REF | --diff PATCH|-] [--pack NAME[,NAME...]] [--handle]
+  review [--repo DIR] [--base REF | --diff PATCH|-] [--pack NAME[,NAME...]] [--fix [--dry-run]] [--handle]
 Git review stays under DIR. A clean feature branch uses a merge base. Edits use HEAD.
+When --pack is omitted, review auto-detects polyglot packs from changed files and runs cross-file contract checks.
 Review checks credentials even on excluded paths. Compiler diagnostics cover the local package.
 "#,
-        "fix" => r#"Use this instead of manual whitespace edits. blint fix --repo . --dry-run previews line changes.
-  blint fix [--repo DIR] [--pack blood|all] [--dry-run] [--cache-dir DIR]
-Equivalent to check --fix. Normalize trailing space, CRLF and final newline outside Blood literals.
+        "fix" => r#"Use this instead of manual cleanup edits. blint fix --repo . --dry-run previews line changes.
+  blint fix [--repo DIR] [--pack all|blood|ts|docs] [--dry-run] [--cache-dir DIR]
+Equivalent to check --fix. Safe mechanical fixes for Blood/Markdown whitespace, leftover TS debugger/console.log, and unused imports.
 "#,
-        "rules" => "Use this instead of guessing rule IDs. blint rules [--pack NAME] [--json]\n  blint rules --pack docs\n",
-        "torture-check" => "Use this instead of individual fixtures. blint torture-check --all runs all cases including compiler advice, output bounds, docs, edits, review packs, handles and contracts. Requires blood on PATH.\n",
+        "rules" => "Use this instead of guessing rule IDs. blint rules [--pack NAME] [--json]\n  blint rules --pack vue\n",
+        "explain" => "Show why a rule matters, bad/good examples, false-positive guardrails, and fix guidance.\n  blint explain <RULE> [--json]\n  blint explain VUE_ICON_BUTTON_A11Y\n",
+        "torture-check" => "Use this instead of individual fixtures. blint torture-check --all runs all cases including compiler advice, output bounds, docs, edits, review packs, handles, contracts, and polyglot packs. Requires blood on PATH.\n",
         _ => HELP,
     }
     if is_one(command, ["check", "review", "fix"]) { body.push(OUTPUT_HELP) }
@@ -80,7 +86,8 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
             continue
         }
         if is_one(flag, ["--fix", "--dry-run", "--check"]) {
-            if args[0] != "check" && !(args[0] == "fix" && flag == "--dry-run") { fail NoAnswer { why: "$flag requires blint check" } }
+            let allow_review = args[0] == "review" && flag != "--check"
+            if args[0] != "check" && !allow_review && !(args[0] == "fix" && flag == "--dry-run") { fail NoAnswer { why: "$flag requires blint check" } }
             if !seen.insert(flag.clone()) { fail NoAnswer { why: "repeated flag $flag" } }
             if flag == "--fix" { opt.fix = true } else { opt.preview = true }
             i += 1
@@ -119,7 +126,7 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
             "--pack" => {
                 if v.contains(",") && !is_one(args[0], ["check","review"]) { fail bad_value(flag, v, "one pack") }
                 for name in v.split(",") {
-                    if !valid_pack(name) { fail bad_value(flag, name, "all, subprocess, secrets, shell-portable, fail-open, docs, contracts or blood") }
+                    if !valid_pack(name) { fail bad_value(flag, name, "all, vue, ts, python, blood, docs, contracts, subprocess, secrets, shell-portable or fail-open") }
                     if !opt.packName.is_empty() { opt.packName.push(",") }
                     opt.packName.push(name)
                 }
@@ -130,6 +137,7 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
         i += 2
     }
     if seen.contains("--dry-run") && !opt.fix { fail NoAnswer { why: "--dry-run requires --fix" } }
+    if args[0] == "review" && opt.fix && !opt.diff.is_empty() { fail NoAnswer { why: "--fix requires a Git review (cannot combine with --diff)" } }
     if seen.contains("--json") && seen.contains("--format") { fail NoAnswer { why: "choose --json or --format" } }
     if (opt.compact || opt.all) && (seen.contains("--cursor") || opt.limit > 0) || opt.all && opt.compact {
         fail NoAnswer { why: "choose --compact, --all or --limit with --cursor" }
@@ -148,6 +156,28 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, s
         return 0
     }
     if args.len() == 2 && args[0] == "torture-check" && args[1] == "--all" { return torture()? }
+    if args[0] == "explain" {
+        let json_fmt = false
+        let rule_id = ""
+        for i in 1..args.len() {
+            if args[i] == "--json" {
+                if json_fmt { fail NoAnswer { why: "repeated flag --json" } }
+                json_fmt = true
+            } else if args[i].starts_with("-") {
+                fail bad_value("explain", args[i], "a rule ID or --json")
+            } else if rule_id.is_empty() {
+                rule_id = args[i].clone()
+            } else {
+                fail bad_value("explain", args[i], "a single rule ID")
+            }
+        }
+        if rule_id.is_empty() { fail NoAnswer { why: "missing rule ID for explain (try blint rules)" } }
+        let .Some(doc) = explain_doc(rule_id) else {
+            fail bad_value("explain", rule_id, "a blint rules ID (run blint rules)")
+        }
+        std.sys.Stdio.write_out(render_explain(doc, json_fmt))?
+        return 0
+    }
     if !is_one(args[0], ["check", "review", "fix", "rules"]) {
         let bad = if args[0] == "torture-check" && args.len() > 1 { args[1] } else { args[0] }
         fail NoAnswer { why: "unknown command or flag $bad\n$HELP" }
@@ -172,7 +202,9 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, s
         let raw = settings(opt)?
         let cfg = config(raw)?
         if !opt.packName.is_empty() { cfg.packs = opt.packName.split(",") }
-        if opt.fix && !enabled(cfg, "blood") { fail NoAnswer { why: "--fix requires the blood pack" } }
+        if opt.fix && !enabled(cfg, "blood") && !enabled(cfg, "ts") && !enabled(cfg, "docs") {
+            fail NoAnswer { why: "--fix requires the blood, ts, or docs pack" }
+        }
         check_repo(opt, cfg, "$raw\n${opt.packName}")?
     } else {
         if opt.diff.is_empty() {
@@ -181,7 +213,10 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, s
             let raw = std.sys.Stdio.read_all_bytes(33554432) catch { _ => fail refuse() }
             opt.patch_text = std.text.from_utf8_lossy(raw)
         }
-        review(opt)?
+        let edits: Vec<Edit> = if opt.fix { review_apply_fixes(opt)? } else { [] }
+        let rep = review(opt)?
+        rep.edits.append_move(move edits)
+        rep
     }
     report.elapsed_ms = (std.sys.Clock.now() - started) / 1000000
     let output = if opt.handle { handle_output(args[0], report, opt)? } else { present(report, opt) }
@@ -209,6 +244,7 @@ priv fn telemetry_command(args: Vec<str>) -> str {
         "review" => "review",
         "fix" => "fix",
         "rules" => "rules",
+        "explain" => "explain",
         "torture-check" => "torture-check",
         _ => "",
     }

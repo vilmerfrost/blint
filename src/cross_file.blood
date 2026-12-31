@@ -1,0 +1,513 @@
+namespace blint
+
+// Cross-file PR Contract Intelligence (< 100 ms):
+// 1. PR_API_ROUTE_DRIFT: Backend route removed/renamed while frontend/clients still call it
+// 2. PR_VUE_PROP_CONTRACT: Vue defineProps/defineEmits changed while parent templates break
+// 3. PR_DANGLING_EXPORT_REF: Exported symbol removed/renamed while another module imports it
+// 4. PR_DOC_FLAG_DRIFT: CLI --flag removed in code while README/docs still document it
+
+priv struct RemovedRoute {
+    route: str,
+    source_file: str,
+}
+
+priv struct VueContractChange {
+    comp_name: str,
+    kebab_name: str,
+    source_file: str,
+    removed_props: Vec<str>,
+    removed_emits: Vec<str>,
+    added_required_props: Vec<str>,
+}
+
+priv struct RemovedExport {
+    symbol: str,
+    module_stem: str,
+    source_file: str,
+    is_python: bool,
+}
+
+priv struct RemovedFlag {
+    flag: str,
+    source_file: str,
+}
+
+priv fn file_stem(path: str) -> str {
+    let base = lossy(base_name(path))
+    let dot = rfind(base, '.')
+    if dot == NOPOS { base } else { base[0..dot].clone() }
+}
+
+// Extract registered HTTP route paths from backend Python or JS/TS source.
+priv fn extract_routes(path: str, src: str) -> Set<str> {
+    let routes = Set.new<str>()
+    let py = python_path(path)
+    if !py && !js_path(path) || path.ends_with(".vue") { return routes }
+    if !src.contains("app") && !src.contains("router") && !src.contains("route") { return routes }
+    let ts = if py { python_tokens(src) } else {
+        let (tokens, _, _, ok) = lex_js(src, 1, MAX_TOKENS)
+        if !ok { return routes }
+        move tokens
+    }
+    let methods = ["get", "post", "put", "patch", "delete", "head", "options", "route", "api_route"]
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT || !is_one(ts[i].text, ["app", "router", "api", "bp", "blueprint"]) { continue }
+        if i + 4 >= ts.len() || !token_at(ts, i + 1, ".") || !is_one(ts[i + 2].text, methods) ||
+           !token_at(ts, i + 3, "(") || ts[i + 4].kind != JTK_STR { continue }
+        let url = ts[i + 4].text.trim()
+        if url.starts_with("/") && url.len() >= 4 && (url.starts_with("/api/") || url.split("/").len() >= 3) {
+            routes.insert(move url)
+        }
+    }
+    routes
+}
+
+// Extract props (name -> is_required) and emits from a Vue <script setup> block.
+priv fn extract_vue_contracts(src: str) -> (Map<str, bool>, Set<str>) {
+    let props = Map.new<str, bool>()
+    let emits = Set.new<str>()
+    let raw: [u8] = src
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, 1)
+        if tag.self_closing || tag.name != "script" { continue }
+        let body_start = c.pos
+        let end = body_start
+        while end < raw.len() {
+            end = std.bytes.find_byte(raw, end, raw.len(), '<')
+            if end == raw.len() { break }
+            if starts_at(raw, end, "</script") { break }
+            end += 1
+        }
+        if vue_has_attr(tag.attrs, ["setup"]) {
+            parse_vue_macros(raw[body_start..end], mut props, mut emits)
+        }
+        vue_advance(raw, mut c, end)
+    }
+    (move props, move emits)
+}
+
+priv fn parse_vue_macros(body: [u8], mut props: Map<str, bool>, mut emits: Set<str>) {
+    let (ts, _, _, ok) = lex_js(body, 1, MAX_TOKENS)
+    if !ok { return }
+    let f = Facts {}
+    let ends = js_delimiters(ts, mut f)
+    // Collect names that receive defaults via `withDefaults(defineProps<...>(), { foo: ... })`
+    let defaulted = Set.new<str>()
+    for i in 0..ts.len() {
+        if ts[i].kind == JTK_IDENT && ts[i].text == "withDefaults" && i + 1 < ts.len() && ts[i + 1].text == "(" && ends[i + 1] < ts.len() {
+            let close = ends[i + 1]
+            let j = i + 2
+            while j < close {
+                if ts[j].text == "," && j + 1 < close && ts[j + 1].text == "{" && ends[j + 1] < close {
+                    let oe = ends[j + 1]
+                    let k = j + 2
+                    while k < oe {
+                        if ts[k].kind == JTK_IDENT && k + 1 < oe && is_one(ts[k + 1].text, [":", "(", ","]) {
+                            defaulted.insert(ts[k].text.clone())
+                        }
+                        if ts[k].kind == JTK_PUNCT && is_one(ts[k].text, ["(", "[", "{"]) && ends[k] < oe { k = ends[k] }
+                        k += 1
+                    }
+                    break
+                }
+                if ts[j].kind == JTK_PUNCT && is_one(ts[j].text, ["(", "[", "{"]) && ends[j] < close { j = ends[j] }
+                j += 1
+            }
+        }
+    }
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT { continue }
+        if ts[i].text == "defineProps" {
+            // Type-based: `defineProps<{ a: string; b?: number }>()`
+            if i + 2 < ts.len() && ts[i + 1].text == "<" && ts[i + 2].text == "{" && ends[i + 2] < ts.len() {
+                let oe = ends[i + 2]
+                let k = i + 3
+                while k < oe {
+                    if ts[k].kind == JTK_IDENT && k + 1 < oe && (ts[k + 1].text == ":" || (ts[k + 1].text == "?" && k + 2 < oe && ts[k + 2].text == ":")) {
+                        let pname = ts[k].text.clone()
+                        let opt = ts[k + 1].text == "?" || defaulted.contains(pname)
+                        props.insert(move pname, !opt)
+                    }
+                    if ts[k].kind == JTK_PUNCT && is_one(ts[k].text, ["(", "[", "{"]) && ends[k] < oe { k = ends[k] }
+                    k += 1
+                }
+            } else if i + 2 < ts.len() && ts[i + 1].text == "(" && ts[i + 2].text == "[" && ends[i + 2] < ts.len() {
+                // Array-based: `defineProps(['a', 'b'])`
+                for k in i + 3..ends[i + 2] {
+                    if ts[k].kind == JTK_STR && !ts[k].text.is_empty() { props.insert(ts[k].text.clone(), false) }
+                }
+            } else if i + 2 < ts.len() && ts[i + 1].text == "(" && ts[i + 2].text == "{" && ends[i + 2] < ts.len() {
+                // Object-based: `defineProps({ a: { type: String, required: true } })`
+                let oe = ends[i + 2]
+                let k = i + 3
+                while k < oe {
+                    if ts[k].kind == JTK_IDENT && k + 1 < oe && ts[k + 1].text == ":" {
+                        let pname = ts[k].text.clone()
+                        let req = false
+                        if k + 2 < oe && ts[k + 2].text == "{" && ends[k + 2] < oe {
+                            for m in k + 3..ends[k + 2] {
+                                if ts[m].text == "required" && m + 2 < ends[k + 2] && ts[m + 1].text == ":" && ts[m + 2].text == "true" {
+                                    req = true
+                                }
+                            }
+                            k = ends[k + 2]
+                        }
+                        let is_req = req && !defaulted.contains(pname)
+                        props.insert(move pname, is_req)
+                    }
+                    k += 1
+                }
+            }
+        } else if ts[i].text == "defineEmits" {
+            if i + 2 < ts.len() && ts[i + 1].text == "(" && ts[i + 2].text == "[" && ends[i + 2] < ts.len() {
+                for k in i + 3..ends[i + 2] {
+                    if ts[k].kind == JTK_STR && !ts[k].text.is_empty() { emits.insert(ts[k].text.clone()) }
+                }
+            } else if i + 2 < ts.len() && ts[i + 1].text == "<" && ts[i + 2].text == "{" && ends[i + 2] < ts.len() {
+                let oe = ends[i + 2]
+                let k = i + 3
+                while k < oe {
+                    // Call signature: `(e: 'save', id: number): void`
+                    if ts[k].text == "(" && k + 3 < oe && ts[k + 2].text == ":" && ts[k + 3].kind == JTK_STR {
+                        emits.insert(ts[k + 3].text.clone())
+                        if ends[k] < oe { k = ends[k] }
+                    } else if (ts[k].kind == JTK_IDENT || ts[k].kind == JTK_STR) && k + 1 < oe && ts[k + 1].text == ":" {
+                        // Vue 3.3+ tuple syntax: `save: [id: number]`
+                        if !ts[k].text.is_empty() { emits.insert(ts[k].text.clone()) }
+                    }
+                    if ts[k].kind == JTK_PUNCT && is_one(ts[k].text, ["[", "{"]) && ends[k] < oe { k = ends[k] }
+                    k += 1
+                }
+            }
+        }
+    }
+}
+
+// Extract explicitly exported symbol names (JS/TS/Vue) or public top-level Python defs.
+priv fn extract_exports(path: str, src: str) -> Set<str> {
+    let out = Set.new<str>()
+    if python_path(path) {
+        let py = parse_python(src) catch { Bad { .. } => { return out } }
+        for d in definitions(src, py) {
+            if !d.key.contains(".") && d.publicApi && !d.testCase { out.insert(d.key.clone()) }
+        }
+        return out
+    }
+    if !js_path(path) { return out }
+    if path.ends_with(".vue") {
+        let f = vue_facts(src)
+        for d in f.defs { if d.publicApi { out.insert(d.key.clone()) } }
+        return out
+    }
+    let (ts, _, _, ok) = lex_js(src, 1, MAX_TOKENS)
+    if !ok { return out }
+    let f = Facts {}
+    let ends = js_delimiters(ts, mut f)
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT || ts[i].text != "export" { continue }
+        let j = i + 1
+        if j < ts.len() && ts[j].text == "default" { j += 1 }
+        if j < ts.len() && ts[j].text == "async" { j += 1 }
+        if j < ts.len() && ts[j].text == "declare" { j += 1 }
+        if j + 1 < ts.len() && is_one(ts[j].text, ["function", "const", "let", "var", "class", "type", "interface", "enum"]) &&
+           ts[j + 1].kind == JTK_IDENT {
+            out.insert(ts[j + 1].text.clone())
+        } else if j < ts.len() && ts[j].text == "{" && ends[j] < ts.len() {
+            let close = ends[j]
+            let k = j + 1
+            while k < close {
+                if ts[k].kind == JTK_IDENT {
+                    if k + 2 < close && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT {
+                        out.insert(ts[k + 2].text.clone())
+                        k += 3
+                    } else {
+                        out.insert(ts[k].text.clone())
+                        k += 1
+                    }
+                } else { k += 1 }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_cli_flags(src: str) -> Set<str> {
+    let flags = Set.new<str>()
+    let raw: [u8] = src
+    let i: u64 = 0
+    while i + 4 < raw.len() {
+        let q = raw[i]
+        if q != '"' && q != '\'' { i += 1; continue }
+        if starts_at(raw, i + 1, "--") {
+            let j = i + 3
+            while j < raw.len() && (is_alpha(raw[j]) || is_digit(raw[j]) || raw[j] == '-') { j += 1 }
+            if j < raw.len() && raw[j] == q && j > i + 5 {
+                let flag = slice_to_str(raw, i + 1, j)
+                if !is_one(flag, ["--help", "--version", "--json", "--all", "--base", "--repo",
+                                  "--dry-run", "--fix", "--format", "--config", "--verbose", "--quiet"]) {
+                    flags.insert(move flag)
+                }
+            }
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
+    flags
+}
+
+priv fn scan_repo_for_route(cfg: Config, target_path: str, src: str, rem: RemovedRoute, mut out: Report) {
+    if target_path == rem.source_file || !src.contains(rem.route) { return }
+    let line: u64 = 0
+    for s in src.lines() {
+        line += 1
+        let t = s.trim()
+        if t.starts_with("//") || t.starts_with("#") || t.starts_with("*") || t.starts_with("<!--") { continue }
+        if s.contains("'${rem.route}'") || s.contains("\"${rem.route}\"") || s.contains("`${rem.route}`") ||
+           s.contains("'${rem.route}?") || s.contains("\"${rem.route}?") || s.contains("`${rem.route}?") ||
+           s.contains("`${rem.route}/") {
+            emit_sym(mut out, cfg, target_path, line, "PR_API_ROUTE_DRIFT", rem.route,
+                ("CRITICAL", "Calls removed API route '${rem.route}' (removed in ${rem.source_file})."),
+                "route:${rem.route}:$target_path:$line", "")
+        }
+    }
+}
+
+priv fn scan_vue_parent_contracts(cfg: Config, target_path: str, src: str, chg: VueContractChange, mut out: Report) {
+    if target_path == chg.source_file || !path_contains_tag(src, chg.comp_name, chg.kebab_name) { return }
+    let raw: [u8] = src
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        if tag.name != chg.comp_name && tag.name != chg.kebab_name { continue }
+        let has_spread = vue_has_attr(tag.attrs, ["v-bind"])
+        for rp in chg.removed_props {
+            let kb = to_kebab(rp)
+            if vue_has_attr(tag.attrs, [rp.clone(), ":$rp", "v-bind:$rp", kb.clone(), ":$kb", "v-bind:$kb"]) {
+                let sym = "<${tag.name} :$rp>"
+                emit_sym(mut out, cfg, target_path, tag.line, "PR_VUE_PROP_CONTRACT", sym,
+                    ("HIGH", "Passes removed prop '$rp' to <${tag.name}> (removed in ${chg.source_file})."),
+                    "prop:${chg.comp_name}:$rp:$target_path:${tag.line}", "")
+            }
+        }
+        for re in chg.removed_emits {
+            let kb = to_kebab(re)
+            if vue_has_attr(tag.attrs, ["@$re", "v-on:$re", "@$kb", "v-on:$kb"]) {
+                let sym = "<${tag.name} @$re>"
+                emit_sym(mut out, cfg, target_path, tag.line, "PR_VUE_PROP_CONTRACT", sym,
+                    ("HIGH", "Listens to removed emit '@$re' on <${tag.name}> (removed in ${chg.source_file})."),
+                    "emit:${chg.comp_name}:$re:$target_path:${tag.line}", "")
+            }
+        }
+        if !has_spread {
+            for req in chg.added_required_props {
+                let kb = to_kebab(req)
+                if !vue_has_attr(tag.attrs, [req.clone(), ":$req", "v-bind:$req", kb.clone(), ":$kb", "v-bind:$kb", "v-model:$req", "v-model:$kb"]) {
+                    let sym = "<${tag.name}> missing :$req"
+                    emit_sym(mut out, cfg, target_path, tag.line, "PR_VUE_PROP_CONTRACT", sym,
+                        ("HIGH", "<${tag.name}> omits new required prop '$req' (added in ${chg.source_file})."),
+                        "reqprop:${chg.comp_name}:$req:$target_path:${tag.line}", "")
+                }
+            }
+        }
+    }
+}
+
+priv fn path_contains_tag(src: str, pascal: str, kebab: str) -> bool {
+    src.contains("<$pascal") || (!kebab.is_empty() && src.contains("<$kebab"))
+}
+
+priv fn scan_repo_for_export(cfg: Config, target_path: str, src: str, rem: RemovedExport, mut out: Report) {
+    if target_path == rem.source_file || !src.contains(rem.symbol) || !src.contains(rem.module_stem) { return }
+    let line: u64 = 0
+    for s in src.lines() {
+        line += 1
+        let t = s.trim()
+        if rem.is_python {
+            if !python_path(target_path) { return }
+            if (t.starts_with("from ") && has_word(t, rem.module_stem, true) && has_word(t, "import", true) && has_word(t, rem.symbol, true)) {
+                emit_sym(mut out, cfg, target_path, line, "PR_DANGLING_EXPORT_REF", rem.symbol,
+                    ("CRITICAL", "Imports removed symbol '${rem.symbol}' from '${rem.source_file}'."),
+                    "dangling:${rem.symbol}:$target_path:$line", "")
+            }
+        } else {
+            if !js_path(target_path) { return }
+            if t.starts_with("import ") && has_word(t, rem.symbol, true) &&
+               (t.contains("/${rem.module_stem}'") || t.contains("/${rem.module_stem}\"") ||
+                t.contains("/${rem.module_stem}.") || t.contains("'./${rem.module_stem}'") || t.contains("\"./${rem.module_stem}\"")) {
+                emit_sym(mut out, cfg, target_path, line, "PR_DANGLING_EXPORT_REF", rem.symbol,
+                    ("CRITICAL", "Imports removed export '${rem.symbol}' from '${rem.source_file}'."),
+                    "dangling:${rem.symbol}:$target_path:$line", "")
+            }
+        }
+    }
+}
+
+priv fn scan_doc_for_flag(cfg: Config, target_path: str, src: str, rem: RemovedFlag, mut out: Report) {
+    if !src.contains(rem.flag) { return }
+    let line: u64 = 0
+    for s in src.lines() {
+        line += 1
+        if has_word(s, rem.flag[2..rem.flag.len()], true) && s.contains(rem.flag) {
+            emit_sym(mut out, cfg, target_path, line, "PR_DOC_FLAG_DRIFT", rem.flag,
+                ("MEDIUM", "Documents CLI flag '${rem.flag}' that was removed in ${rem.source_file}."),
+                "docflag:${rem.flag}:$target_path:$line", "")
+            return
+        }
+    }
+}
+
+// Run cross-file PR contract checks across the repository checkout.
+priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out: Report) needs { std.sys.Fs } {
+    if !opt.diff.is_empty() || cfg.explicitReview || files.is_empty() { return }
+    let removed_routes: Vec<RemovedRoute> = []
+    let all_added_routes = Set.new<str>()
+    let vue_changes: Vec<VueContractChange> = []
+    let removed_exports: Vec<RemovedExport> = []
+    let removed_flags: Vec<RemovedFlag> = []
+    let all_added_flags = Set.new<str>()
+
+    for df in files {
+        let path = if df.is_deleted { df.old_path.clone() } else { df.new_path.clone() }
+        if df.is_binary || fenced(path) || !selected(cfg, path) { continue }
+        let after = if df.is_deleted { "" } else { pinned(opt.repo, path, MAX_SOURCE_BYTES) ?? "" }
+        let .Some(before) = reconstruct_before_from_after(after, df) else { continue }
+
+        // 1. Backend routes
+        let old_routes = extract_routes(path, before)
+        let new_routes = extract_routes(path, after)
+        for r in new_routes.items_view() { all_added_routes.insert(r.clone()) }
+        for r in old_routes.items_view() {
+            if !new_routes.contains(r) {
+                removed_routes.push(RemovedRoute { route: r.clone(), source_file: path.clone() })
+            }
+        }
+
+        // 2. Vue defineProps / defineEmits changes
+        if path.ends_with(".vue") && !df.is_deleted {
+            let (old_props, old_emits) = extract_vue_contracts(before)
+            let (new_props, new_emits) = extract_vue_contracts(after)
+            let rprops: Vec<str> = []
+            let remits: Vec<str> = []
+            let req_added: Vec<str> = []
+            for (p, _) in old_props.entries() {
+                if !new_props.contains(p) { rprops.push(p.clone()) }
+            }
+            for e in old_emits.items_view() {
+                if !new_emits.contains(e) { remits.push(e.clone()) }
+            }
+            for (p, is_req) in new_props.entries() {
+                if is_req && !old_props.contains(p) { req_added.push(p.clone()) }
+            }
+            if !rprops.is_empty() || !remits.is_empty() || !req_added.is_empty() {
+                let comp = file_stem(path)
+                let kebab = to_kebab(comp)
+                vue_changes.push(VueContractChange {
+                    comp_name: move comp, kebab_name: move kebab, source_file: path.clone(),
+                    removed_props: move rprops, removed_emits: move remits, added_required_props: move req_added,
+                })
+            }
+        }
+
+        // 3. Removed exported symbols
+        if !df.is_deleted && (python_path(path) || js_path(path)) {
+            let old_exp = extract_exports(path, before)
+            let new_exp = extract_exports(path, after)
+            let stem = file_stem(path)
+            if !stem.is_empty() && stem != "index" && stem != "__init__" {
+                for sym in old_exp.items_view() {
+                    if !new_exp.contains(sym) {
+                        removed_exports.push(RemovedExport {
+                            symbol: sym.clone(), module_stem: stem.clone(),
+                            source_file: path.clone(), is_python: python_path(path),
+                        })
+                    }
+                }
+            }
+        }
+
+        // 4. Removed CLI flags
+        if !markdown(path) && (path.ends_with(".blood") || python_path(path) || js_path(path) || shell_path(path)) {
+            let old_flags = extract_cli_flags(before)
+            let new_flags = extract_cli_flags(after)
+            for fl in new_flags.items_view() { all_added_flags.insert(fl.clone()) }
+            for fl in old_flags.items_view() {
+                if !new_flags.contains(fl) {
+                    removed_flags.push(RemovedFlag { flag: fl.clone(), source_file: path.clone() })
+                }
+            }
+        }
+    }
+
+    // Filter out routes/flags that were merely moved to another file in the same PR.
+    let active_routes: Vec<RemovedRoute> = []
+    for r in move removed_routes { if !all_added_routes.contains(r.route) { active_routes.push(move r) } }
+    let active_flags: Vec<RemovedFlag> = []
+    for fl in move removed_flags { if !all_added_flags.contains(fl.flag) { active_flags.push(move fl) } }
+
+    if active_routes.is_empty() && vue_changes.is_empty() && removed_exports.is_empty() && active_flags.is_empty() {
+        return
+    }
+
+    mark_rule(mut out, "PR_API_ROUTE_DRIFT")
+    mark_rule(mut out, "PR_VUE_PROP_CONTRACT")
+    mark_rule(mut out, "PR_DANGLING_EXPORT_REF")
+    mark_rule(mut out, "PR_DOC_FLAG_DRIFT")
+
+    let walk_cfg = Config { packs: ["all"], exclude: cfg.exclude.clone(), recursiveExcludes: cfg.recursiveExcludes.clone() }
+    let (repo_paths, _) = walk_paths(opt.repo, walk_cfg) catch { NoAnswer { .. } => return }
+    for rpath in repo_paths {
+        let want_route = !active_routes.is_empty() && (js_path(rpath) || python_path(rpath))
+        let want_vue = !vue_changes.is_empty() && rpath.ends_with(".vue")
+        let want_exp = !removed_exports.is_empty() && (js_path(rpath) || python_path(rpath))
+        let want_doc = !active_flags.is_empty() && markdown(rpath)
+        if !want_route && !want_vue && !want_exp && !want_doc { continue }
+        let .Ok(src) = try pinned(opt.repo, rpath, MAX_SOURCE_BYTES) else { continue }
+        if want_route {
+            for rem in active_routes { scan_repo_for_route(cfg, rpath, src, rem, mut out) }
+        }
+        if want_vue {
+            for chg in vue_changes { scan_vue_parent_contracts(cfg, rpath, src, chg, mut out) }
+        }
+        if want_exp {
+            for rem in removed_exports { scan_repo_for_export(cfg, rpath, src, rem, mut out) }
+        }
+        if want_doc {
+            for rem in active_flags { scan_doc_for_flag(cfg, rpath, src, rem, mut out) }
+        }
+    }
+}

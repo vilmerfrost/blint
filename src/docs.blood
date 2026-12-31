@@ -102,7 +102,7 @@ priv fn doc_links(root: str, cfg: Config, path: str, line: u64, s: str, mut out:
         if depth != 0 { break }
         let arg = s[start..i - 1].trim()
         if !doc_target(root, path, arg) {
-            emit(mut out, cfg, path, line, "DOC_LINK", ("MEDIUM", "Missing relative Markdown target at byte $start"), arg, "")
+            emit_sym(mut out, cfg, path, line, "DOC_LINK", arg, ("MEDIUM", "Missing relative Markdown target '$arg' at byte $start."), arg, "")
         }
     }
 }
@@ -121,7 +121,7 @@ priv fn doc_claims(facts: DocFacts, cfg: Config, path: str, line: u64, raw: str,
             let end = std.bytes.find_byte3(w, 0, w.len(), '=', ',', '.')
             let flag = w[0..end]
             if flag.len() > 2 && !is_one(flag, ["--help","--version"]) && !facts.flags.contains(flag) {
-                emit(mut out, cfg, path, line, "DOC_FLAG", ("MEDIUM", "Undeclared command flag at word ${i + 1}"), flag, "")
+                emit_sym(mut out, cfg, path, line, "DOC_FLAG", flag, ("MEDIUM", "Undeclared command flag '$flag' at word ${i + 1}."), flag, "")
             }
         }
         let pair = w.split("/")
@@ -133,7 +133,7 @@ priv fn doc_claims(facts: DocFacts, cfg: Config, path: str, line: u64, raw: str,
         let expected: Option<u64> = if torture && (next.starts_with("torture") || pair.len() == 2 || prev == "torture:") { facts.torture }
             else if is_one(next, ["tests","tests.","tests,", "tests:"]) || prev == "tests:" { facts.tests } else { .None }
         if expected is .Some(n) && count != n {
-            emit(mut out, cfg, path, line, "DOC_COUNT", ("MEDIUM", "Documented $count but manifest declares $n"), "$count/$n", "")
+            emit_sym(mut out, cfg, path, line, "DOC_COUNT", "$count/$n", ("MEDIUM", "Documented $count but manifest declares $n."), "$count/$n", "")
         }
     }
 }
