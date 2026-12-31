@@ -1,0 +1,93 @@
+namespace blint
+
+priv fn secret_handle_case(command: str, literal_rule: str) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-handle")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init","-q","-b","main"])?
+    let path = tmp.join("settings.py")?
+    std.sys.Fs.write_atomic(path, "# settings\n")?
+    let _ = commit_fixture(root)?
+    let marker = "unique-test-value-4312"
+    let home = "/Users"
+    let file = "example."
+    let field = "password"
+    std.sys.Fs.write_atomic(path, "# settings\n$field = '$marker'\ntoken = '$marker'\nopen('$home/alice/${file}pem')\n")?
+    let args: Vec<str> = [command.clone(),"--repo",root.clone(),"--pack","all","--handle"]
+    if command == "review" { args.push("--base"); args.push("HEAD") }
+    provide { std.sys.Stdio.Capture } {
+        if run(args)? != 1 { return false }
+        let raw = (std.sys.Stdio.Capture.stdout_text() ?? "").trim()
+        if raw.contains(marker) || raw.contains(home) || raw.contains("alice") || raw.contains(root) { return false }
+        let .Ok(env) = try bsafe.handle.decode_envelope(raw) else { return false }
+        let .Ok(p) = try std.json.decode<HandleReport>(env.payload_json) else { return false }
+        if env.ok || p.ok || !(env.kind is .Check) || p.active_total != 3 || p.total != 3 || p.counts.new != 3 ||
+           p.findings.len() != 3 || p.rule_counts.len() != 2 || env.payload_json.contains("by_rule") { return false }
+        for item in p.rule_counts {
+            let actual: u64 = 0
+            for hit in p.findings { if hit.rule == item.rule { actual += 1 } }
+            if item.count != actual { return false }
+            if item.rule == literal_rule && item.count == 2 { continue }
+            if item.rule != "SECRET_REFERENCE" || item.count != 1 { return false }
+        }
+        p.rule_counts[0].rule != p.rule_counts[1].rule
+    }
+}
+
+test "QA check decodes secret rule counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { assert secret_handle_case("check", "HARDCODED_SECRET")? }
+}
+test "QA review decodes secret rule counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { assert secret_handle_case("review", "SECRET_IN_DIFF")? }
+}
+
+priv fn vacuous_exit(src: str) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-branches")?
+    defer std.r#test.TempDir.close(move tmp)?
+    std.sys.Fs.write_atomic(tmp.join("test_rows.py")?, src)?
+    provide { std.sys.Stdio.Capture } {
+        if run(["check","--repo",tmp.path(),"--pack","contracts","--json"])? != 1 { return false }
+        let .Ok(p) = try std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text() ?? "") else { return false }
+        p.active_total == 1 && contains_rule(p, "VACUOUS_PRECONDITION_ASSERT")
+    }
+}
+
+test "QA prior branch with no assert cannot guard an empty loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        assert vacuous_exit("def test_prior_branch_no_assert():\n    if flag: x = 1\n    else: x = 2\n    for item in rows: assert item.ok\n")?
+    }
+}
+test "QA setup then early return" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        assert vacuous_exit("def test_setup_then_early_return():\n    if flag:\n        x = 1\n    else:\n        x = 2\n    return\n    assert x\n")?
+    }
+}
+test "QA pass does not check the alternative" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        assert vacuous_exit("def test_ready():\n    if ready: assert x == 1\n    else: pass\n")?
+    }
+}
+
+priv fn missing_policy(path: str, src: str) -> bool {
+    let r = contract_hits(path, src)
+    r.findings.len() == 1 && r.findings[0].rule == "ROUTE_FRESHNESS_CONTRACT" && r.findings[0].line == 1
+}
+
+test "QA typed TypeScript response local" {
+    assert missing_policy("api.ts", "app.get('/api/orders', async (req, res) => { const orders: Order[] = await db.query(); res.json(orders); });")
+}
+test "QA annotated Python response local" {
+    assert missing_policy("api.py", "@app.get('/api/orders')\ndef get_orders():\n    orders: list = db.query()\n    return orders\n")
+}
+test "QA Express middleware before the handler" {
+    assert missing_policy("api.ts", "app.get('/api/orders', requireAuth, async (req, res) => { res.json(await db.query()); });")
+}
+test "QA stacked Python route decorators" {
+    assert missing_policy("api.py", "@app.get('/api/orders')\n@require_auth\ndef get_orders():\n    return db.query()\n")
+}

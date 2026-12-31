@@ -1,10 +1,45 @@
 namespace blint
 
+@derive(std.Json)
+struct RuleCount { rule: str, count: u64 }
+
+@derive(std.Json)
+struct HandleReport {
+    ok: bool, findings: Vec<Finding>, suppressed: Vec<Finding>, warnings: Vec<str>,
+    base: str, files_reviewed: u64, coverage: bsafe.coverage.ScopeCoverage,
+    elapsed_ms: u64, rule_coverage: Vec<str>, edits: Vec<Edit>,
+    active_total: u64, total: u64, warning_count: u64, edit_count: u64, counts: Split,
+    rule_counts: Vec<RuleCount>, top_files: Vec<FileCount>,
+    truncated: bool, next_cursor: Option<str>,
+}
+
+// Keep rule names in values. A secret-like object key tells bsafe to
+// replace even a numeric value with a redaction string.
+priv fn handle_page(move page: Report) -> HandleReport {
+    let rules: Vec<str> = []
+    for (id, _) in page.by_rule.entries() { rules.push(id.clone()) }
+    rules.sort()
+    let rule_counts: Vec<RuleCount> = []
+    for rule in move rules {
+        let count = page.by_rule.get(rule) ?? 0
+        rule_counts.push(RuleCount { rule: move rule, count })
+    }
+    HandleReport {
+        ok: page.active_total == 0, findings: move page.findings, suppressed: move page.suppressed,
+        warnings: move page.warnings, base: move page.base, files_reviewed: page.files_reviewed,
+        coverage: move page.coverage, elapsed_ms: page.elapsed_ms, rule_coverage: move page.rule_coverage,
+        edits: move page.edits, active_total: page.active_total, total: page.total,
+        warning_count: page.warning_count, edit_count: page.edit_count, counts: page.counts,
+        rule_counts: move rule_counts, top_files: move page.top_files,
+        truncated: page.truncated, next_cursor: move page.next_cursor,
+    }
+}
+
 // A clean and a dirty checkout can share a commit but have different inputs.
 priv fn handle_output(command: str, report: Report, opt: Options) -> str
     needs { std.sys.Clock, std.sys.Fs } fails { NoAnswer }
 {
-    let payload = bsafe.handle.strip_home_paths(std.json.encode(detail_page(report, opt)))
+    let payload = bsafe.handle.strip_home_paths(std.json.encode(handle_page(detail_page(report, opt))))
     let repo = short_hash(std.sys.Fs.resolve(opt.repo) ?? opt.repo.clone())
     let tree = short_hash("${report.base}\0${report.input_hash}")
     let receipt = bsafe.handle.HandleEnvelope {

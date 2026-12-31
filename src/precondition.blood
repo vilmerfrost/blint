@@ -35,8 +35,8 @@ priv fn tautology(ts: [JsTok], ends: [u64], i: u64, end: u64) -> bool {
 priv fn conditional_body(ts: [JsTok], ends: [u64], i: u64, end: u64, py: bool) -> Option<(u64,u64)> {
     if py { return py_suite(ts, ends, i+1) }
     let j = i+1
-    if token_at(ts, j, "(") { j = ends[j]+1 }
-    else {
+    if !token_at(ts, i, "else") && token_at(ts, j, "(") { j = ends[j]+1 }
+    else if !token_at(ts, i, "else") {
         while j < end && !token_at(ts, j, "{") && !token_at(ts, j, ";") { j += 1 }
     }
     if j >= end { return .None }
@@ -88,18 +88,32 @@ priv fn test_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], start: u
         }
         if is_one(word, ["if","for","while"]) {
             if conditional_body(ts, ends, i, end, py) is .Some(pair) {
-                let (a,b) = pair
-                if b > end { return }
-                let next = b
-                if token_at(ts, next, "}") || token_at(ts, next, ";") { next += 1 }
-                let alternative = token_at(ts, next, "else") || token_at(ts, next, "elif") || guaranteed_branch(ts, ends, i, a)
-                for j in a..b {
-                    if !assertion_start(ts, j) { continue }
-                    if tautology(ts, ends, j, b) { vacuous(cfg, path, ts[j], "Assertion compares a value with itself or checks a constant", mut out) }
-                    if !alternative && condition == end && word != "while" { condition = i }
+                // Consume each arm here. An else assertion is conditional too.
+                let arm = i
+                let bounds = pair
+                let all_assert = true
+                let guaranteed = guaranteed_branch(ts, ends, i, pair.0)
+                while arm < end {
+                    let (a,b) = bounds
+                    if b > end { return }
+                    let asserted = false
+                    for j in a..b {
+                        if !assertion_start(ts, j) { continue }
+                        asserted = true
+                        if tautology(ts, ends, j, b) { vacuous(cfg, path, ts[j], "Assertion compares a value with itself or checks a constant", mut out) }
+                    }
+                    if asserted && condition == end && word != "while" { condition = i }
+                    all_assert = all_assert && asserted
+                    let final_arm = token_at(ts, arm, "else")
+                    if all_assert && (guaranteed || final_arm) { checked = true }
+                    arm = std.num.max(arm+1, b)
+                    if arm < end && (token_at(ts, arm, ";") || ends[a-1] == arm) { arm += 1 }
+                    if final_arm || arm >= end || !(token_at(ts, arm, "else") || token_at(ts, arm, "elif")) { break }
+                    if !py && token_at(ts, arm+1, "if") { arm += 1 }
+                    let .Some(other) = conditional_body(ts, ends, arm, end, py) else { break }
+                    bounds = other
                 }
-                if alternative { checked = true }
-                i = std.num.max(i+1, b)
+                i = arm
                 continue
             }
         }

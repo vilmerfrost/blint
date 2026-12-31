@@ -36,8 +36,9 @@ priv fn review_packs_case() -> bool
             let raw = (std.sys.Stdio.Capture.stdout_text() ?? "").trim()
             let .Ok(env) = try bsafe.handle.decode_envelope(raw) else { return false }
             if env.ok || !(env.kind is .Check) || raw.contains(root) { return false }
-            let .Ok(page) = try std.json.decode<Report>(env.payload_json) else { return false }
-            if page.active_total != 6 || !contains_rule(page, "DOC_LINK") || !contains_rule(page, "TRAILING_WHITESPACE") { return false }
+            let .Ok(page) = try std.json.decode<HandleReport>(env.payload_json) else { return false }
+            let hits = Report { findings: move page.findings }
+            if page.active_total != 6 || !contains_rule(hits, "DOC_LINK") || !contains_rule(hits, "TRAILING_WHITESPACE") { return false }
         }
     }
     let report = Report {}
@@ -45,7 +46,9 @@ priv fn review_packs_case() -> bool
     let fake = "$base/fixture-person/private"
     report.warnings.push(fake)
     let wire = handle_output("check", report, Options { repo: root.clone() })?
-    !wire.contains("fixture-person") && (try bsafe.handle.decode_envelope(wire)).is_ok()
+    let .Ok(clean) = try bsafe.handle.decode_envelope(wire) else { return false }
+    let .Ok(page) = try std.json.decode<HandleReport>(clean.payload_json) else { return false }
+    clean.ok && page.ok && page.warnings == ["[HOME]"] && !wire.contains("fixture-person")
 }
 
 priv fn contract_hits(path: str, src: str) -> Report {
@@ -65,6 +68,10 @@ priv fn route_case() -> bool {
         if r.findings.len() != 1 || r.findings[0].rule != "ROUTE_FRESHNESS_CONTRACT" || r.findings[0].line != 1 { return false }
     }
     for (path,src) in [
+        ("api.ts", "app.get('/orders', auth(a,b), async (req,res) => { const orders: Order[] = await db.query(); res.send('ok'); });"),
+        ("api.ts", "router.get('/orders', requireAuth, (req,res) => { res.set('ETag', tag); res.json(db.query()); });"),
+        ("api.py", "@app.get('/orders')\n@require_auth('user')\n@no_cache\nasync def read():\n    orders: list = db.query()\n    return orders\n"),
+        ("api.py", "@router.get('/orders')\ndef read():\n    orders: list = db.query()\n    orders = []\n    return orders\n"),
         ("api.py", "@app.get('/health')\ndef health(): return db.status()\n"),
         ("api.ts", "router.get('/metrics', c => c.json(cache.get('metrics')))"),
         ("api.js", "app.get('/version', (req,res) => res.json(db.version))"),
@@ -81,6 +88,9 @@ priv fn route_case() -> bool {
 
 priv fn precondition_case() -> bool {
     for (path,src) in [
+        ("test.py","def test_else_only():\n    if ready: pass\n    else: assert y\n"),
+        ("test.py","def test_gap():\n    if a: assert x\n    elif b: pass\n    else: assert y\n"),
+        ("a.ts","it('partial', () => { if (ok) { expect(x).toBe(1); } else {} });"),
         ("test.py","def test_rows():\n    for x in rows: assert x.ok\n"),
         ("test.py","def test_flag():\n    if cond:\n        assert value\n"),
         ("test.py","def test_flag():\n    if cond: assert value\n"),
@@ -101,6 +111,8 @@ priv fn precondition_case() -> bool {
     for (path,src) in [
         ("a.py","def test_rows():\n    assert len(rows) > 0\n    for x in rows: assert x.ok\n"),
         ("a.py","def test_rows():\n    assert rows\n    for x in rows:\n        assert x.ok\n"),
+        ("a.py","def test_all():\n    if a: assert x\n    elif b: assert y\n    else: assert z\n"),
+        ("a.ts","it('both', () => { if (ok) assert(x); else assert(y); });"),
         ("a.py","def test_pair(): assert a == b\n"),
         ("a.py","def test_list():\n    for x in [1,2]: assert x > 0\n"),
         ("a.ts","it('fixed', () => { for (const x of [1,2]) { expect(x).toBeTruthy(); } });"),

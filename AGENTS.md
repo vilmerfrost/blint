@@ -5,6 +5,10 @@ freshness and vacuous tests. Check and review accept repeated or comma-separated
 --pack names. Review always checks added credentials. Match retained lines
 before pairing edited findings, including duplicate anchors and missing
 final newlines. Keep --handle a single scrubbed bsafe Check envelope.
+Decode its payload as HandleReport. Keep rule names in rule_counts entries
+so secret redaction preserves numeric counts. Keep by_rule in plain JSON.
+Follow typed locals, stacked decorators and middleware in GET handlers.
+Count an if/else as checked only when every possible arm asserts.
 Use the contracts pack for ROUTE_FRESHNESS_CONTRACT and
 VACUOUS_PRECONDITION_ASSERT. Keep comments, examples, health checks and
 nonempty literal loops clean. Read the shared bsafe index only for batch
@@ -66,7 +70,7 @@ Build with Blood 0.0.28. Check `blint --version`, `blint check --help` and `blin
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v10 for the contract rules. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v11 to invalidate earlier contract results. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 ## Rule 1
 

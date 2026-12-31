@@ -8,7 +8,7 @@ Use `blint review --base HEAD --format json` for working changes. Exit 0 means c
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v10 for the contract rules. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by rule. Each evidence message includes a fix hint. Cache keys use v11 to invalidate earlier contract results. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 Review a Git change before running CI, or lint a checkout with seven portable
 rule packs. The implementation and tests use Blood 0.0.28 throughout, with
@@ -117,12 +117,36 @@ estimates. All active findings still fail the run. `suppressed` counts
 waived findings separately.
 
 Use `--handle` with check or review for a single bsafe Check envelope.
-The payload contains the JSON page, with home paths scrubbed. Decode the
-trimmed line with `bsafe.handle.decode_envelope`. The `ok` field reflects
-the full exit verdict. The repository ID hashes the resolved directory.
+Decode the trimmed line with `bsafe.handle.decode_envelope`, then decode
+`env.payload_json` with `std.json.decode<HandleReport>`. The envelope and
+payload share the full `ok` verdict, even when filters hide all findings.
+Home paths are scrubbed. The repository ID hashes the resolved directory.
 The tree ID hashes the selected inputs for check or the base and patch
 for review. It is specific to the scan. Use `--limit` or `--compact` for
 a smaller receipt. The envelope limit is 8 MiB.
+
+Plain `--json` uses a `by_rule` object. Handles use `rule_counts`, sorted
+by rule name. Each entry holds the active count after rule filtering and
+before pagination. Putting names such as `SECRET_IN_DIFF` in values keeps
+the counts numeric under bsafe redaction.
+
+```blood
+@derive(std.Json)
+struct RuleCount { rule: str, count: u64 }
+
+@derive(std.Json)
+struct HandleReport {
+    ok: bool, findings: Vec<Finding>, suppressed: Vec<Finding>, warnings: Vec<str>,
+    base: str, files_reviewed: u64, coverage: bsafe.coverage.ScopeCoverage,
+    elapsed_ms: u64, rule_coverage: Vec<str>, edits: Vec<Edit>,
+    active_total: u64, total: u64, warning_count: u64, edit_count: u64, counts: Split,
+    rule_counts: Vec<RuleCount>, top_files: Vec<FileCount>,
+    truncated: bool, next_cursor: Option<str>,
+}
+```
+
+[Finding, Edit, Split and FileCount](src/report.blood) use the same fields
+as the plain JSON page. See [the handle encoder](src/shared.blood).
 
 ```sh
 blint review --base main --pack blood --json
@@ -225,9 +249,12 @@ directories proven to be inside the repository.
 ### Route and test contracts
 
 `ROUTE_FRESHNESS_CONTRACT` looks for GET handlers on `app` or `router`
-in Python decorators and inline JS/TS callbacks. A response that reads
-mutable state directly or through a local variable needs a freshness
-policy. Set `Cache-Control: no-store`, supply an ETag or declare the
+in Python decorators and inline JS/TS callbacks. It follows stacked
+Python decorators and the final inline Express handler after middleware.
+A response that reads mutable state directly or through a local variable
+needs a freshness policy. This includes annotated assignments such as
+`orders: list = db.query()` and `const orders: Order[] = await db.query()`.
+Set `Cache-Control: no-store`, supply an ETag or declare the
 freshness in code. The scanner accepts response models and no-cache
 dependencies. It skips health, version, metrics and static routes.
 Comments and unrelated string literals cannot supply the policy.
@@ -236,9 +263,11 @@ Comments and unrelated string literals cannot supply the policy.
 `it` and `test` callbacks, and Blood test blocks. It flags unconditional
 early exits, trivial self-comparisons and tests whose only checks can
 be skipped by an empty loop or a false condition. Assert that the input
-is nonempty before iterating, or check both branches. Nonempty literal
-lists are safe. Both rules use lexical evidence. They cannot infer an
-external middleware policy or prove arbitrary control flow.
+is nonempty before iterating, or check each branch. A setup-only
+`if/else` cannot guard a later loop or early return. An empty branch
+or `else: pass` leaves a path unchecked. Nonempty literal lists are safe.
+Both rules use lexical evidence. They cannot infer an external middleware
+policy or prove arbitrary control flow.
 
 ### Credential and exception checks
 

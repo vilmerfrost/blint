@@ -40,7 +40,9 @@ priv fn serves_state(ts: [JsTok], ends: [u64], start: u64, end: u64, expression:
     let target = ""
     let returning = false
     let through: u64 = 0
+    let initializer = start
     for j in start..end {
+        if j < initializer { continue }
         let t = ts[j]
         if j >= through && (token_at(ts, j, ";") || j > start && t.line != ts[j-1].line) {
             target = ""
@@ -53,7 +55,14 @@ priv fn serves_state(ts: [JsTok], ends: [u64], start: u64, end: u64, expression:
             returning = true
             continue
         }
-        if token_at(ts, j+1, "=") && !returning {
+        let assign = j+1
+        if !returning && token_at(ts, assign, ":") && (j == start || token_at(ts, j-1, ";") ||
+            is_one(ts[j-1].text, ["let","const","var"]) || ts[j-1].line < t.line) {
+            // Skip the complete annotation, including bracketed type arguments.
+            assign = skip_ts_return_type(ts, ends, assign, end)
+        }
+        if !returning && assign < end && token_at(ts, assign, "=") {
+            initializer = assign+1
             target = t.text.clone()
             let _ = derived.remove(target)
             continue
@@ -79,12 +88,31 @@ priv fn route_contract(cfg: Config, path: str, ts: [JsTok], ends: [u64], i: u64,
         if i == 0 || !token_at(ts, i-1, "@") { return }
         let next = close+1
         if token_at(ts, next, ";") { next += 1 }
+        while token_at(ts, next, "@") {
+            while next < ts.len() && !token_at(ts, next, ";") {
+                if ends[next] < ts.len() { next = ends[next] }
+                next += 1
+            }
+            next += 1
+        }
         if token_at(ts, next, "async") { next += 1 }
         if !token_at(ts, next, "def") { return }
         body = py_suite(ts, ends, next+2)
     } else {
         if i > 0 && token_at(ts, i-1, ".") || !token_at(ts, i+5, ",") { return }
-        body = js_body(ts, ends, i+6, close)
+        // Only top-level commas separate middleware from the handler.
+        let handler = i+6
+        let j = handler
+        while j < close {
+            if token_at(ts, j, ",") && j+1 < close { handler = j+1 }
+            if ends[j] < close { j = ends[j] }
+            else if token_at(ts, j, "<") {
+                let after = skip_ts_generics(ts, j)
+                if after > j && after <= close { j = after-1 }
+            }
+            j += 1
+        }
+        body = js_body(ts, ends, handler, close)
     }
     let .Some((start,end)) = body else { return }
     if start >= end || end > ts.len() || freshness_policy(ts, i+5, end) { return }
