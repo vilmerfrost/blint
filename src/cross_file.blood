@@ -849,13 +849,8 @@ priv fn resolve_cross_file_pair(opt: Options, path: str, df: DiffFile) -> Option
     }
     let disk_opt = (try pinned(opt.repo, path, MAX_SOURCE_BYTES)).ok()
     if disk_opt is .Some(disk) {
-        if reconstruct_before_from_after(disk, df) is .Some(before) {
-            return .Some((move before, move disk, false, false))
-        }
-        if detached {
-            if reconstruct_after_from_before(disk, df) is .Some(after) {
-                return .Some((move disk, move after, false, true))
-            }
+        if resolve_disk_before_after(disk, df, detached) is .Some((before, after, patched_disk)) {
+            return .Some((move before, move after, false, patched_disk))
         }
     } else if detached && df.is_new {
         if reconstruct_after_from_before("", df) is .Some(after) {
@@ -891,10 +886,8 @@ priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out:
         if !cross_file_relevant(path) {
             if detached && !df.is_deleted && markdown(path) {
                 if (try pinned(opt.repo, path, MAX_SOURCE_BYTES)) is .Ok(disk) {
-                    if reconstruct_before_from_after(disk, df).is_none() {
-                        if reconstruct_after_from_before(disk, df) is .Some(after) {
-                            patched_after.insert(path.clone(), move after)
-                        }
+                    if resolve_disk_before_after(disk, df, true) is .Some((_, after, true)) {
+                        patched_after.insert(path.clone(), move after)
                     }
                 } else if df.is_new {
                     if reconstruct_after_from_before("", df) is .Some(after) {
@@ -963,10 +956,10 @@ priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out:
             }
         }
 
-        // 3. Removed exported symbols
-        if !df.is_deleted && (python_path(path) || js_path(path)) {
+        // 3. Removed exported symbols (including deleted modules, where `after` is empty)
+        if python_path(path) || js_path(path) {
             let old_exp = extract_exports(path, before)
-            let new_exp = extract_exports(path, after)
+            let new_exp = if df.is_deleted { Set.new<str>() } else { extract_exports(path, after) }
             let stem = file_stem(path)
             if !stem.is_empty() && stem != "index" && stem != "__init__" {
                 for sym in old_exp.items_view() {

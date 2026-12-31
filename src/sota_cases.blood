@@ -3342,6 +3342,86 @@ priv fn stress8_detached_patch_cross_file() -> bool
         let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
         if !txt.contains("WARNING Cross-file review used hunk context only") { return false }
     }
+    stress8_detached_deletion_and_module_remove()?
+}
+
+priv fn stress8_detached_deletion_and_module_remove() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    // 1. Deletion-only hunk (`@@ -1 +0,0 @@`) on unapplied and applied checkouts.
+    let tmp = std.r#test.TempDir.with_prefix("blint-qa-delhunk")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("lib.ts", "export const total = 3;\n"),
+        ("consumer.ts", "import {total} from './lib';\nexport const out = total;\n"),
+        ("cli.blood", "namespace demo\npub fn opts(flag: str) -> bool {\n    flag == \"--cursor\"\n}\n"),
+        ("README.md", "# Demo\nUse `--cursor` to page results.\n"),
+    ])?
+    let del_hunk_patch = "--- a/lib.ts\n+++ b/lib.ts\n@@ -1 +0,0 @@\n-export const total = 3;\n"
+    // Unapplied checkout: disk still has `export const total = 3;`
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(del_hunk_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer.ts") || !raw.contains("\"total\"") { return false }
+    }
+    // Unapplied doc-removal deletion-only hunk must not false-positive PR_DOC_FLAG_DRIFT.
+    let doc_del_patch = "--- a/cli.blood\n+++ b/cli.blood\n@@ -1,4 +1,4 @@\n namespace demo\n pub fn opts(flag: str) -> bool {\n-    flag == \"--cursor\"\n+    flag == \"--page-index\"\n }\n--- a/README.md\n+++ b/README.md\n@@ -2 +1,0 @@\n-Use `--cursor` to page results.\n"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(doc_del_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 0 { return false }
+    }
+    // Applied checkout: `lib.ts` is already empty on disk.
+    std.sys.Fs.write_atomic(tmp.join("lib.ts")?, "")?
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(del_hunk_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer.ts") || !raw.contains("\"total\"") { return false }
+    }
+
+    // 2. Deleted module (`deleted file mode 100644`, `+++ /dev/null`) on unapplied, applied, and Git checkouts.
+    std.sys.Fs.write_atomic(tmp.join("lib.ts")?, "export const total = 3;\n")?
+    let del_mod_patch = "diff --git a/lib.ts b/lib.ts\ndeleted file mode 100644\n--- a/lib.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-export const total = 3;\n"
+    // Unapplied detached checkout (`lib.ts` still on disk).
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(del_mod_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer.ts") || !raw.contains("\"total\"") { return false }
+    }
+    // Clean when consumer is updated in the same detached patch.
+    let del_mod_clean = "${del_mod_patch}--- a/consumer.ts\n+++ b/consumer.ts\n@@ -1,2 +1,1 @@\n-import {total} from './lib';\n-export const out = total;\n+export const out = 3;\n"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(del_mod_clean)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 0 { return false }
+    }
+    // Applied detached checkout (`lib.ts` deleted from disk).
+    std.sys.Fs.remove(tmp.join("lib.ts")?)?
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(del_mod_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer.ts") || !raw.contains("\"total\"") { return false }
+    }
+    // Git review (`git rm` / working-tree deletion against `--base HEAD`).
+    let gtmp = std.r#test.TempDir.with_prefix("blint-qa-gitdel")?
+    defer std.r#test.TempDir.close(move gtmp)?
+    let groot = gtmp.path()
+    let _ = git(groot, ["init", "-q", "-b", "main"])?
+    bsafe.fixture.write_fixture_tree(groot, [
+        ("lib.ts", "export const total = 3;\n"),
+        ("consumer.ts", "import {total} from './lib';\nexport const out = total;\n"),
+    ])?
+    let _ = commit_fixture(groot)?
+    std.sys.Fs.remove(gtmp.join("lib.ts")?)?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", groot.clone(), "--base", "HEAD", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer.ts") || !raw.contains("\"total\"") { return false }
+    }
     true
 }
 
@@ -3759,6 +3839,21 @@ test "Cold Stress Test #8 P2: fix --pack accepts comma-separated and repeated pa
 }
 test "Cold Stress Test #8: combined live blint fix, tsc, node, and review --diff - regressions" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress8_cold_stress8_regressions()? }
+}
+test "Astra QA P1: detached deletion-only hunks resolve forward on unapplied checkouts" {
+    let del_df = parse_unified_diff("--- a/lib.ts\n+++ b/lib.ts\n@@ -1 +0,0 @@\n-export const total = 3;\n")?[0]
+    let .Some((b_un, a_un, p_un)) = resolve_disk_before_after("export const total = 3;\n", del_df, true) else { assert false; return }
+    assert b_un == "export const total = 3;\n" && a_un == "" && p_un
+    let .Some((b_ap, a_ap, p_ap)) = resolve_disk_before_after("", del_df, true) else { assert false; return }
+    assert b_ap == "export const total = 3;\n" && a_ap == "" && !p_ap
+    let add_df = parse_unified_diff("--- a/lib.ts\n+++ b/lib.ts\n@@ -0,0 +1 @@\n+export const total = 3;\n")?[0]
+    let .Some((ba_ap, aa_ap, pa_ap)) = resolve_disk_before_after("export const total = 3;\n", add_df, true) else { assert false; return }
+    assert ba_ap == "" && aa_ap == "export const total = 3;\n" && !pa_ap
+    let .Some((ba_un, aa_un, pa_un)) = resolve_disk_before_after("", add_df, true) else { assert false; return }
+    assert ba_un == "" && aa_un == "export const total = 3;\n" && pa_un
+}
+test "Astra QA P1: deleted modules (+++ /dev/null) flag PR_DANGLING_EXPORT_REF in Git and detached reviews" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress8_detached_deletion_and_module_remove()? }
 }
 test "Cold Stress Test #6, #7 & #8: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }

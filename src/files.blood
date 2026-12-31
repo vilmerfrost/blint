@@ -109,10 +109,8 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
                 _ => fail refuse(),
             }
             if !opt.diff.is_empty() && full is .Some(disk) {
-                if reconstruct_before_from_after(disk, df).is_none() {
-                    if reconstruct_after_from_before(disk, df) is .Some(patched) {
-                        full = .Some(move patched)
-                    }
+                if resolve_disk_before_after(disk, df, true) is .Some((_, patched, true)) {
+                    full = .Some(move patched)
                 }
             }
         }

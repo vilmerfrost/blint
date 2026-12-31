@@ -146,14 +146,9 @@ priv fn review_pack(opt: Options, cfg: Config, facts: DocFacts, df: DiffFile, pa
         python_path(path) && enabled(cfg, "python")
     if !(markdown(path) && enabled(cfg, "docs") || path.ends_with(".blood") && enabled(cfg, "blood") ||
          contract_path(path) && enabled(cfg, "contracts") || polyglot || (cfg.explicitReview || cfg.reviewAll) && portable) { return }
-    let src = if full is .Some(text) { text.clone() } else { pinned(opt.repo, path, MAX_SOURCE_BYTES) ?? "" }
-    if reconstruct_before_from_after(src, df) is .Some(before) {
-        classify_pack(pack_image(opt.repo, cfg, facts, path, before), pack_image(opt.repo, cfg, facts, path, src),
-            df.hunks, false, 0, mut out)
-        return
-    }
-    if !opt.diff.is_empty() && reconstruct_after_from_before(src, df) is .Some(after) {
-        classify_pack(pack_image(opt.repo, cfg, facts, path, src), pack_image(opt.repo, cfg, facts, path, after),
+    let (src, raw_disk) = if full is .Some(text) { (text.clone(), false) } else { (pinned(opt.repo, path, MAX_SOURCE_BYTES) ?? "", true) }
+    if resolve_disk_before_after(src, df, raw_disk && !opt.diff.is_empty()) is .Some((before, after, _)) {
+        classify_pack(pack_image(opt.repo, cfg, facts, path, before), pack_image(opt.repo, cfg, facts, path, after),
             df.hunks, false, 0, mut out)
         return
     }

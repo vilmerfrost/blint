@@ -336,3 +336,35 @@ priv fn reconstruct_after_from_before(before_text: str, df: DiffFile) -> Option<
     }
     .Some(std.text.from_utf8_lossy(out.view_of()))
 }
+
+/// Resolve `(before, after, patched_disk)` from an on-disk file `disk` and diff `df`.
+/// When `detached` is true, `disk` may be either the post-patch (`after`) or pre-patch (`before`) file.
+/// When a diff deletes more lines than it retains or adds (including deletion-only `@@ -1 +0,0 @@` hunks),
+/// forward reconstruction verifies removed lines against `disk`, whereas reverse reconstruction has fewer
+/// (or zero) new/context lines to verify, so forward reconstruction is attempted first.
+priv fn resolve_disk_before_after(disk: str, df: DiffFile, detached: bool) -> Option<(str, str, bool)> {
+    let old_n: u64 = 0
+    let new_n: u64 = 0
+    for h in df.hunks {
+        old_n += h.old_count.to_u64()
+        new_n += h.new_count.to_u64()
+    }
+    if detached && old_n > new_n {
+        if reconstruct_after_from_before(disk, df) is .Some(after) {
+            return .Some((disk.clone(), move after, true))
+        }
+        if reconstruct_before_from_after(disk, df) is .Some(before) {
+            return .Some((move before, disk.clone(), false))
+        }
+        return .None
+    }
+    if reconstruct_before_from_after(disk, df) is .Some(before) {
+        return .Some((move before, disk.clone(), false))
+    }
+    if detached {
+        if reconstruct_after_from_before(disk, df) is .Some(after) {
+            return .Some((disk.clone(), move after, true))
+        }
+    }
+    .None
+}
