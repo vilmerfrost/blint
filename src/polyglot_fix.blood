@@ -154,9 +154,22 @@ priv fn ts_is_explicit_global_console(ts: [JsTok], idx: u64) -> bool {
     idx >= 2 && tok_punct(ts[idx - 1], ".") && ts_is_global_obj_ident(ts[idx - 2])
 }
 
-priv fn ts_console_expr_end(ts: [JsTok], ends: [u64], idx: u64) -> u64 {
-    let lo = if ts_is_explicit_global_console(ts, idx) { idx - 2 } else { idx }
-    let hi = idx
+priv fn ts_is_grouping_paren(ts: [JsTok], open: u64) -> bool {
+    if open == 0 { return true }
+    let prev = ts[open - 1]
+    if prev.kind == JTK_IDENT {
+        return !prev.escaped && is_one(prev.text, [
+            "return", "throw", "yield", "await", "typeof", "void", "delete", "new",
+            "in", "of", "instanceof", "case", "else", "do",
+        ])
+    }
+    prev.kind != JTK_STR && prev.kind != JTK_NUM && prev.kind != JTK_REGEX &&
+        !tok_non_str_one(prev, [")", "]", ">"])
+}
+
+priv fn ts_unwrap_expr_span(ts: [JsTok], ends: [u64], lo_in: u64, hi_in: u64) -> (u64, u64) {
+    let lo = lo_in
+    let hi = hi_in
     let progressed = true
     while progressed {
         progressed = false
@@ -164,7 +177,13 @@ priv fn ts_console_expr_end(ts: [JsTok], ends: [u64], idx: u64) -> u64 {
             hi += 1
             progressed = true
         }
-        if lo > 0 && tok_punct(ts[lo - 1], "(") && lo - 1 < ends.len() && ends[lo - 1] < ts.len() {
+        if ts_eval_unwrap_angle_cast(ts, lo) is .Some(open_angle) {
+            lo = open_angle
+            progressed = true
+        }
+        if lo > 0 && tok_punct(ts[lo - 1], "(") && ts_is_grouping_paren(ts, lo - 1) &&
+           !ts_paren_is_param_list(ts, ends, lo - 1) &&
+           lo - 1 < ends.len() && ends[lo - 1] < ts.len() {
             let close_p = ends[lo - 1]
             if close_p == hi + 1 {
                 lo -= 1
@@ -178,84 +197,240 @@ priv fn ts_console_expr_end(ts: [JsTok], ends: [u64], idx: u64) -> u64 {
             }
         }
     }
-    hi
+    (lo, hi)
 }
 
-priv fn ts_console_mutated_in_tokens(ts: [JsTok], mut mut_log: bool, mut mut_debug: bool) {
-    if mut_log && mut_debug { return }
-    let has_console_tok = for t in ts {
-        if tok_ident(t, "console") || (t.kind == JTK_STR && t.text == "console") {
-            break true
+priv fn ts_enclosing_open_paren(ts: [JsTok], pos: u64) -> Option<u64> {
+    let pdepth: u64 = 0
+    let bdepth: u64 = 0
+    let cdepth: u64 = 0
+    let k = pos
+    while k > 0 {
+        k -= 1
+        let tk = ts[k]
+        if tok_punct(tk, ")") { pdepth += 1; continue }
+        if tok_punct(tk, "(") {
+            if pdepth > 0 { pdepth -= 1; continue }
+            if bdepth == 0 && cdepth == 0 { return .Some(k) }
+            return .None
         }
-    } else { false }
-    if !has_console_tok { return }
+        if tok_punct(tk, "]") { bdepth += 1; continue }
+        if tok_punct(tk, "[") {
+            if bdepth > 0 { bdepth -= 1; continue }
+            return .None
+        }
+        if tok_punct(tk, "}") { cdepth += 1; continue }
+        if tok_punct(tk, "{") {
+            if cdepth > 0 { cdepth -= 1; continue }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn ts_paren_is_param_list(ts: [JsTok], ends: [u64], open: u64) -> bool {
+    if open >= ends.len() || ends[open] >= ts.len() { return false }
+    let after = ends[open] + 1
+    if after < ts.len() && tok_punct(ts[after], ":") {
+        after = skip_ts_return_type(ts, ends, after, ts.len())
+    }
+    after < ts.len() && (tok_op(ts[after], "=>") || tok_punct(ts[after], "{"))
+}
+
+priv fn ts_paren_is_control_header(ts: [JsTok], open: u64) -> bool {
+    if open == 0 { return false }
+    let prev = ts[open - 1]
+    if prev.kind == JTK_IDENT && !prev.escaped && is_one(prev.text, ["if", "while", "for", "switch", "with", "catch"]) {
+        return true
+    }
+    open >= 2 && tok_kw(prev, "await") && tok_kw(ts[open - 2], "for")
+}
+
+// Conservatively detect aliasing or passing the `console` object itself (e.g. `const c = console`,
+// `c = globalThis.console`, `patch(console)`, `{ c: console }`, `[console]`, `return console`),
+// while allowing non-mutating reads (`console.log`, `if (console)`, `typeof console`,
+// `{ console: x }`, and unused default parameters like `function f(x = console) { ... }`).
+priv fn ts_console_is_aliased(ts: [JsTok], ends: [u64], lo: u64, hi: u64) -> bool {
+    if lo > 0 && tok_non_str_one(ts[lo - 1], ["typeof", "instanceof", "==", "===", "!=", "!=="]) {
+        return false
+    }
+    if hi + 1 < ts.len() && tok_non_str_one(ts[hi + 1], ["==", "===", "!=", "!==", "instanceof"]) {
+        return false
+    }
+    if hi + 1 < ts.len() && tok_op(ts[hi + 1], "=>") {
+        return false
+    }
+    if lo > 0 && tok_non_str_one(ts[lo - 1], ["{", ","]) && hi + 1 < ts.len() && tok_punct(ts[hi + 1], ":") {
+        return false
+    }
+    let encl = ts_enclosing_open_paren(ts, lo)
+    let in_param_list = if encl is .Some(op) { ts_paren_is_param_list(ts, ends, op) } else { false }
+    let in_control = if encl is .Some(op) { ts_paren_is_control_header(ts, op) } else { false }
+    if lo > 0 && ts_is_console_assign_op(ts[lo - 1]) {
+        if in_param_list && encl is .Some(op) && lo >= 2 && ts[lo - 2].kind == JTK_IDENT {
+            let pname = ts[lo - 2].text
+            let body_start = ends[op] + 1
+            for q in body_start..ts.len() {
+                if ts[q].kind == JTK_IDENT && ts[q].text == pname &&
+                   (q == 0 || !tok_non_str_one(ts[q - 1], [".", "?."])) {
+                    return true
+                }
+            }
+            return false
+        }
+        return true
+    }
+    if in_param_list { return false }
+    if encl is .Some(op) && !in_control && !ts_is_grouping_paren(ts, op) {
+        return true
+    }
+    if lo > 0 && tok_non_str_one(ts[lo - 1], [":", "return", "=>", "["]) {
+        return true
+    }
+    if !in_control && lo > 0 && tok_non_str_one(ts[lo - 1], ["||", "??", "?", ","]) {
+        return true
+    }
+    if lo > 0 && tok_non_str_one(ts[lo - 1], ["{", ","]) && hi + 1 < ts.len() && tok_non_str_one(ts[hi + 1], [",", "}"]) {
+        return true
+    }
+    false
+}
+
+priv fn ts_console_check_member_mutation(ts: [JsTok], ends: [u64], base_lo: u64, base_hi: u64, is_decl_head: bool, mut mut_log: bool, mut mut_debug: bool) {
+    let (lo, hi) = ts_unwrap_expr_span(ts, ends, base_lo, base_hi)
+    let nxt = hi + 1
+    let is_base_del = lo > 0 && tok_kw(ts[lo - 1], "delete")
+    if !is_decl_head && (is_base_del || (nxt < ts.len() && ts_is_console_assign_op(ts[nxt]))) {
+        mut_log = true
+        mut_debug = true
+        return
+    }
+    if nxt + 1 < ts.len() && tok_punct(ts[nxt], ".") && ts[nxt + 1].kind == JTK_IDENT {
+        let prop = ts[nxt + 1].text
+        let (mlo, mhi) = ts_unwrap_expr_span(ts, ends, lo, nxt + 1)
+        let is_del = mlo > 0 && tok_kw(ts[mlo - 1], "delete")
+        let after = mhi + 1
+        if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) {
+            if prop == "log" { mut_log = true }
+            else if prop == "debug" { mut_debug = true }
+        }
+        return
+    }
+    if nxt < ts.len() && tok_punct(ts[nxt], "[") && nxt < ends.len() && ends[nxt] < ts.len() {
+        let bclose = ends[nxt]
+        let (mlo, mhi) = ts_unwrap_expr_span(ts, ends, lo, bclose)
+        let is_del = mlo > 0 && tok_kw(ts[mlo - 1], "delete")
+        let after = mhi + 1
+        if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) {
+            if bclose == nxt + 2 && ts[nxt + 1].kind == JTK_STR {
+                if ts[nxt + 1].text == "log" { mut_log = true }
+                else if ts[nxt + 1].text == "debug" { mut_debug = true }
+            } else {
+                mut_log = true
+                mut_debug = true
+            }
+        }
+        return
+    }
+    if nxt < ts.len() && tok_op(ts[nxt], "?.") { return }
+    if !is_decl_head && ts_console_is_aliased(ts, ends, lo, hi) {
+        mut_log = true
+        mut_debug = true
+    }
+}
+
+priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowed: bool, depth: u64, mut mut_log: bool, mut mut_debug: bool) {
+    if mut_log && mut_debug { return }
+    let has_console_tok = false
+    let has_tpl_console = false
+    for t in ts {
+        if tok_ident(t, "console") || (t.kind == JTK_STR && t.text == "console") {
+            has_console_tok = true
+            break
+        }
+        if t.kind == JTK_STR && t.text.contains(r#"${"#) && (t.text.contains("console") || t.text.contains("\\u")) {
+            let st = t.start.to_u64()
+            if st < src.len() && src[st] == '`' {
+                has_tpl_console = true
+            }
+        }
+    }
+    if !has_console_tok && !has_tpl_console { return }
     let f = Facts {}
     let ends = js_delimiters(ts, mut f)
-    let (shadowed_console, _) = ts_scope_masks(ts, true, false)
-    for i in 0..ts.len() {
+    let (shadowed_console, _) = ts_scope_masks(ts, has_console_tok || has_tpl_console, false)
+    let i: u64 = 0
+    while i < ts.len() {
         if mut_log && mut_debug { return }
-        if ts_is_console_ref(ts, i) {
-            let explicit_global = ts_is_explicit_global_console(ts, i)
-            if !explicit_global && i < shadowed_console.len() && shadowed_console[i] { continue }
-            let hi = ts_console_expr_end(ts, ends, i)
-            let nxt = hi + 1
-            let is_del = (i > 0 && tok_kw(ts[i - 1], "delete")) ||
-                (explicit_global && i >= 3 && tok_kw(ts[i - 3], "delete"))
-            let is_decl_head = !explicit_global && i > 0 && tok_non_str_one(ts[i - 1], [
-                "type", "const", "let", "var", "import", "static", "public", "private",
-                "protected", "readonly", "override", "declare", "abstract",
-            ])
-            if !is_decl_head && nxt < ts.len() && ts_is_console_assign_op(ts[nxt]) {
-                mut_log = true
-                mut_debug = true
-                return
+        if tok_ident(ts[i], "import") && (i == 0 || !tok_non_str_one(ts[i - 1], [".", "?."])) &&
+           (i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"])) {
+            let from_idx = ts_find_import_from(ts, i + 1)
+            if from_idx < ts.len() {
+                let end = from_idx + 1
+                if end < ts.len() && ts[end].kind == JTK_STR { end += 1 }
+                if end < ts.len() && tok_punct(ts[end], ";") { end += 1 }
+                i = end
+                continue
             }
-            if nxt + 1 < ts.len() && tok_punct(ts[nxt], ".") && ts[nxt + 1].kind == JTK_IDENT {
-                let prop = ts[nxt + 1].text
-                let after = nxt + 2
-                while after < ts.len() && tok_op(ts[after], "!") { after += 1 }
-                if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) {
-                    if prop == "log" { mut_log = true }
-                    else if prop == "debug" { mut_debug = true }
-                }
-            } else if nxt < ts.len() && tok_punct(ts[nxt], "[") && ends[nxt] < ts.len() {
-                let bclose = ends[nxt]
-                let after = bclose + 1
-                while after < ts.len() && tok_op(ts[after], "!") { after += 1 }
-                if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) {
-                    if bclose == nxt + 2 && ts[nxt + 1].kind == JTK_STR {
-                        if ts[nxt + 1].text == "log" { mut_log = true }
-                        else if ts[nxt + 1].text == "debug" { mut_debug = true }
-                    } else {
-                        mut_log = true
-                        mut_debug = true
-                        return
-                    }
-                }
-            }
+        }
+        if tok_kw(ts[i], "export") && (i == 0 || !tok_non_str_one(ts[i - 1], [".", "?."])) &&
+           i + 2 < ts.len() && tok_kw(ts[i + 1], "type") && tok_punct(ts[i + 2], "{") && ends[i + 2] < ts.len() {
+            i = ends[i + 2] + 1
             continue
         }
-        if ts_is_global_obj_ident(ts[i]) && i + 3 < ts.len() && tok_punct(ts[i + 1], "[") &&
-           ts[i + 2].kind == JTK_STR && ts[i + 2].text == "console" && tok_punct(ts[i + 3], "]") {
-            let is_del = i > 0 && tok_kw(ts[i - 1], "delete")
-            if is_del || (i + 4 < ts.len() && ts_is_console_assign_op(ts[i + 4])) {
-                mut_log = true
-                mut_debug = true
-                return
-            }
-            if i + 5 < ts.len() && tok_punct(ts[i + 4], ".") && ts[i + 5].kind == JTK_IDENT {
-                if i + 6 < ts.len() && ts_is_console_assign_op(ts[i + 6]) {
-                    if ts[i + 5].text == "log" { mut_log = true }
-                    else if ts[i + 5].text == "debug" { mut_debug = true }
-                }
-            } else if i + 4 < ts.len() && tok_punct(ts[i + 4], "[") && ends[i + 4] < ts.len() {
-                let bc = ends[i + 4]
-                if bc + 1 < ts.len() && ts_is_console_assign_op(ts[bc + 1]) {
+        if ts[i].kind == JTK_STR && ts[i].text.contains(r#"${"#) {
+            let st = ts[i].start.to_u64()
+            if st < src.len() && src[st] == '`' && (ts[i].text.contains("console") || ts[i].text.contains("\\u")) {
+                if depth >= 16 {
                     mut_log = true
                     mut_debug = true
                     return
                 }
+                let sh = outer_shadowed || (i < shadowed_console.len() && shadowed_console[i])
+                let raw_tpl: [u8] = ts[i].text
+                let p: u64 = 0
+                while p < raw_tpl.len() {
+                    if mut_log && mut_debug { return }
+                    if raw_tpl[p] == '\\' && p + 1 < raw_tpl.len() { p += 2; continue }
+                    if starts_at(raw_tpl, p, b"${") {
+                        let expr_start = p + 2
+                        let expr_end = js_template_expr_end(raw_tpl, expr_start)
+                        let expr_raw = raw_tpl[expr_start..expr_end]
+                        let (ets, _, _, ok) = lex_js(expr_raw, 1, 65536)
+                        if !ok {
+                            mut_log = true
+                            mut_debug = true
+                            return
+                        }
+                        ts_console_mutated_in_tokens_depth(expr_raw, ets, sh, depth + 1, mut mut_log, mut mut_debug)
+                        p = if expr_end < raw_tpl.len() { expr_end + 1 } else { raw_tpl.len() }
+                        continue
+                    }
+                    p += 1
+                }
             }
+            i += 1
+            continue
+        }
+        if !has_console_tok { i += 1; continue }
+        if ts_is_console_ref(ts, i) {
+            let explicit_global = ts_is_explicit_global_console(ts, i)
+            let is_shadowed = outer_shadowed || (i < shadowed_console.len() && shadowed_console[i])
+            if !explicit_global && is_shadowed { i += 1; continue }
+            let base_lo = if explicit_global { i - 2 } else { i }
+            let is_decl_head = !explicit_global && i > 0 && tok_non_str_one(ts[i - 1], [
+                "type", "const", "let", "var", "import", "static", "public", "private",
+                "protected", "readonly", "override", "declare", "abstract",
+                "module", "namespace", "class", "function", "interface", "enum",
+            ])
+            ts_console_check_member_mutation(ts, ends, base_lo, i, is_decl_head, mut mut_log, mut mut_debug)
+            i += 1
+            continue
+        }
+        if ts_is_global_obj_ident(ts[i]) && i + 3 < ts.len() && tok_punct(ts[i + 1], "[") &&
+           ts[i + 2].kind == JTK_STR && ts[i + 2].text == "console" && tok_punct(ts[i + 3], "]") {
+            ts_console_check_member_mutation(ts, ends, i, i + 3, false, mut mut_log, mut mut_debug)
+            i += 1
             continue
         }
         if i + 3 < ts.len() && ts[i].kind == JTK_IDENT && tok_punct(ts[i + 1], ".") &&
@@ -274,7 +449,8 @@ priv fn ts_console_mutated_in_tokens(ts: [JsTok], mut mut_log: bool, mut mut_deb
                 for m in (i + 4)..arg1_end {
                     if ts_is_console_ref(ts, m) {
                         let explicit_global = ts_is_explicit_global_console(ts, m)
-                        if explicit_global || !(m < shadowed_console.len() && shadowed_console[m]) {
+                        let is_shadowed = outer_shadowed || (m < shadowed_console.len() && shadowed_console[m])
+                        if explicit_global || !is_shadowed {
                             mut_log = true
                             mut_debug = true
                             return
@@ -291,6 +467,7 @@ priv fn ts_console_mutated_in_tokens(ts: [JsTok], mut mut_log: bool, mut mut_deb
                     }
                 }
             }
+            i += 1
             continue
         }
         if (tok_punct(ts[i], "[") || tok_punct(ts[i], "{")) && ends[i] < ts.len() {
@@ -301,7 +478,8 @@ priv fn ts_console_mutated_in_tokens(ts: [JsTok], mut mut_log: bool, mut mut_deb
                     for m in (i + 1)..close {
                         if ts_is_console_ref(ts, m) {
                             let explicit_global = ts_is_explicit_global_console(ts, m)
-                            if explicit_global || !(m < shadowed_console.len() && shadowed_console[m]) {
+                            let is_shadowed = outer_shadowed || (m < shadowed_console.len() && shadowed_console[m])
+                            if explicit_global || !is_shadowed {
                                 mut_log = true
                                 mut_debug = true
                                 return
@@ -311,7 +489,12 @@ priv fn ts_console_mutated_in_tokens(ts: [JsTok], mut mut_log: bool, mut mut_deb
                 }
             }
         }
+        i += 1
     }
+}
+
+priv fn ts_console_mutated_in_tokens(src: [u8], ts: [JsTok], mut mut_log: bool, mut mut_debug: bool) {
+    ts_console_mutated_in_tokens_depth(src, ts, false, 0, mut mut_log, mut mut_debug)
 }
 
 priv fn vue_console_mutated_methods(text: str) -> (bool, bool) {
@@ -349,7 +532,7 @@ priv fn vue_console_mutated_methods(text: str) -> (bool, bool) {
             end += 1
         }
         let (ts, _, _, ok) = lex_js(raw[body_start..end], 1, MAX_TOKENS)
-        if ok { ts_console_mutated_in_tokens(ts, mut mut_log, mut mut_debug) }
+        if ok { ts_console_mutated_in_tokens(raw[body_start..end], ts, mut mut_log, mut mut_debug) }
         vue_advance(raw, mut c, end)
     }
     (mut_log, mut_debug)
@@ -938,7 +1121,7 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
                 module_markers = ts_count_top_level_module_markers(fts)
             }
             if !debug_lines.is_empty() {
-                ts_console_mutated_in_tokens(fts, mut mut_log, mut mut_debug)
+                ts_console_mutated_in_tokens(text, fts, mut mut_log, mut mut_debug)
             }
             ts_skip_console_log(path, text, fts)
         } else {

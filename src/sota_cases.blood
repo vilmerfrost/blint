@@ -3798,6 +3798,295 @@ priv fn stress9_cold_stress9_regressions() -> bool
             ]) else { return false }
         }
     }
+    if !stress9_qa_audit_live_regressions()? { return false }
+    true
+}
+
+priv fn stress9_qa_audit_template_type_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // P0 #1: Value-position template interpolation type assertions with brackets/generics must
+    // never panic on bounds checks and must mark `type_used` cleanly.
+    for used_src in [
+        r#"import type { Amount } from "./lib.js";
+export const fmt = (v: unknown) => `${v as Amount[]}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const fmt = (v: unknown) => `${v as (Amount | null)[]}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const fmt = (v: unknown) => `${v as Record<string, Amount[]>}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const fmt = (v: number[]) => `${v satisfies Amount[]}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const fmt = (v: unknown) => `${v as [Amount, number]}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const fmt = (v: unknown) => `${`${v as Amount[]}`}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const fmt = (v: unknown) => `${v as `id:${Amount}`}`;
+"#,
+        r#"import { Amount } from "./lib.js";
+export const fmt = (Amount: number, v: unknown) => `${v as Amount[]}${Amount}`;
+"#,
+        // P0 #2: Type-position template literal types (`type Label = \`id:${Amount}\``, annotations,
+        // generic arguments, interfaces, nested template literal types) must mark `type_used`.
+        r#"import type { Amount } from "./lib.js";
+export type Label = `id:${Amount}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const label: `id:${Amount}` = "id:1";
+"#,
+        r#"import type { Amount } from "./lib.js";
+export type ByKey = Record<`k_${Amount}`, string>;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const m = new Map<`k_${Amount}`, string>();
+"#,
+        r#"import type { Amount } from "./lib.js";
+export interface I { key: `id:${Amount}`; }
+"#,
+        r#"import type { Amount } from "./lib.js";
+export type Nested = `a:${`b:${Amount}`}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export type Union = `id:${Amount}` | `num:${number}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export const cast = (v: unknown) => v as `id:${Amount}`;
+"#,
+        r#"import type { Amount } from "./lib.js";
+export function f(Amount: number) {
+  type Label = `id:${Amount}`;
+  return [Amount, null as unknown as Label];
+}
+"#,
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/tpl_type.ts", used_src, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/tpl_type.ts", used_src) != used_src { return false }
+    }
+    // Negative control: plain value-position `${Amount}` must NOT mark `import type { Amount }` used.
+    let val_only = r#"import type { Amount } from "./lib.js";
+export const fmt = (Amount: number) => `id:${Amount}`;
+"#
+    let vr = Report {}
+    check_source(ts_cfg, "src/tpl_val_unused.ts", val_only, mut vr)
+    if !contains_rule(vr, "TS_UNUSED_IMPORT") { return false }
+    fix_ts(ts_cfg, "src/tpl_val_unused.ts", val_only) == r#"export const fmt = (Amount: number) => `id:${Amount}`;
+"#
+}
+
+priv fn stress9_qa_audit_console_wrap_alias_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // P0 #3: Parenthesized, cast, aliased, helper-passed, and template-interpolated `console`
+    // mutations must all prevent destructive `console.log`/`console.debug` autofix.
+    for keep in [
+        "let count = 0;\n(console.log) = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\n((console.log)) = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\n(console as any).log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\n((console as any).log) = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\n(<any>console).log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\n(<any>console.log) = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\n(console[\"log\"]) = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\n(console as any)[\"log\"] = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconst c = console;\nc.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconst c = globalThis.console;\nc.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconst c = window.console;\nc.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconst c = (console as any);\nc.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconst c = console as any;\nc.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconst c = (0, console);\nc.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "declare function patch(c: Console): void;\npatch(console);\nconsole.log(\"event\");\n",
+        "declare function patch(tag: string, c: Console): void;\npatch(\"x\", console);\nconsole.log(\"event\");\n",
+        "declare function patch(c: Console): void;\npatch(globalThis.console);\nconsole.log(\"event\");\n",
+        "declare function patch(c: any): void;\npatch(console as any);\nconsole.log(\"event\");\n",
+        r#"let count = 0;
+const s = `${(console.log = () => { count++ })}`;
+console.log("event");
+console.info(count, s);
+"#,
+        r#"declare function patch(c: Console): string;
+const s = `${patch(console)}`;
+console.log("event");
+console.info(s);
+"#,
+        r#"let count = 0;
+const s = `${`${(console.log = () => { count++ })}`}`;
+console.log("event");
+console.info(count, s);
+"#,
+        "let count = 0;\nexport function f(x = console) {\n  x.log = () => { count++ };\n  console.log(\"event\");\n}\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/mut_wrap.ts", keep, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/mut_wrap.ts", keep) != keep { return false }
+    }
+    // Ordinary unmutated `console.log("debug")` files must still autofix cleanly.
+    for (src, exp) in [
+        ("export function f() {\n  console.log(\"debug\");\n  return 1;\n}\n", "export function f() {\n  return 1;\n}\n"),
+        ("export const orig = console.log;\nconsole.log(\"debug\");\n", "export const orig = console.log;\n"),
+        ("export function f() {\n  if (console) {\n    console.log(\"debug\");\n  }\n}\n", "export function f() {\n  if (console) {\n  }\n}\n"),
+        ("export function f(x = console) {\n  console.log(\"debug\");\n}\n", "export function f(x = console) {\n}\n"),
+    ] {
+        if fix_ts(ts_cfg, "src/clean_log.ts", src) != exp { return false }
+    }
+    true
+}
+
+priv fn stress9_qa_audit_ns_shadow_cross_file() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-s9-nsshadow")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let api_old = "export function old() { return 1; }\nexport const keep = 2;\n"
+    let api_new = "export const keep = 2;\n"
+    let shadow_param = "import * as api from \"./api\";\nexport const n = api.keep;\nexport function local(api: { old(): number }) { return api.old(); }\n"
+    let shadow_more = "import * as api from \"./api\";\nexport const n = api.keep;\nexport const arrow = (api: { old(): number }) => api.old();\nexport function constLocal() { const api = { old: () => 1 }; return api.old(); }\nexport function letLocal() { let api = { old: () => 1 }; return api[\"old\"](); }\nexport function varLocal() { if (true) { var api = { old: () => 1 }; } return api.old(); }\nexport function catchLocal(fn: () => void) { try { fn(); } catch (api: any) { return api.old(); } }\n"
+    let unshadowed_bad = "import * as api from \"./api\";\nexport function local(api: { old(): number }) { return api.old(); }\nexport const broken = api.old();\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("api/index.ts", move api_old),
+        ("shadow_param.ts", move shadow_param),
+        ("shadow_more.ts", move shadow_more),
+        ("unshadowed_bad.ts", move unshadowed_bad),
+    ])?
+    let _ = commit_fixture(root)?
+
+    let patch = "--- a/api/index.ts\n+++ b/api/index.ts\n@@ -1,2 +1,1 @@\n-export function old() { return 1; }\n export const keep = 2;\n"
+
+    // 1. Unapplied detached patch (`--diff -`)
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("unshadowed_bad.ts") ||
+           !raw.contains("\"line\":3") || raw.contains("\"line\":2") ||
+           raw.contains("shadow_param.ts") || raw.contains("shadow_more.ts") {
+            return false
+        }
+    }
+
+    // 2. Working-tree edit (`--base HEAD`)
+    std.sys.Fs.write_atomic(tmp.join("api/index.ts")?, api_new)?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--base", "HEAD", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("unshadowed_bad.ts") ||
+           !raw.contains("\"line\":3") || raw.contains("\"line\":2") ||
+           raw.contains("shadow_param.ts") || raw.contains("shadow_more.ts") {
+            return false
+        }
+    }
+
+    // 3. Applied detached patch (`--diff -`)
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("unshadowed_bad.ts") ||
+           !raw.contains("\"line\":3") || raw.contains("\"line\":2") ||
+           raw.contains("shadow_param.ts") || raw.contains("shadow_more.ts") {
+            return false
+        }
+    }
+
+    // 4. Staged edit (`git add` + `--base HEAD`)
+    let _ = git(root, ["add", "api/index.ts"])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--base", "HEAD", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("unshadowed_bad.ts") ||
+           !raw.contains("\"line\":3") || raw.contains("\"line\":2") ||
+           raw.contains("shadow_param.ts") || raw.contains("shadow_more.ts") {
+            return false
+        }
+    }
+
+    // 5. Feature-branch automatic Git review
+    let _ = git(root, ["checkout", "-q", "-b", "feat/drop-old"])?
+    let _ = git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "drop old"])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("unshadowed_bad.ts") ||
+           !raw.contains("\"line\":3") || raw.contains("\"line\":2") ||
+           raw.contains("shadow_param.ts") || raw.contains("shadow_more.ts") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn stress9_qa_audit_live_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    if !stress9_qa_audit_template_type_unit() || !stress9_qa_audit_console_wrap_alias_unit() {
+        return false
+    }
+    if !stress9_qa_audit_ns_shadow_cross_file()? { return false }
+
+    // Live blint check + blint fix + tsc + node parity on all 4 QA Audit repros.
+    let tmp = std.r#test.TempDir.with_prefix("blint-s9-qa")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let r1 = r#"import type { Amount } from "./lib.js";
+export const fmt = (v: unknown) => `${v as Amount[]}`;
+"#
+    let r2 = r#"import type { Amount } from "./lib.js";
+export type Label = `id:${Amount}`;
+"#
+    let r3_paren = "let count = 0;\n(console.log) = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n"
+    let r3_alias = "let count = 0;\nconst c = console;\nc.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n"
+    let r3_tpl = r#"let count = 0;
+const s = `${(console.log = () => { count++ })}`;
+console.log("event");
+console.info(count, typeof s);
+"#
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("lib.ts", "export type Amount = number;\n"),
+        ("r1_bounds.ts", r1.clone()),
+        ("r2_tpl_type.ts", r2.clone()),
+        ("r3_paren.ts", r3_paren.clone()),
+        ("r3_alias.ts", r3_alias.clone()),
+        ("r3_tpl.ts", r3_tpl.clone()),
+    ])?
+    // `blint check --pack ts` must not panic and must report 0 findings on r1_bounds.ts and r2_tpl_type.ts.
+    provide { std.sys.Stdio.Capture } {
+        let rc = run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])?
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if rc != 1 || raw.contains("r1_bounds.ts") || raw.contains("r2_tpl_type.ts") { return false }
+    }
+    // `blint fix --pack ts` must preserve all 5 files unchanged.
+    provide { std.sys.Stdio.Capture } {
+        let _ = run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])?
+    }
+    if (pinned(root, "r1_bounds.ts", 4096) ?? "") != r1 { return false }
+    if (pinned(root, "r2_tpl_type.ts", 4096) ?? "") != r2 { return false }
+    if (pinned(root, "r3_paren.ts", 4096) ?? "") != r3_paren { return false }
+    if (pinned(root, "r3_alias.ts", 4096) ?? "") != r3_alias { return false }
+    if (pinned(root, "r3_tpl.ts", 4096) ?? "") != r3_tpl { return false }
+
+    if has_tsc_on_path() {
+        for mode in ["true", "false"] {
+            let out_dir = "dist_$mode"
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--strict", "--noUnusedLocals", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+                "--target", "ES2022", "--verbatimModuleSyntax", mode.clone(),
+                "--outDir", out_dir.clone(), "lib.ts", "r1_bounds.ts", "r2_tpl_type.ts", "r3_paren.ts", "r3_alias.ts", "r3_tpl.ts",
+            ]) else { return false }
+            let .Some(o1) = run_cmd_stdout(root, "node", ["./$out_dir/r3_paren.js"]) else { return false }
+            let .Some(o2) = run_cmd_stdout(root, "node", ["./$out_dir/r3_alias.js"]) else { return false }
+            let .Some(o3) = run_cmd_stdout(root, "node", ["./$out_dir/r3_tpl.js"]) else { return false }
+            if o1.trim() != "1" || o2.trim() != "1" || o3.trim() != "1 string" { return false }
+        }
+    }
     true
 }
 
@@ -4152,6 +4441,18 @@ test "Cold Stress Test #9 P2: value parameter shadowing does not count as type-p
 }
 test "Cold Stress Test #9: combined live blint fix, tsc, node, and cross-file regressions" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress9_cold_stress9_regressions()? }
+}
+test "Astra QA Audit P0: template interpolation bracket type assertion bounds safety and template literal type refs" {
+    assert stress9_qa_audit_template_type_unit()
+}
+test "Astra QA Audit P0: parenthesized, cast, aliased, and template-interpolated console mutations guard autofix" {
+    assert stress9_qa_audit_console_wrap_alias_unit()
+}
+test "Astra QA Audit P1: shadowed namespace parameter/local suppresses PR_DANGLING_EXPORT_REF across all 5 review modes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress9_qa_audit_ns_shadow_cross_file()? }
+}
+test "Astra QA Audit: live blint check/fix, tsc, and node parity for all 4 regressions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress9_qa_audit_live_regressions()? }
 }
 test "Cold Stress Test #6, #7, #8 & #9: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }

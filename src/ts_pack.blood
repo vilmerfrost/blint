@@ -170,20 +170,21 @@ priv fn collect_raw_js_idents(raw: [u8], mut used: Set<str>) {
 // Collect all JS/TS identifiers referenced inside `${...}` interpolations
 // of backtick template literals (including arbitrarily nested templates).
 // Returns true if a direct `eval(...)` call occurs inside any template expression.
-priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, src: [u8], ts: [JsTok], import_mask: [bool], shadows: Map<str, Vec<(u64, u64)>>, mut used: Set<str>, mut type_used: Set<str>) -> bool {
-    let queue: Vec<(str, u64)> = []
+priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, src: [u8], ts: [JsTok], import_mask: [bool], outer_type_mask: [bool], shadows: Map<str, Vec<(u64, u64)>>, mut used: Set<str>, mut type_used: Set<str>) -> bool {
+    let queue: Vec<(str, u64, bool)> = []
     for idx in 0..ts.len() {
         if idx < import_mask.len() && import_mask[idx] { continue }
         if ts[idx].kind != JTK_STR { continue }
         let st = ts[idx].start.to_u64()
         if st < src.len() && src[st] == '`' && ts[idx].text.contains(r#"${"#) {
-            queue.push((ts[idx].text.clone(), idx))
+            let in_type_tpl = idx < outer_type_mask.len() && outer_type_mask[idx]
+            queue.push((ts[idx].text.clone(), idx, in_type_tpl))
         }
     }
     let has_eval = false
     let has_shadows = !shadows.is_empty()
     while !queue.is_empty() {
-        let (tpl, tok_idx) = queue.pop() ?? ("", 0u64)
+        let (tpl, tok_idx, in_type_tpl) = queue.pop() ?? ("", 0u64, false)
         let raw_tpl: [u8] = tpl
         let p: u64 = 0
         while p < raw_tpl.len() {
@@ -198,19 +199,22 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
                 let (ets, _, _, ok) = lex_js(expr_raw, 1, 65536)
                 let has_eval_ident = false
                 let has_shadowed_ident = false
-                for et in ets {
-                    if et.kind == JTK_IDENT {
-                        if et.text == "eval" { has_eval_ident = true }
-                        if is_ts && has_shadows && ts_is_shadowed_at(shadows, et.text, tok_idx) {
-                            has_shadowed_ident = true
+                if !in_type_tpl {
+                    for et in ets {
+                        if et.kind == JTK_IDENT {
+                            if et.text == "eval" { has_eval_ident = true }
+                            if is_ts && has_shadows && ts_is_shadowed_at(shadows, et.text, tok_idx) {
+                                has_shadowed_ident = true
+                            }
                         }
                     }
                 }
-                let eends: Vec<u64> = if has_eval_ident || has_shadowed_ident {
+                let need_etype_mask = !in_type_tpl && is_ts && (has_shadowed_ident || has_type_imp)
+                let eends: Vec<u64> = if has_eval_ident || need_etype_mask {
                     let ef = Facts {}
                     js_delimiters(ets, mut ef)
                 } else { [] }
-                let etype_mask: Vec<bool> = if is_ts && (has_shadowed_ident || has_type_imp) {
+                let etype_mask: Vec<bool> = if need_etype_mask {
                     let empty_mask = Vec.filled<bool>(ets.len(), false)
                     ts_build_type_mask(is_tsx, ets, eends, empty_mask, empty_mask, empty_mask)
                 } else { [] }
@@ -222,7 +226,7 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
                             if has_eval_ident && ts_direct_eval_call_open(ets, eends, ek).is_some() {
                                 has_eval = true
                             }
-                            let is_type_ref = ek < etype_mask.len() && etype_mask[ek]
+                            let is_type_ref = in_type_tpl || (ek < etype_mask.len() && etype_mask[ek])
                             if is_type_ref {
                                 type_used.insert(et.text.clone())
                             }
@@ -233,14 +237,15 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, has_type_imp: bool, s
                     } else if et.kind == JTK_STR {
                         let est = et.start.to_u64()
                         if est < expr_raw.len() && expr_raw[est] == '`' && et.text.contains(r#"${"#) {
-                            queue.push((et.text.clone(), tok_idx))
+                            let nested_in_type = in_type_tpl || (ek < etype_mask.len() && etype_mask[ek])
+                            queue.push((et.text.clone(), tok_idx, nested_in_type))
                         }
                     }
                 }
                 if !ok {
                     let fb_used = Set.new<str>()
                     collect_raw_js_idents(expr_raw, mut fb_used)
-                    if fb_used.contains("eval") { has_eval = true }
+                    if !in_type_tpl && fb_used.contains("eval") { has_eval = true }
                     for u in fb_used.items_view() {
                         used.insert(u.clone())
                         type_used.insert(u.clone())
@@ -733,7 +738,7 @@ priv fn ts_ns_has_console(ns_exports: Set<str>, qname: str) -> bool {
     false
 }
 
-priv fn ts_ns_export_decl_binds_console(ts: [JsTok], ends: [u64], export_idx: u64) -> bool {
+priv fn ts_ns_export_decl_binds(ts: [JsTok], ends: [u64], export_idx: u64, target: str) -> bool {
     let k = export_idx + 1
     if k >= ts.len() || tok_ident(ts[k], "declare") { return false }
     while k < ts.len() && ts[k].kind == JTK_IDENT && is_one(ts[k].text, ["async", "abstract"]) { k += 1 }
@@ -741,7 +746,7 @@ priv fn ts_ns_export_decl_binds_console(ts: [JsTok], ends: [u64], export_idx: u6
     let kw = ts[k].text
     if is_one(kw, ["const", "let", "var"]) {
         if kw == "const" && k + 1 < ts.len() && tok_ident(ts[k + 1], "enum") {
-            return k + 2 < ts.len() && tok_ident(ts[k + 2], "console")
+            return k + 2 < ts.len() && tok_ident(ts[k + 2], target)
         }
         let p = k + 1
         while p < ts.len() {
@@ -750,7 +755,7 @@ priv fn ts_ns_export_decl_binds_console(ts: [JsTok], ends: [u64], export_idx: u6
                 if ends[p] < ts.len() { p = ends[p] }
                 p += 1
             }
-            if pat_start < p && ts_pattern_binds(ts, ends, pat_start, p, "console") { return true }
+            if pat_start < p && ts_pattern_binds(ts, ends, pat_start, p, target) { return true }
             while p < ts.len() && !tok_non_str_one(ts[p], [",", ";", "}"]) {
                 if ends[p] < ts.len() { p = ends[p] + 1; continue }
                 if p > pat_start && ts[p].line > ts[p - 1].line && !is_next_continuation_tok(ts[p]) &&
@@ -767,24 +772,24 @@ priv fn ts_ns_export_decl_binds_console(ts: [JsTok], ends: [u64], export_idx: u6
     if kw == "function" {
         let p = k + 1
         if p < ts.len() && tok_op(ts[p], "*") { p += 1 }
-        return p < ts.len() && tok_ident(ts[p], "console")
+        return p < ts.len() && tok_ident(ts[p], target)
     }
     if is_one(kw, ["class", "enum"]) {
-        return k + 1 < ts.len() && tok_ident(ts[k + 1], "console")
+        return k + 1 < ts.len() && tok_ident(ts[k + 1], target)
     }
     if is_one(kw, ["namespace", "module"]) {
-        return k + 2 < ts.len() && tok_ident(ts[k + 1], "console") &&
+        return k + 2 < ts.len() && tok_ident(ts[k + 1], target) &&
             (tok_punct(ts[k + 2], "{") || tok_punct(ts[k + 2], "."))
     }
     if kw == "import" {
-        return k + 2 < ts.len() && tok_ident(ts[k + 1], "console") && tok_op(ts[k + 2], "=")
+        return k + 2 < ts.len() && tok_ident(ts[k + 1], target) && tok_op(ts[k + 2], "=")
     }
     false
 }
 
 // Pre-scan non-ambient TypeScript `namespace`/`module` declarations so reopened namespaces
-// inherit any `export`ed runtime `console` binding across declaration-merged blocks in any order.
-priv fn ts_collect_ns_console_exports(ts: [JsTok], ends: [u64]) -> (Map<u64, str>, Set<str>) {
+// inherit any `export`ed runtime `target` binding across declaration-merged blocks in any order.
+priv fn ts_collect_ns_target_exports(ts: [JsTok], ends: [u64], target: str) -> (Map<u64, str>, Set<str>) {
     let ns_braces = Map.new<u64, str>()
     let ns_exports = Set.new<str>()
     let has_ns = for t in ts {
@@ -834,7 +839,7 @@ priv fn ts_collect_ns_console_exports(ts: [JsTok], ends: [u64]) -> (Map<u64, str
             }
         }
         if cur.3 && pdepth == cur.4 && t.text == "export" {
-            if ts_ns_export_decl_binds_console(ts, ends, i) {
+            if ts_ns_export_decl_binds(ts, ends, i, target) {
                 let _ = ns_exports.insert(cur.2.clone())
             }
         }
@@ -1013,25 +1018,26 @@ priv fn ts_class_body_brace(ts: [JsTok], ends: [u64], class_idx: u64) -> Option<
 }
 
 // Compute per-token masks for:
-// 1. positions where identifier `console` is shadowed (params, destructuring, `const`/`let`/`var`,
-//    function/class/namespace declarations, reopened namespace `export`s, or value imports);
+// 1. positions where identifier `target` is shadowed (params, destructuring, `const`/`let`/`var`,
+//    function/class/namespace declarations, reopened namespace `export`s, and optionally value imports);
 // 2. positions where identifier `debugger` is a direct class-body field declaration (never a statement).
-priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> (Vec<bool>, Vec<bool>) {
-    let has_console = false
+priv fn ts_scope_masks_for(ts: [JsTok], target: str, include_imports: bool, need_debugger: bool) -> (Vec<bool>, Vec<bool>) {
+    let need_target = !target.is_empty()
+    let has_target = false
     let has_debugger = false
     for t in ts {
         if t.kind != JTK_IDENT { continue }
-        if need_console && t.text == "console" { has_console = true }
+        if need_target && t.text == target { has_target = true }
         if need_debugger && t.text == "debugger" { has_debugger = true }
-        if (!need_console || has_console) && (!need_debugger || has_debugger) { break }
+        if (!need_target || has_target) && (!need_debugger || has_debugger) { break }
     }
-    if !has_console && !has_debugger { return ([], []) }
+    if !has_target && !has_debugger { return ([], []) }
     let f = Facts {}
     let ends = js_delimiters(ts, mut f)
-    let shadowed = if has_console { Vec.filled<bool>(ts.len(), false) } else { [] }
+    let shadowed = if has_target { Vec.filled<bool>(ts.len(), false) } else { [] }
     let class_field_dbg = if has_debugger { Vec.filled<bool>(ts.len(), false) } else { [] }
-    let (ns_braces, ns_exports) = if has_console {
-        ts_collect_ns_console_exports(ts, ends)
+    let (ns_braces, ns_exports) = if has_target {
+        ts_collect_ns_target_exports(ts, ends, target)
     } else {
         (Map.new<u64, str>(), Set.new<str>())
     }
@@ -1054,7 +1060,7 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
             let is_obj = ts_is_obj_literal_brace(ts, i, cur_blk.in_obj, is_cls, is_fn)
             block_stack.push(TsBlock { open: i, close, in_class: is_cls, in_obj: is_obj, base_pdepth: pdepth })
             if is_fn { fn_stack.push((i, close + 1)) }
-            if has_console && !ns_exports.is_empty() {
+            if has_target && !ns_exports.is_empty() {
                 if ns_braces.get_view(i) is .Some(qname) && ts_ns_has_console(ns_exports, qname) {
                     ts_mark_shadow(mut shadowed, i, close + 1)
                 }
@@ -1079,7 +1085,7 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
                 if is_fn && bstart < ts.len() && tok_punct(ts[bstart], "{") {
                     let _ = fn_braces.insert(bstart)
                 }
-                if has_console && ts_pattern_binds(ts, ends, i + 1, close, "console") {
+                if has_target && ts_pattern_binds(ts, ends, i + 1, close, target) {
                     ts_mark_shadow(mut shadowed, bstart, bend)
                 }
             }
@@ -1095,13 +1101,13 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
             i += 1
             continue
         }
-        // Single unparenthesized arrow parameter: `x => { ... }` or `console => ...`
+        // Single unparenthesized arrow parameter: `x => { ... }` or `target => ...`
         if i + 2 < ts.len() && tok_op(ts[i + 1], "=>") {
             let bs = i + 2
             if tok_punct(ts[bs], "{") && ends[bs] < ts.len() {
                 let _ = fn_braces.insert(bs)
-                if has_console && t.text == "console" { ts_mark_shadow(mut shadowed, bs, ends[bs] + 1) }
-            } else if has_console && t.text == "console" {
+                if has_target && t.text == target { ts_mark_shadow(mut shadowed, bs, ends[bs] + 1) }
+            } else if has_target && t.text == target {
                 ts_mark_shadow(mut shadowed, bs, ts_arrow_expr_end(ts, ends, bs))
             }
             i += 1
@@ -1115,7 +1121,7 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
             continue
         }
         // TypeScript namespace or legacy non-ambient module declaration:
-        // `namespace console { ... }`, `module console { ... }`, `namespace console.sub { ... }`
+        // `namespace <target> { ... }`, `module <target> { ... }`, `namespace <target>.sub { ... }`
         // (excludes ambient `declare namespace/module` and string `module "name"`).
         if !t.escaped && is_one(t.text, ["namespace", "module"]) && !cur_blk.in_obj && !cur_blk.in_class &&
            pdepth == cur_blk.base_pdepth && i + 2 < ts.len() && ts[i + 1].kind == JTK_IDENT &&
@@ -1123,39 +1129,39 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
            (i == 0 || !tok_kw(ts[i - 1], "declare")) &&
            !(i > 1 && tok_ident(ts[i - 1], "export") && tok_kw(ts[i - 2], "declare")) {
             let k = i + 1
-            let binds_console = ts[k].text == "console"
+            let binds_target = ts[k].text == target
             k += 1
             while k + 1 < ts.len() && tok_punct(ts[k], ".") && ts[k + 1].kind == JTK_IDENT { k += 2 }
             if k < ts.len() && tok_punct(ts[k], "{") && ends[k] < ts.len() {
                 let _ = fn_braces.insert(k)
-                if has_console && binds_console { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
+                if has_target && binds_target { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
                 i += 1
                 continue
             }
         }
-        // Class declaration/expression: track body brace & optional `class console`
+        // Class declaration/expression: track body brace & optional `class <target>`
         if t.text == "class" {
             let is_decl = ts_is_decl_head(ts, i, cur_blk, pdepth)
-            let named_console = i + 1 < ts.len() && ts[i + 1].kind == JTK_IDENT && ts[i + 1].text == "console"
+            let named_target = i + 1 < ts.len() && ts[i + 1].kind == JTK_IDENT && ts[i + 1].text == target
             if ts_class_body_brace(ts, ends, i) is .Some(body_open) {
                 let _ = class_braces.insert(body_open)
-                if has_console && named_console {
+                if has_target && named_target {
                     if is_decl { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
                     else { ts_mark_shadow(mut shadowed, body_open, ends[body_open] + 1) }
                 }
-            } else if has_console && named_console && is_decl &&
+            } else if has_target && named_target && is_decl &&
                       !(i + 1 < ts.len() && tok_non_str_one(ts[i + 1], ["(", ":", ",", "}", "=", ";"])) {
                 ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close)
             }
             i += 1
             continue
         }
-        // Function declaration/expression: `function console(...)` or `function* console(...)`
-        if has_console && t.text == "function" {
+        // Function declaration/expression: `function <target>(...)` or `function* <target>(...)`
+        if has_target && t.text == "function" {
             let is_decl = ts_is_decl_head(ts, i, cur_blk, pdepth)
             let k = i + 1
             if k < ts.len() && tok_op(ts[k], "*") { k += 1 }
-            if k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "console" {
+            if k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == target {
                 if is_decl {
                     ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close)
                 } else if ts_fn_expr_span(ts, ends, k) is .Some((ps, bend)) {
@@ -1165,8 +1171,8 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
             i += 1
             continue
         }
-        // Value `import` bindings (`import console from ...`, `import { console }`, `import { "x-y" as console }`, `import * as console`)
-        if has_console && t.text == "import" && (i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"])) {
+        // Value `import` bindings (`import <target> from ...`, `import { <target> }`, `import * as <target>`)
+        if has_target && include_imports && t.text == "import" && (i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"])) {
             let j = i + 1
             let from_idx = ts_find_import_from(ts, j)
             let is_type = false
@@ -1190,7 +1196,7 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
                             }
                             if p < from_idx && ts[p].kind == JTK_STR && p + 2 < from_idx &&
                                tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
-                                if !item_type && ts[p + 2].text == "console" { binds = true }
+                                if !item_type && ts[p + 2].text == target { binds = true }
                                 p += 3
                             } else if p < from_idx && ts[p].kind == JTK_IDENT {
                                 let local = ts[p].text
@@ -1198,15 +1204,15 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
                                     local = ts[p + 2].text
                                     p += 3
                                 } else { p += 1 }
-                                if !item_type && local == "console" { binds = true }
+                                if !item_type && local == target { binds = true }
                             } else { p += 1 }
                         }
                         if p < from_idx { p += 1 }
                     } else if tok_op(ts[p], "*") && p + 2 < from_idx && tok_ident(ts[p + 1], "as") && ts[p + 2].kind == JTK_IDENT {
-                        if ts[p + 2].text == "console" { binds = true }
+                        if ts[p + 2].text == target { binds = true }
                         p += 3
                     } else if ts[p].kind == JTK_IDENT {
-                        if ts[p].text == "console" { binds = true }
+                        if ts[p].text == target { binds = true }
                         p += 1
                     } else { p += 1 }
                 }
@@ -1216,7 +1222,7 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
             continue
         }
         // Variable declarations: `const`, `let`, `var`
-        if has_console && !t.escaped && is_one(t.text, ["const", "let", "var"]) &&
+        if has_target && !t.escaped && is_one(t.text, ["const", "let", "var"]) &&
            !((cur_blk.in_obj || cur_blk.in_class) && pdepth == cur_blk.base_pdepth) {
             let is_var = t.text == "var"
             let in_for = !for_stack.is_empty() && i > for_stack[for_stack.len() - 1].0 &&
@@ -1229,7 +1235,7 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
                     if ends[p] < ts.len() { p = ends[p] }
                     p += 1
                 }
-                if pat_start < p && ts_pattern_binds(ts, ends, pat_start, p, "console") {
+                if pat_start < p && ts_pattern_binds(ts, ends, pat_start, p, target) {
                     if is_var { ts_mark_shadow(mut shadowed, cur_fn.0, cur_fn.1) }
                     else if in_for {
                         let fs = for_stack[for_stack.len() - 1]
@@ -1252,6 +1258,14 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
         i += 1
     }
     (move shadowed, move class_field_dbg)
+}
+
+priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> (Vec<bool>, Vec<bool>) {
+    ts_scope_masks_for(ts, if need_console { "console" } else { "" }, true, need_debugger)
+}
+
+priv fn ts_ident_shadow_mask(ts: [JsTok], target: str) -> Vec<bool> {
+    ts_scope_masks_for(ts, target, false, false).0
 }
 
 priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], ts: [JsTok], comments: [JsComment], mut out: Report) {
@@ -1610,7 +1624,7 @@ priv fn ts_generic_end(ts: [JsTok], ends: [u64], open: u64, is_tsx: bool) -> u64
     let k = open + 1
     while k < n && angle_d > 0 {
         let tk = ts[k]
-        if tok_non_str_one(tk, ["(", "[", "{"]) && ends[k] < n {
+        if tok_non_str_one(tk, ["(", "[", "{"]) && k < ends.len() && ends[k] < n {
             k = ends[k] + 1
             continue
         }
@@ -1662,7 +1676,7 @@ priv fn ts_mark_type_expr(ts: [JsTok], ends: [u64], start: u64, is_return_type: 
     let fn_type_arrow_ok = start < n && (tok_punct(ts[start], "(") || tok_ident(ts[start], "new") || tok_op(ts[start], "<"))
     while k < n {
         let tk = ts[k]
-        if tok_non_str_one(tk, ["(", "[", "{"]) && ends[k] < n {
+        if tok_non_str_one(tk, ["(", "[", "{"]) && k < ends.len() && ends[k] < n {
             if angle_d == 0 && tok_punct(tk, "{") && k > start &&
                !tok_non_str_one(ts[k - 1], ["|", "&", "=>", "?", ":", "extends", "readonly", "keyof", "(", "[", "<", ","]) {
                 break
@@ -1751,7 +1765,7 @@ priv fn ts_colon_is_type_annotation(ts: [JsTok], ends: [u64], i: u64, in_obj_top
         // Distinguish `ok ? (x): User => x : null` from `ok ? f() : name`.
         let p = i + 1
         while p < ts.len() {
-            if tok_non_str_one(ts[p], ["(", "[", "{"]) && ends[p] < ts.len() { p = ends[p] + 1; continue }
+            if tok_non_str_one(ts[p], ["(", "[", "{"]) && p < ends.len() && ends[p] < ts.len() { p = ends[p] + 1; continue }
             if tok_op(ts[p], "=>") { return true }
             if tok_non_str_one(ts[p], [";", ":", "}", ")", "]"]) { return false }
             p += 1
@@ -1772,7 +1786,7 @@ priv fn ts_build_type_mask(is_tsx: bool, ts: [JsTok], ends: [u64], import_mask: 
         if !after_dot && tok_kw(t, "export") {
             let k = i + 1
             if k < n && tok_kw(ts[k], "type") { k += 1 }
-            if k < n && tok_punct(ts[k], "{") && ends[k] < n {
+            if k < n && tok_punct(ts[k], "{") && k < ends.len() && ends[k] < n {
                 let close = ends[k]
                 let is_reexport = close + 1 < n && tok_kw(ts[close + 1], "from")
                 if !is_reexport {
@@ -1817,7 +1831,7 @@ priv fn ts_build_type_mask(is_tsx: bool, ts: [JsTok], ends: [u64], import_mask: 
                 type_mask[k] = true
                 k += 1
             }
-            if k < n && tok_punct(ts[k], "{") && ends[k] < n {
+            if k < n && tok_punct(ts[k], "{") && k < ends.len() && ends[k] < n {
                 for m in k..ends[k] + 1 { type_mask[m] = true }
                 i = ends[k] + 1
                 continue
@@ -1941,8 +1955,8 @@ priv fn ts_pop_blocks(i: u64, mut block_stack: Vec<TsBlock>) {
 //   ternaries (`ok ? name : other`), destructuring `{ prop: name }`, and type annotations (`x: Name`)
 // - Excludes parameter declarations and value-parameter-shadowed function/arrow/catch bodies
 //   (value parameters never shadow TypeScript type imports or type positions)
-// Returns `(has_direct_eval, shadows)`.
-priv fn ts_collect_import_uses(is_ts: bool, is_tsx: bool, has_type_imp: bool, ts: [JsTok], ends: [u64], import_mask: [bool], val_imp_names: Set<str>, mut used: Set<str>, mut type_used: Set<str>) -> (bool, Map<str, Vec<(u64, u64)>>) {
+// Returns `(has_direct_eval, shadows, type_mask)`.
+priv fn ts_collect_import_uses(is_ts: bool, is_tsx: bool, has_type_imp: bool, ts: [JsTok], ends: [u64], import_mask: [bool], val_imp_names: Set<str>, mut used: Set<str>, mut type_used: Set<str>) -> (bool, Map<str, Vec<(u64, u64)>>, Vec<bool>) {
     let decl_mask = Vec.filled<bool>(ts.len(), false)
     let obj_key_mask = Vec.filled<bool>(ts.len(), false)
     let in_obj_top = Vec.filled<bool>(ts.len(), false)
@@ -2033,7 +2047,7 @@ priv fn ts_collect_import_uses(is_ts: bool, is_tsx: bool, has_type_imp: bool, ts
         }
         used.insert(ts[idx].text.clone())
     }
-    (has_direct_eval, move shadows)
+    (has_direct_eval, move shadows, move type_mask)
 }
 
 priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], ts: [JsTok], comments: [JsComment], vue_template: str, extra_used: Set<str>, mut out: Report) {
@@ -2110,8 +2124,8 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
     let ends = js_delimiters(ts, mut f)
     let used = Set.new<str>()
     let type_used = Set.new<str>()
-    let (has_eval_tok, shadows) = ts_collect_import_uses(is_ts, jsx, has_type_imp, ts, ends, import_mask, val_imp_names, mut used, mut type_used)
-    let has_eval_tpl = collect_template_idents(is_ts, jsx, has_type_imp, src, ts, import_mask, shadows, mut used, mut type_used)
+    let (has_eval_tok, shadows, type_mask) = ts_collect_import_uses(is_ts, jsx, has_type_imp, ts, ends, import_mask, val_imp_names, mut used, mut type_used)
+    let has_eval_tpl = collect_template_idents(is_ts, jsx, has_type_imp, src, ts, import_mask, type_mask, shadows, mut used, mut type_used)
     let has_direct_eval = has_eval_tok || has_eval_tpl
     let jsdoc_used = Set.new<str>()
     collect_jsdoc_type_idents(src, comments, mut jsdoc_used)
@@ -2191,7 +2205,7 @@ priv fn ts_collect_script_idents(src: [u8], start_line: u32, mut used: Set<str>)
         if !import_mask[idx] && ts[idx].kind == JTK_IDENT { used.insert(ts[idx].text.clone()) }
     }
     let unused_type_set = Set.new<str>()
-    let _ = collect_template_idents(false, false, false, src, ts, import_mask, Map.new(), mut used, mut unused_type_set)
+    let _ = collect_template_idents(false, false, false, src, ts, import_mask, [], Map.new(), mut used, mut unused_type_set)
     collect_jsdoc_type_idents(src, comments, mut used)
 }
 

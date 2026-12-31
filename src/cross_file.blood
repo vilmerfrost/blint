@@ -631,9 +631,14 @@ priv fn js_import_matches_file(importer_path: str, specifier: str, target_source
 
 priv fn scan_js_ns_member_access(cfg: Config, target_path: str, ts: [JsTok], ns_bindings: Set<str>, rem: RemovedExport, mut seen_lines: Set<u64>, mut out: Report) {
     if ns_bindings.is_empty() { return }
+    let shadow_masks = Map.new<str, Vec<bool>>()
+    for ns in ns_bindings.items_view() {
+        shadow_masks.insert(ns.clone(), ts_ident_shadow_mask(ts, ns))
+    }
     for k in 0..ts.len() {
         if ts[k].kind != JTK_IDENT || !ns_bindings.contains(ts[k].text) { continue }
         if k > 0 && tok_non_str_one(ts[k - 1], [".", "?."]) { continue }
+        if shadow_masks.get_view(ts[k].text) is .Some(sm) && k < sm.len() && sm[k] { continue }
         if k + 2 < ts.len() && tok_non_str_one(ts[k + 1], [".", "?."]) &&
            ts[k + 2].kind == JTK_IDENT && ts[k + 2].text == rem.symbol {
             let iline = ts[k + 2].line.to_u64()
