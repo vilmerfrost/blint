@@ -571,32 +571,266 @@ priv fn target_is_mutated_or_reassigned(ts: [JsTok], ends: [u64], start_idx: u64
     false
 }
 
-priv fn track_py_local_alias(ts: [JsTok], ends: [u64], k: u64, module_vars: Set<str>,
-                             module_group: Map<str, u64>, mut local_alias: Map<str, str>) {
-    let w = ts[k].text
-    if is_one(w, ["if", "for", "while", "def", "class", "from", "import", "return", "with", "try",
-                  "except", "elif", "else", "pass", "del", "raise", "assert", "global", "nonlocal",
-                  "async", "await", "yield"]) {
+priv struct PyAssignPair {
+    lhs: str,
+    lhs_idx: u64,
+    rhs_start: u64,
+    rhs_end: u64,
+}
+
+priv fn py_split_top_commas(ts: [JsTok], ends: [u64], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let items: Vec<(u64, u64)> = []
+    let seg = start
+    let k = start
+    while k < end {
+        if token_at(ts, k, ",") {
+            if seg < k { items.push((seg, k)) }
+            seg = k + 1
+        } else if ends[k] < end {
+            k = ends[k]
+        }
+        k += 1
+    }
+    if seg < end { items.push((seg, end)) }
+    items
+}
+
+priv fn py_collect_lhs_idents(ts: [JsTok], ends: [u64], la: u64, lb: u64, mut pairs: Vec<PyAssignPair>) {
+    let a = la
+    let b = lb
+    if a >= b { return }
+    if ts[a].kind == JTK_IDENT && a + 1 < b && token_at(ts, a + 1, ":") { b = a + 1 }
+    if token_at(ts, a, "*") { a += 1 }
+    if a >= b { return }
+    if (token_at(ts, a, "(") || token_at(ts, a, "[")) && ends[a] + 1 == b {
+        for (ia, ib) in py_split_top_commas(ts, ends, a + 1, b - 1) {
+            py_collect_lhs_idents(ts, ends, ia, ib, mut pairs)
+        }
         return
     }
-    let eq = k + 1
-    if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, ts.len()) }
-    if eq + 1 >= ts.len() || !token_at(ts, eq, "=") { return }
-    let rhs_end = eq + 1
-    while rhs_end < ts.len() && !token_at(ts, rhs_end, ";") {
-        if ends[rhs_end] < ts.len() { rhs_end = ends[rhs_end] }
-        rhs_end += 1
-    }
-    if assign_rhs_target(ts, ends, eq + 1, rhs_end, true, module_vars) is .Some(rhs_key) {
-        if rhs_key == w { return }
-        let root = local_alias.get(rhs_key) ?? rhs_key.clone()
-        if root.starts_with("@attr:") || module_vars.contains(root) || module_group.contains(root) {
-            local_alias.insert(w.clone(), move root)
-        } else {
-            let _ = local_alias.remove(w)
+    if has_top_level_tok(ts, ends, a, b, ",") {
+        for (ia, ib) in py_split_top_commas(ts, ends, a, b) {
+            py_collect_lhs_idents(ts, ends, ia, ib, mut pairs)
         }
+        return
+    }
+    if a + 1 == b && ts[a].kind == JTK_IDENT {
+        pairs.push(PyAssignPair { lhs: ts[a].text.clone(), lhs_idx: a, rhs_start: 0, rhs_end: 0 })
+    }
+}
+
+priv fn py_match_lhs_rhs(ts: [JsTok], ends: [u64], la: u64, lb: u64, ra: u64, rb: u64, mut pairs: Vec<PyAssignPair>) {
+    let a = la
+    let b = lb
+    if a >= b { return }
+    if ts[a].kind == JTK_IDENT && a + 1 < b && token_at(ts, a + 1, ":") { b = a + 1 }
+    while a + 2 <= b && token_at(ts, a, "(") && ends[a] + 1 == b && !has_top_level_tok(ts, ends, a + 1, b - 1, ",") {
+        a += 1
+        b -= 1
+    }
+    if a >= b { return }
+    if a + 1 == b && ts[a].kind == JTK_IDENT {
+        pairs.push(PyAssignPair { lhs: ts[a].text.clone(), lhs_idx: a, rhs_start: ra, rhs_end: rb })
+        return
+    }
+    let lhs_items: Vec<(u64, u64)> = if (token_at(ts, a, "(") || token_at(ts, a, "[")) && ends[a] + 1 == b {
+        py_split_top_commas(ts, ends, a + 1, b - 1)
+    } else if has_top_level_tok(ts, ends, a, b, ",") {
+        py_split_top_commas(ts, ends, a, b)
     } else {
-        let _ = local_alias.remove(w)
+        return
+    }
+    if lhs_items.is_empty() { return }
+    let rhs_items: Vec<(u64, u64)> = if ra >= rb {
+        []
+    } else if token_at(ts, ra, "(") && ends[ra] + 1 == rb && has_top_level_tok(ts, ends, ra + 1, rb - 1, ",") {
+        py_split_top_commas(ts, ends, ra + 1, rb - 1)
+    } else if token_at(ts, ra, "[") && ends[ra] + 1 == rb {
+        py_split_top_commas(ts, ends, ra + 1, rb - 1)
+    } else if has_top_level_tok(ts, ends, ra, rb, ",") {
+        py_split_top_commas(ts, ends, ra, rb)
+    } else {
+        []
+    }
+    let can_pair = rhs_items.len() == lhs_items.len()
+    if can_pair {
+        for (ia, _) in lhs_items { if token_at(ts, ia, "*") { can_pair = false; break } }
+    }
+    if can_pair {
+        for (ja, _) in rhs_items { if token_at(ts, ja, "*") { can_pair = false; break } }
+    }
+    if !can_pair {
+        py_collect_lhs_idents(ts, ends, a, b, mut pairs)
+        return
+    }
+    for idx in 0..lhs_items.len() {
+        py_match_lhs_rhs(ts, ends, lhs_items[idx].0, lhs_items[idx].1, rhs_items[idx].0, rhs_items[idx].1, mut pairs)
+    }
+}
+
+priv fn parse_py_assign_stmt(ts: [JsTok], ends: [u64], start: u64, limit: u64) -> Option<(Vec<PyAssignPair>, u64)> {
+    if start >= limit { return .None }
+    if ts[start].kind == JTK_IDENT && is_one(ts[start].text, [
+        "if", "for", "while", "def", "class", "from", "import", "return", "with", "try",
+        "except", "elif", "else", "pass", "del", "raise", "assert", "global", "nonlocal",
+        "async", "await", "yield"
+    ]) {
+        return .None
+    }
+    if ts[start].kind != JTK_IDENT && !token_at(ts, start, "(") && !token_at(ts, start, "[") { return .None }
+    let eqs: Vec<u64> = []
+    let k = start
+    while k < limit && !token_at(ts, k, ";") && !token_at(ts, k, "{") && !token_at(ts, k, "}") {
+        if token_at(ts, k, "=") {
+            eqs.push(k)
+        } else if ends[k] < limit {
+            k = ends[k]
+        }
+        k += 1
+    }
+    if eqs.is_empty() { return .None }
+    let rhs_start = eqs[eqs.len() - 1] + 1
+    let rhs_end = k
+    if rhs_start >= rhs_end { return .None }
+    let pairs: Vec<PyAssignPair> = []
+    for seg_i in 0..eqs.len() {
+        let seg_a = if seg_i == 0 { start } else { eqs[seg_i - 1] + 1 }
+        let seg_b = eqs[seg_i]
+        py_match_lhs_rhs(ts, ends, seg_a, seg_b, rhs_start, rhs_end, mut pairs)
+    }
+    if pairs.is_empty() { return .None }
+    .Some((move pairs, k))
+}
+
+priv fn py_bare_ident_rhs(ts: [JsTok], ends: [u64], start: u64, end: u64) -> Option<str> {
+    if start >= end { return .None }
+    let a = start
+    let b = end
+    while a + 2 <= b && token_at(ts, a, "(") && ends[a] + 1 == b {
+        a += 1
+        b -= 1
+    }
+    if a + 1 == b && ts[a].kind == JTK_IDENT { return .Some(ts[a].text.clone()) }
+    .None
+}
+
+priv fn resolve_py_mod_name(name: str, known: Set<str>, local_mod: Map<str, str>, mod_mod: Map<str, str>, in_local: bool) -> Option<str> {
+    if in_local {
+        if (try local_mod.get(name)) is .Ok(v) {
+            if v == "@none" { return .None }
+            return .Some(v.clone())
+        }
+    }
+    if (try mod_mod.get(name)) is .Ok(v) {
+        if v == "@none" { return .None }
+        return .Some(v.clone())
+    }
+    if known.contains("@mod:$name") { return .Some(name.clone()) }
+    .None
+}
+
+priv fn resolve_py_val_alias(name: str, local_val: Map<str, str>, mod_val: Map<str, str>, in_local: bool) -> Option<str> {
+    if in_local {
+        if (try local_val.get(name)) is .Ok(v) {
+            if v == "@none" { return .None }
+            return .Some(v.clone())
+        }
+    }
+    if (try mod_val.get(name)) is .Ok(v) {
+        if v == "@none" { return .None }
+        return .Some(v.clone())
+    }
+    .None
+}
+
+priv fn assign_rhs_target_py(ts: [JsTok], ends: [u64], start: u64, end: u64, known: Set<str>,
+                             local_mod: Map<str, str>, mod_mod: Map<str, str>, in_local: bool) -> Option<str> {
+    if start >= end { return .None }
+    let a = start
+    let b = end
+    while a + 2 <= b && token_at(ts, a, "(") && ends[a] + 1 == b {
+        a += 1
+        b -= 1
+    }
+    if a + 1 == b && ts[a].kind == JTK_IDENT { return .Some(ts[a].text.clone()) }
+    if a + 3 == b && ts[a].kind == JTK_IDENT && token_at(ts, a + 1, ".") && ts[a + 2].kind == JTK_IDENT {
+        let m = ts[a].text
+        let c = ts[a + 2].text
+        if !is_one(m, ["self", "cls"]) && is_upper_snake_const(c) {
+            if resolve_py_mod_name(m, known, local_mod, mod_mod, in_local) is .Some(canon_mod) {
+                return .Some("@attr:$canon_mod.$c")
+            }
+        }
+    }
+    .None
+}
+
+priv fn invalidate_py_target(target: str, mut module_vars: Set<str>, module_group: Map<str, u64>, mod_val: Map<str, str>) {
+    invalidate_known_group(target, mut module_vars, module_group)
+    let drop: Vec<str> = []
+    for (name, v) in mod_val.entries() {
+        if v == target { drop.push(name.clone()) }
+    }
+    for name in drop { invalidate_known_group(name, mut module_vars, module_group) }
+}
+
+priv fn track_py_file_aliases(ts: [JsTok], ends: [u64], k: u64, in_local: bool, module_vars: Set<str>,
+                              module_group: Map<str, u64>,
+                              mut mod_val: Map<str, str>, mut mod_mod: Map<str, str>,
+                              mut local_val: Map<str, str>, mut local_mod: Map<str, str>) {
+    let .Some((pairs, _)) = parse_py_assign_stmt(ts, ends, k, ts.len()) else { return }
+    for pair in pairs {
+        let lhs = pair.lhs.clone()
+        if pair.rhs_start < pair.rhs_end {
+            if py_bare_ident_rhs(ts, ends, pair.rhs_start, pair.rhs_end) is .Some(rhs_ident) {
+                if resolve_py_mod_name(rhs_ident, module_vars, local_mod, mod_mod, in_local) is .Some(canon_mod) {
+                    if rhs_ident != lhs {
+                        if in_local {
+                            local_mod.insert(lhs.clone(), move canon_mod)
+                            local_val.insert(move lhs, "@none")
+                        } else {
+                            mod_mod.insert(lhs.clone(), move canon_mod)
+                            let _ = mod_val.remove(lhs)
+                        }
+                    }
+                    continue
+                }
+            }
+            if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, module_vars, local_mod, mod_mod, in_local) is .Some(rhs_key) {
+                if rhs_key == lhs { continue }
+                let root = if rhs_key.starts_with("@attr:") {
+                    rhs_key
+                } else {
+                    resolve_py_val_alias(rhs_key, local_val, mod_val, in_local) ?? rhs_key
+                }
+                if root.starts_with("@attr:") || module_vars.contains(root) || module_group.contains(root) {
+                    if in_local {
+                        local_val.insert(lhs.clone(), move root)
+                        local_mod.insert(move lhs, "@none")
+                    } else {
+                        mod_val.insert(lhs.clone(), move root)
+                        let _ = mod_mod.remove(lhs)
+                    }
+                    continue
+                }
+            }
+        }
+        // Rebound to a non-alias expression: unlink from any previous alias target or module alias.
+        if in_local {
+            local_val.insert(lhs.clone(), "@none")
+            local_mod.insert(move lhs, "@none")
+        } else {
+            let _ = mod_val.remove(lhs)
+            let _ = mod_mod.remove(lhs)
+        }
+    }
+}
+
+priv fn merge_branch_alias_map(mut parent: Map<str, str>, child: Map<str, str>) {
+    for (k, v) in child.entries() {
+        if v != "@none" && !parent.contains(k) {
+            parent.insert(k.clone(), v.clone())
+        }
     }
 }
 
@@ -608,27 +842,64 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
                                  mut module_vars: Set<str>,
                                  mut class_vars: Map<u64, Set<str>>) {
     if module_vars.is_empty() && class_vars.is_empty() { return }
-    let local_alias = Map.new<str, str>()
+    let mod_val = Map.new<str, str>()
+    let mod_mod = Map.new<str, str>()
+    let local_val = Map.new<str, str>()
+    let local_mod = Map.new<str, str>()
+    let val_stack: Vec<Map<str, str>> = []
+    let mod_stack: Vec<Map<str, str>> = []
     let pdepth: u64 = 0
     let depth: u64 = 0
     for k in 0..ts.len() {
-        if token_at(ts, k, "{") { depth += 1; continue }
+        if token_at(ts, k, "{") {
+            if py && depth > 0 {
+                val_stack.push(local_val.clone())
+                mod_stack.push(local_mod.clone())
+            }
+            depth += 1
+            continue
+        }
         if token_at(ts, k, "}") {
             if depth > 0 { depth -= 1 }
-            if py && !local_alias.is_empty() {
+            if py {
                 let clear_local = depth == 0 || match enclosing_class_span(spans, k) {
                     .Some(sp) => depth <= sp.body_depth,
                     .None => false,
                 }
-                if clear_local { local_alias.clear() }
+                if clear_local {
+                    local_val.clear()
+                    local_mod.clear()
+                    val_stack.clear()
+                    mod_stack.clear()
+                } else if !val_stack.is_empty() {
+                    let prev_v = val_stack.pop() ?? Map.new<str, str>()
+                    let prev_m = mod_stack.pop() ?? Map.new<str, str>()
+                    merge_branch_alias_map(mut prev_v, local_val)
+                    merge_branch_alias_map(mut prev_m, local_mod)
+                    local_val = move prev_v
+                    local_mod = move prev_m
+                }
             }
             continue
+        }
+        let inner_cls: Option<ClassSpan> = if py { enclosing_class_span(spans, k) } else { .None }
+        let in_direct_class_body = match inner_cls {
+            .Some(sp) => depth == sp.body_depth,
+            .None => false,
+        }
+        let at_stmt = k == 0 || token_at(ts, k - 1, ";") || token_at(ts, k - 1, "{") ||
+            token_at(ts, k - 1, "}") || (!py && ts[k - 1].line < ts[k].line)
+        // Track Python aliases (`a = b = br.SIZES`, `a, = (br.SIZES,)`, `other = br`, and rebind unlinking)
+        // at both module scope and local scope (including targets starting with `(` or `[`).
+        if py && pdepth == 0 && at_stmt && !in_direct_class_body &&
+           (ts[k].kind == JTK_IDENT || token_at(ts, k, "(") || token_at(ts, k, "[")) {
+            track_py_file_aliases(ts, ends, k, depth > 0, module_vars, module_group,
+                                  mut mod_val, mut mod_mod, mut local_val, mut local_mod)
         }
         if token_at(ts, k, "(") || token_at(ts, k, "[") { pdepth += 1; continue }
         if token_at(ts, k, ")") || token_at(ts, k, "]") { if pdepth > 0 { pdepth -= 1 }; continue }
         if ts[k].kind != JTK_IDENT { continue }
         let w = ts[k].text
-        let inner_cls: Option<ClassSpan> = if py { enclosing_class_span(spans, k) } else { .None }
         if (py && w == "del") || (!py && w == "delete") {
             let p = k + 1
             while p < ts.len() && !token_at(ts, p, ";") && (py || ts[p].line == ts[k].line) {
@@ -640,20 +911,31 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
                             if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, attr, mut class_vars) }
                         } else {
                             drop_named_class_var(owner, attr, spans, mut class_vars)
-                            if module_vars.contains("@mod:$owner") {
-                                invalidate_known_group("@attr:$owner.$attr", mut module_vars, module_group)
+                            if resolve_py_mod_name(owner, module_vars, local_mod, mod_mod, depth > 0) is .Some(canon_mod) {
+                                invalidate_py_target("@attr:$canon_mod.$attr", mut module_vars, module_group, mod_val)
                             }
                         }
                     } else {
                         let is_sub_del = py && p + 1 < ts.len() && token_at(ts, p + 1, "[")
                         if is_sub_del {
-                            invalidate_known_group(ts[p].text, mut module_vars, module_group)
-                            if (try local_alias.get(ts[p].text)) is .Ok(target) {
-                                invalidate_known_group(target, mut module_vars, module_group)
+                            let local_shadow = depth > 0 && match try local_val.get(ts[p].text) {
+                                .Ok(v) => v == "@none",
+                                .Err(_) => false,
+                            }
+                            if resolve_py_val_alias(ts[p].text, local_val, mod_val, depth > 0) is .Some(target) {
+                                invalidate_py_target(target, mut module_vars, module_group, mod_val)
+                            } else if !local_shadow {
+                                invalidate_py_target(ts[p].text, mut module_vars, module_group, mod_val)
                             }
                         } else {
                             let _ = module_vars.remove(ts[p].text)
-                            let _ = local_alias.remove(ts[p].text)
+                            if depth > 0 {
+                                local_val.insert(ts[p].text.clone(), "@none")
+                                local_mod.insert(ts[p].text.clone(), "@none")
+                            } else {
+                                let _ = mod_val.remove(ts[p].text)
+                                let _ = mod_mod.remove(ts[p].text)
+                            }
                         }
                         let _ = module_vars.remove("@mod:${ts[p].text}")
                         if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, ts[p].text, mut class_vars) }
@@ -665,13 +947,7 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
             continue
         }
         if k > 0 && (token_at(ts, k - 1, ".") || token_at(ts, k - 1, "?.")) { continue }
-        let at_stmt = k == 0 || token_at(ts, k - 1, ";") || token_at(ts, k - 1, "{") ||
-            token_at(ts, k - 1, "}") || (!py && ts[k - 1].line < ts[k].line)
-        // Track local Python aliases (`a = br.SIZES`, `b = a`, `a = CONST`) inside functions/methods.
-        if py && depth > 0 && pdepth == 0 && at_stmt {
-            track_py_local_alias(ts, ends, k, module_vars, module_group, mut local_alias)
-        }
-        // Shape A: Python `self.ATTR` / `cls.ATTR` / `ClassName.ATTR` / `imported_mod.CONST` mutation or reassignment.
+        // Shape A: Python `self.ATTR` / `cls.ATTR` / `ClassName.ATTR` / `imported_mod.CONST` (or module alias) mutation.
         if py && k + 2 < ts.len() && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT {
             let attr = ts[k + 2].text
             if target_is_mutated_or_reassigned(ts, ends, k, k + 3, true, pdepth, at_stmt, false) {
@@ -679,28 +955,28 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
                     if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, attr, mut class_vars) }
                 } else {
                     drop_named_class_var(w, attr, spans, mut class_vars)
-                    if module_vars.contains("@mod:$w") {
-                        invalidate_known_group("@attr:$w.$attr", mut module_vars, module_group)
+                    if resolve_py_mod_name(w, module_vars, local_mod, mod_mod, depth > 0) is .Some(canon_mod) {
+                        invalidate_py_target("@attr:$canon_mod.$attr", mut module_vars, module_group, mod_val)
                     }
                 }
             }
         }
         // Shape B: Bare identifier mutation or reassignment.
-        let in_direct_class_body = match inner_cls {
-            .Some(sp) => depth == sp.body_depth,
-            .None => false,
-        }
         let is_mod_def = match try module_def_idx.get(w) {
             .Ok(idx) => idx == k,
             .Err(_) => false,
         }
         let mutated_in_place = target_is_mutated_in_place(ts, ends, k, k + 1, py, at_stmt)
+        let local_shadow_none = py && depth > 0 && match try local_val.get(w) {
+            .Ok(v) => v == "@none",
+            .Err(_) => false,
+        }
         if py && mutated_in_place {
-            if (try local_alias.get(w)) is .Ok(target) {
-                invalidate_known_group(target, mut module_vars, module_group)
+            if resolve_py_val_alias(w, local_val, mod_val, depth > 0) is .Some(target) {
+                invalidate_py_target(target, mut module_vars, module_group, mod_val)
             }
         }
-        if (module_vars.contains(w) || module_group.contains(w) || module_vars.contains("@mod:$w")) &&
+        if !local_shadow_none && (module_vars.contains(w) || module_group.contains(w) || module_vars.contains("@mod:$w")) &&
            (mutated_in_place || target_is_mutated_or_reassigned(ts, ends, k, k + 1, py, pdepth, at_stmt, is_mod_def)) {
             // A Python class-body attribute assignment (`CASES = []` directly inside `class C:`)
             // defines C.CASES rather than reassigning module-level CASES, unless it's a method mutation.
@@ -708,7 +984,7 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
                 pdepth == 0 && is_plain_assign_after(ts, ends, k + 1, at_stmt)
             if !is_only_class_assign {
                 if mutated_in_place {
-                    invalidate_known_group(w, mut module_vars, module_group)
+                    invalidate_py_target(w, mut module_vars, module_group, mod_val)
                 } else {
                     let _ = module_vars.remove(w)
                 }
@@ -755,7 +1031,7 @@ priv fn collect_file_nonempty(ts: [JsTok], ends: [u64], py: bool) -> FileNonempt
             i += 1
             continue
         }
-        if t.kind != JTK_IDENT { i += 1; continue }
+        if t.kind != JTK_IDENT && !(py && (token_at(ts, i, "(") || token_at(ts, i, "["))) { i += 1; continue }
         let at_class_parent = depth == 0 || (!class_stack.is_empty() && depth == class_stack[class_stack.len() - 1].1)
         if py && t.text == "class" && at_class_parent {
             if py_suite(ts, ends, i + 1) is .Some(pair) {
@@ -847,59 +1123,90 @@ priv fn collect_file_nonempty(ts: [JsTok], ends: [u64], py: bool) -> FileNonempt
         let at_stmt = i == 0 || token_at(ts, i - 1, ";") || token_at(ts, i - 1, "{") ||
             token_at(ts, i - 1, "}") || (!py && (token_at(ts, i - 1, "export") || ts[i - 1].line < t.line))
         if !at_stmt { i += 1; continue }
+        if py {
+            if parse_py_assign_stmt(ts, ends, i, ts.len()) is .Some((pairs, stmt_end)) {
+                for pair in pairs {
+                    let lhs = pair.lhs.clone()
+                    let lhs_idx = pair.lhs_idx
+                    let has_rhs = pair.rhs_start < pair.rhs_end
+                    if cur_class is .Some(open_idx) {
+                        let ck = "$open_idx:$lhs"
+                        let eval_known = module_vars.clone()
+                        if (try class_vars.get(open_idx)) is .Ok(existing) {
+                            for attr in existing.items_view() { let _ = eval_known.insert(attr.clone()) }
+                        }
+                        if class_def_idx.contains(ck) || class_bad.contains(ck) {
+                            let _ = class_bad.insert(move ck)
+                            drop_class_var(open_idx, lhs, mut class_vars)
+                        } else if has_rhs && nonempty_iterable(ts, ends, pair.rhs_start, pair.rhs_end, eval_known) {
+                            class_def_idx.insert(move ck, lhs_idx)
+                            let updated = match try class_vars.get(open_idx) {
+                                .Ok(cur) => cur.clone(),
+                                .Err(_) => Set.new<str>(),
+                            }
+                            let _ = updated.insert(move lhs)
+                            class_vars.insert(open_idx, move updated)
+                        } else {
+                            let _ = class_bad.insert(move ck)
+                            drop_class_var(open_idx, lhs, mut class_vars)
+                        }
+                    } else if module_def_idx.contains(lhs) || module_bad.contains(lhs) {
+                        let _ = module_bad.insert(lhs.clone())
+                        let _ = module_vars.remove("@mod:$lhs")
+                        let _ = module_vars.remove(lhs)
+                        let _ = module_group.remove(lhs)
+                    } else {
+                        let _ = module_vars.remove("@mod:$lhs")
+                        let ok = has_rhs && nonempty_iterable(ts, ends, pair.rhs_start, pair.rhs_end, module_vars)
+                        if ok {
+                            module_def_idx.insert(lhs.clone(), lhs_idx)
+                            if assign_rhs_target(ts, ends, pair.rhs_start, pair.rhs_end, true, module_vars) is .Some(rhs_name) {
+                                if rhs_name != lhs {
+                                    let _ = link_alias_group(lhs, rhs_name, module_vars, mut module_group, mut next_gid)
+                                }
+                            }
+                            let _ = module_vars.insert(move lhs)
+                        } else {
+                            let _ = module_bad.insert(lhs.clone())
+                            let _ = module_vars.remove(lhs)
+                            let _ = module_group.remove(lhs)
+                        }
+                    }
+                }
+                i = stmt_end
+                continue
+            }
+            i += 1
+            continue
+        }
         let lhs = ""
         let lhs_idx: u64 = i
         let eq = ts.len()
-        if !py && t.text == "const" && i + 3 < ts.len() && ts[i + 1].kind == JTK_IDENT {
+        if t.text == "const" && i + 3 < ts.len() && ts[i + 1].kind == JTK_IDENT {
             lhs = ts[i + 1].text.clone()
             lhs_idx = i + 1
             eq = i + 2
-            if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, ts.len()) }
-        } else if py && !is_one(t.text, ["if", "for", "while", "def", "class", "from", "import", "return", "with", "try", "except", "elif", "else", "pass", "del", "raise", "assert", "global", "nonlocal", "async", "await", "yield"]) {
-            lhs = t.text.clone()
-            lhs_idx = i
-            eq = i + 1
             if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, ts.len()) }
         }
         if !lhs.is_empty() && eq + 1 < ts.len() && token_at(ts, eq, "=") {
             let rhs_end = eq + 1
             while rhs_end < ts.len() && !token_at(ts, rhs_end, ";") &&
-                  !(!py && token_at(ts, rhs_end, ",")) &&
-                  (py || rhs_end == eq + 1 || ts[rhs_end].line == ts[rhs_end - 1].line) {
+                  !token_at(ts, rhs_end, ",") &&
+                  (rhs_end == eq + 1 || ts[rhs_end].line == ts[rhs_end - 1].line) {
                 if ends[rhs_end] < ts.len() { rhs_end = ends[rhs_end] }
                 rhs_end += 1
             }
-            if cur_class is .Some(open_idx) {
-                let ck = "$open_idx:$lhs"
-                let eval_known = module_vars.clone()
-                if (try class_vars.get(open_idx)) is .Ok(existing) {
-                    for attr in existing.items_view() { let _ = eval_known.insert(attr.clone()) }
-                }
-                if class_def_idx.contains(ck) || class_bad.contains(ck) {
-                    let _ = class_bad.insert(move ck)
-                    drop_class_var(open_idx, lhs, mut class_vars)
-                } else if nonempty_iterable(ts, ends, eq + 1, rhs_end, eval_known) {
-                    class_def_idx.insert(move ck, lhs_idx)
-                    let updated = match try class_vars.get(open_idx) {
-                        .Ok(cur) => cur.clone(),
-                        .Err(_) => Set.new<str>(),
-                    }
-                    let _ = updated.insert(move lhs)
-                    class_vars.insert(open_idx, move updated)
-                } else {
-                    let _ = class_bad.insert(move ck)
-                    drop_class_var(open_idx, lhs, mut class_vars)
-                }
-            } else if module_def_idx.contains(lhs) || module_bad.contains(lhs) {
+            if module_def_idx.contains(lhs) || module_bad.contains(lhs) {
                 let _ = module_bad.insert(lhs.clone())
                 let _ = module_vars.remove("@mod:$lhs")
                 let _ = module_vars.remove(lhs)
+                let _ = module_group.remove(lhs)
             } else {
                 let _ = module_vars.remove("@mod:$lhs")
                 let ok = nonempty_iterable(ts, ends, eq + 1, rhs_end, module_vars)
                 if ok {
                     module_def_idx.insert(lhs.clone(), lhs_idx)
-                    if assign_rhs_target(ts, ends, eq + 1, rhs_end, py, module_vars) is .Some(rhs_name) {
+                    if assign_rhs_target(ts, ends, eq + 1, rhs_end, false, module_vars) is .Some(rhs_name) {
                         if rhs_name != lhs {
                             let _ = link_alias_group(lhs, rhs_name, module_vars, mut module_group, mut next_gid)
                         }
@@ -908,6 +1215,7 @@ priv fn collect_file_nonempty(ts: [JsTok], ends: [u64], py: bool) -> FileNonempt
                 } else {
                     let _ = module_bad.insert(lhs.clone())
                     let _ = module_vars.remove(lhs)
+                    let _ = module_group.remove(lhs)
                 }
             }
             i = rhs_end
@@ -1057,17 +1365,95 @@ priv fn bind_assigned_var(lhs: str, ts: [JsTok], ends: [u64], rhs_start: u64, rh
     }
 }
 
+priv fn bind_py_assign_pair(pair: PyAssignPair, ts: [JsTok], ends: [u64],
+                            mut known: Set<str>, mut group: Map<str, u64>, mut next_gid: u64,
+                            mut mod_alias: Map<str, str>) {
+    let lhs = pair.lhs
+    let empty_m = Map.new<str, str>()
+    if pair.rhs_start < pair.rhs_end {
+        if py_bare_ident_rhs(ts, ends, pair.rhs_start, pair.rhs_end) is .Some(rhs_ident) {
+            if resolve_py_mod_name(rhs_ident, known, mod_alias, empty_m, true) is .Some(canon_mod) {
+                if rhs_ident != lhs {
+                    mod_alias.insert(lhs.clone(), move canon_mod)
+                    let _ = group.remove(lhs)
+                    let _ = known.remove(lhs)
+                    let _ = known.remove("@mod:$lhs")
+                }
+                return
+            }
+        }
+        let _ = mod_alias.remove(lhs)
+        if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, known, mod_alias, empty_m, true) is .Some(rhs_name) {
+            if rhs_name == lhs { return }
+            if link_alias_group(lhs, rhs_name, known, mut group, mut next_gid) {
+                let _ = known.insert(lhs.clone())
+            } else {
+                let _ = known.remove(lhs)
+            }
+            let _ = known.remove("@mod:$lhs")
+            return
+        }
+        let _ = group.remove(lhs)
+        if nonempty_iterable(ts, ends, pair.rhs_start, pair.rhs_end, known) {
+            next_gid += 1
+            group.insert(lhs.clone(), next_gid)
+            let _ = known.insert(lhs.clone())
+        } else {
+            let _ = known.remove(lhs)
+        }
+        let _ = known.remove("@mod:$lhs")
+        return
+    }
+    let _ = mod_alias.remove(lhs)
+    let _ = group.remove(lhs)
+    let _ = known.remove(lhs)
+    let _ = known.remove("@mod:$lhs")
+}
+
 priv fn track_branch_alias(ts: [JsTok], ends: [u64], k: u64, a: u64, b: u64, py: bool,
-                           known: Set<str>, mut bgroup: Map<str, u64>, mut next_gid: u64) {
-    if k >= b || ts[k].kind != JTK_IDENT { return }
+                           known: Set<str>, mut bgroup: Map<str, u64>, mut next_gid: u64,
+                           mut bmod: Map<str, str>) {
+    if k >= b { return }
+    let at_stmt = k == a || token_at(ts, k - 1, ";") || token_at(ts, k - 1, "{") ||
+        token_at(ts, k - 1, "}") || (!py && ts[k - 1].line < ts[k].line)
+    if py {
+        if !at_stmt { return }
+        let .Some((pairs, _)) = parse_py_assign_stmt(ts, ends, k, b) else { return }
+        let empty_m = Map.new<str, str>()
+        for pair in pairs {
+            let lhs = pair.lhs
+            if pair.rhs_start < pair.rhs_end {
+                if py_bare_ident_rhs(ts, ends, pair.rhs_start, pair.rhs_end) is .Some(rhs_ident) {
+                    if resolve_py_mod_name(rhs_ident, known, bmod, empty_m, true) is .Some(canon_mod) {
+                        if rhs_ident != lhs {
+                            bmod.insert(lhs.clone(), move canon_mod)
+                            let _ = bgroup.remove(lhs)
+                        }
+                        continue
+                    }
+                }
+                let _ = bmod.remove(lhs)
+                if assign_rhs_target_py(ts, ends, pair.rhs_start, pair.rhs_end, known, bmod, empty_m, true) is .Some(rhs_name) {
+                    if rhs_name != lhs {
+                        let _ = link_alias_group(lhs, rhs_name, known, mut bgroup, mut next_gid)
+                    }
+                    continue
+                }
+            }
+            let _ = bmod.remove(lhs)
+            let _ = bgroup.remove(lhs)
+        }
+        return
+    }
+    if ts[k].kind != JTK_IDENT { return }
     let w = ts[k].text
     let lhs = ""
     let eq = b
-    if !py && is_one(w, ["const", "let", "var"]) && k + 3 < b && ts[k + 1].kind == JTK_IDENT {
+    if is_one(w, ["const", "let", "var"]) && k + 3 < b && ts[k + 1].kind == JTK_IDENT {
         lhs = ts[k + 1].text.clone()
         eq = k + 2
         if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, b) }
-    } else if (k == a || token_at(ts, k - 1, ";") || token_at(ts, k - 1, "{") || token_at(ts, k - 1, "}") || ts[k - 1].line < ts[k].line) &&
+    } else if at_stmt &&
               !is_one(w, ["if", "for", "while", "def", "function", "return", "assert", "class", "with", "try", "except", "elif", "else", "from", "import", "del", "const", "let", "var", "throw", "delete", "export"]) {
         lhs = w.clone()
         eq = k + 1
@@ -1075,11 +1461,11 @@ priv fn track_branch_alias(ts: [JsTok], ends: [u64], k: u64, a: u64, b: u64, py:
     }
     if lhs.is_empty() || eq + 1 >= b || !token_at(ts, eq, "=") { return }
     let rhs_end = eq + 1
-    while rhs_end < b && !token_at(ts, rhs_end, ";") && (py || ts[rhs_end].line == ts[eq + 1].line) {
+    while rhs_end < b && !token_at(ts, rhs_end, ";") && ts[rhs_end].line == ts[eq + 1].line {
         if ends[rhs_end] < b { rhs_end = ends[rhs_end] }
         rhs_end += 1
     }
-    if assign_rhs_target(ts, ends, eq + 1, rhs_end, py, known) is .Some(rhs_name) {
+    if assign_rhs_target(ts, ends, eq + 1, rhs_end, false, known) is .Some(rhs_name) {
         if rhs_name == lhs { return }
         let _ = link_alias_group(lhs, rhs_name, known, mut bgroup, mut next_gid)
     } else {
@@ -1089,9 +1475,10 @@ priv fn track_branch_alias(ts: [JsTok], ends: [u64], k: u64, a: u64, b: u64, py:
 
 // Invalidate known-nonempty local variables (and any aliases) when mutated (clear/pop/remove/del/slice/aug-assign/reassign).
 priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool, in_branch: bool,
-                          mut known: Set<str>, group: Map<str, u64>) {
+                          mut known: Set<str>, group: Map<str, u64>, mod_alias: Map<str, str>) {
     if k >= limit || ts[k].kind != JTK_IDENT { return }
     let w = ts[k].text
+    let empty_m = Map.new<str, str>()
     if (py && w == "del") || (!py && w == "delete") {
         let p = k + 1
         while p < limit && !token_at(ts, p, ";") && (py || ts[p].line == ts[k].line) {
@@ -1099,8 +1486,8 @@ priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool
                 if py && p + 2 < limit && token_at(ts, p + 1, ".") && ts[p + 2].kind == JTK_IDENT {
                     let owner = ts[p].text
                     let attr = ts[p + 2].text
-                    if known.contains("@mod:$owner") {
-                        invalidate_known_group("@attr:$owner.$attr", mut known, group)
+                    if resolve_py_mod_name(owner, known, mod_alias, empty_m, true) is .Some(canon_mod) {
+                        invalidate_known_group("@attr:$canon_mod.$attr", mut known, group)
                     }
                 } else if known.contains(ts[p].text) || group.contains(ts[p].text) || known.contains("@mod:${ts[p].text}") {
                     let is_sub_del = py && p + 1 < limit && token_at(ts, p + 1, "[")
@@ -1117,10 +1504,12 @@ priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool
         }
         return
     }
-    if py && known.contains("@mod:$w") && k + 2 < limit && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT {
-        let attr = ts[k + 2].text
-        if target_is_mutated_or_reassigned(ts, ends, k, k + 3, true, 0, true, false) {
-            invalidate_known_group("@attr:$w.$attr", mut known, group)
+    if py && k + 2 < limit && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT {
+        if resolve_py_mod_name(w, known, mod_alias, empty_m, true) is .Some(canon_mod) {
+            let attr = ts[k + 2].text
+            if target_is_mutated_or_reassigned(ts, ends, k, k + 3, true, 0, true, false) {
+                invalidate_known_group("@attr:$canon_mod.$attr", mut known, group)
+            }
         }
     }
     if !known.contains(w) && !group.contains(w) { return }
@@ -1166,12 +1555,14 @@ priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool
 }
 
 priv fn invalidate_mutated_known(ts: [JsTok], ends: [u64], a: u64, b: u64, py: bool,
-                                 mut known: Set<str>, group: Map<str, u64>, mut next_gid: u64) {
+                                 mut known: Set<str>, group: Map<str, u64>, mut next_gid: u64,
+                                 mod_alias: Map<str, str>) {
     if known.is_empty() { return }
     let bgroup = group.clone()
+    let bmod = mod_alias.clone()
     for k in a..b {
-        track_branch_alias(ts, ends, k, a, b, py, known, mut bgroup, mut next_gid)
-        check_mutation_at(ts, ends, k, b, py, true, mut known, bgroup)
+        track_branch_alias(ts, ends, k, a, b, py, known, mut bgroup, mut next_gid, mut bmod)
+        check_mutation_at(ts, ends, k, b, py, true, mut known, bgroup, bmod)
     }
 }
 
@@ -1210,18 +1601,27 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
     let known = file_known.clone()
     if py { drop_py_def_params(ts, ends, start, mut known) }
     let group = Map.new<str, u64>()
+    let mod_alias = Map.new<str, str>()
     let next_gid: u64 = 0
     let pdepth: u64 = 0
     let i = start
     while i < end {
-        if token_at(ts, i, "(") || token_at(ts, i, "[") { pdepth += 1; i += 1; continue }
-        if token_at(ts, i, ")") || token_at(ts, i, "]") { if pdepth > 0 { pdepth -= 1 }; i += 1; continue }
-        if ts[i].kind != JTK_IDENT { i += 1; continue }
-        let word = ts[i].text
         let stmt_start = (!py || pdepth == 0) && (i == start || token_at(ts, i - 1, ";") ||
             token_at(ts, i - 1, "{") || token_at(ts, i - 1, "}") ||
             token_at(ts, i - 1, ":") || token_at(ts, i - 1, "async") ||
             (!py && ts[i - 1].line < ts[i].line))
+        // Track Python local assignments (simple, chained `a = b = x`, unpacking `a, = (x,)`, module aliases, and rebind unlinking).
+        if py && stmt_start && (ts[i].kind == JTK_IDENT || token_at(ts, i, "(") || token_at(ts, i, "[")) {
+            if parse_py_assign_stmt(ts, ends, i, end) is .Some((pairs, _)) {
+                for pair in pairs {
+                    bind_py_assign_pair(pair, ts, ends, mut known, mut group, mut next_gid, mut mod_alias)
+                }
+            }
+        }
+        if token_at(ts, i, "(") || token_at(ts, i, "[") { pdepth += 1; i += 1; continue }
+        if token_at(ts, i, ")") || token_at(ts, i, "]") { if pdepth > 0 { pdepth -= 1 }; i += 1; continue }
+        if ts[i].kind != JTK_IDENT { i += 1; continue }
+        let word = ts[i].text
         if !py && is_one(word, ["const","let","var"]) {
             let last = js_helper_end(ts, ends, i, end)
             if last > i { i = last; continue }
@@ -1252,23 +1652,8 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                 bind_assigned_var(word, ts, ends, i + 2, rhs_end, false, mut known, mut group, mut next_gid)
             }
         }
-        // Track Python local assignments to non-empty literals or aliases: `cases = ("a", "b")`, `alias = items`
-        if py && stmt_start && i + 2 < end &&
-           !is_one(word, ["if", "for", "while", "def", "return", "assert", "class", "with", "try", "except", "elif", "else", "from", "import", "del"]) {
-            let eq = i + 1
-            if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, end) }
-            if eq + 1 < end && token_at(ts, eq, "=") {
-                let rhs_end = eq + 1
-                while rhs_end < end && !token_at(ts, rhs_end, ";") {
-                    if ends[rhs_end] < end { rhs_end = ends[rhs_end] }
-                    rhs_end += 1
-                }
-                bind_assigned_var(word, ts, ends, eq + 1, rhs_end, true, mut known, mut group, mut next_gid)
-                let _ = known.remove("@mod:$word")
-            }
-        }
         // Invalidate known non-empty variables (and aliases) on in-place mutation (`items.clear()`, `items *= 0`, `del items[0]`, etc.)
-        check_mutation_at(ts, ends, i, end, py, false, mut known, group)
+        check_mutation_at(ts, ends, i, end, py, false, mut known, group, mod_alias)
         if stmt_start && is_one(word, ["def","function"]) {
             if py {
                 if py_suite(ts, ends, i+1) is .Some(pair) { i = std.num.max(i+1, pair.1); continue }
@@ -1282,7 +1667,7 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
             if conditional_body(ts, ends, i, end, true) is .Some(pair) {
                 let (a, b) = pair
                 if b > end { return }
-                invalidate_mutated_known(ts, ends, a, b, true, mut known, group, mut next_gid)
+                invalidate_mutated_known(ts, ends, a, b, true, mut known, group, mut next_gid, mod_alias)
                 let asserted = false
                 for j in a..b {
                     if !assertion_start(ts, j) { continue }
@@ -1313,7 +1698,7 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                 while arm < end {
                     let (a,b) = bounds
                     if b > end { return }
-                    invalidate_mutated_known(ts, ends, a, b, py, mut known, group, mut next_gid)
+                    invalidate_mutated_known(ts, ends, a, b, py, mut known, group, mut next_gid, mod_alias)
                     let asserted = false
                     for j in a..b {
                         if !assertion_start(ts, j) { continue }

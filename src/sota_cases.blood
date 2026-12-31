@@ -1607,7 +1607,7 @@ priv fn qa_audit6_regressions() -> bool
     if fix_ts(ts_cfg, "src/m1.ts", "import unused, { type A } from './side.js';\nexport const ok = 1;\n") !=
        "import './side.js';\nexport const ok = 1;\n" { return false }
     if fix_ts(ts_cfg, "src/m2.ts", "import unused, { type Used } from './side.js';\nexport type T = Used;\n") !=
-       "import './side.js'; import { type Used } from './side.js';\nexport type T = Used;\n" { return false }
+       "import { type Used } from './side.js';\nexport type T = Used;\n" { return false }
     if fix_ts(ts_cfg, "src/m3.ts", "import used, { type A } from './side.js';\nexport const x = used;\n") !=
        "import used from './side.js';\nexport const x = used;\n" { return false }
     if fix_ts(ts_cfg, "src/m4.ts", "import unused, * as NS from './side.js';\nexport const ok = 1;\n") !=
@@ -1651,12 +1651,177 @@ priv fn qa_audit6_regressions() -> bool
     node_res.stdout == "saved|saved|saved"
 }
 
+// QA Re-Check #2 regressions:
+// 1. Keyword-named object/class methods (`if`, `'if'`, `return`, `for`, `catch`, `class`, `delete`, etc.)
+//    and legacy non-ambient TS `module console { ... }` namespace shadowing.
+// 2. ES2022 quoted module export names (`import unused, { "x-y" as z } from './side.js'`).
+// 3. Mixed import fixed point (`import unused, { type console } from './side.js'` -> single `import './side.js';`)
+//    and `from`/`type` bindings (`import { from }`, `import from from`, `import type from`).
+// 4. Python alias tracking (`a = b = br.SIZES`, `a, = (br.SIZES,)`, `a, b = br.SIZES, other`,
+//    module alias `other = br`, and rebind unlinking `alias = br.SIZES; alias = []; alias.clear()`).
+priv fn qa_recheck2_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let ts_cfg = Config { packs: ["ts"] }
+    // 1. Keyword-named object/class methods and legacy non-ambient TS `module console { ... }`.
+    for keep_src in [
+        "export const o = { if(console) { console.log('saved'); } };\n",
+        "export const o2 = { 'if'(console) { console.log('saved'); } };\n",
+        "export const o3 = { return(console) { console.log('saved'); } };\n",
+        "export const o4 = { default(console) { console.log('saved'); }, delete(console) { console.log('saved'); }, for(console) { console.log('saved'); } };\n",
+        "export const o5 = { catch(console) { console.log('saved'); }, class(console) { console.log('saved'); }, function(console) { console.log('saved'); }, var(console) { console.log('saved'); } };\n",
+        "export const o6 = { try(console) { console.log('saved'); }, switch(console) { console.log('saved'); }, case(console) { console.log('saved'); }, in(console) { console.log('saved'); }, new(console) { console.log('saved'); } };\n",
+        "export const o7 = { void(console) { console.log('saved'); }, typeof(console) { console.log('saved'); }, with(console) { console.log('saved'); }, yield(console) { console.log('saved'); }, await(console) { console.log('saved'); } };\n",
+        "export class C { if(console) { console.log('saved'); } 'if'(console) { console.log('saved'); } return(console) { console.log('saved'); } }\n",
+        "module console { export function log(m: string) { void m; } }\nconsole.log('saved');\n",
+        "export module console { export function log(m: string) { void m; } }\nconsole.log('saved');\n",
+        "import { \"x-y\" as console } from './side.js';\nconsole.log('saved');\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/kw.ts", keep_src, mut r)
+        if contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/kw.ts", keep_src) != keep_src { return false }
+    }
+    // Ambient `declare module console`, string `declare module "console"`, and real `if (console)` inside method body must still flag!
+    for drop_src in [
+        "declare module console { export function log(m: string): void; }\nconsole.log('GLOBAL');\n",
+        "declare module \"console\" { export function log(m: string): void; }\nconsole.log('GLOBAL');\n",
+        "export const o = {\n  m() {\n    if (console) {\n      console.log('GLOBAL');\n    }\n  }\n};\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/kw_drop.ts", drop_src, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/kw_drop.ts", drop_src).contains("console.log('GLOBAL');") { return false }
+    }
+
+    // 2. ES2022 quoted module export names in import checking and rewriting.
+    if fix_ts(ts_cfg, "src/q1.ts", "import unused, { \"x-y\" as z } from './side.js';\nconsole.info(z);\n") !=
+       "import { \"x-y\" as z } from './side.js';\nconsole.info(z);\n" { return false }
+    if fix_ts(ts_cfg, "src/q2.ts", "import unused, { 'x-y' as z } from './side.js';\nconsole.info(z);\n") !=
+       "import { 'x-y' as z } from './side.js';\nconsole.info(z);\n" { return false }
+    if fix_ts(ts_cfg, "src/q3.ts", "import unused, { type \"x-y\" as Z } from './side.js';\nexport type T = Z;\n") !=
+       "import { type \"x-y\" as Z } from './side.js';\nexport type T = Z;\n" { return false }
+    if fix_ts(ts_cfg, "src/q4.ts", "import { \"x-y\" as z } from './side.js';\nexport const ok = 1;\n") !=
+       "import './side.js';\nexport const ok = 1;\n" { return false }
+    if fix_ts(ts_cfg, "src/q5.ts", "import { type \"x-y\" as console } from './side.js';\nconsole.log('GLOBAL');\n") !=
+       "import './side.js';\n" { return false }
+
+    // 3. Mixed import fixed point & `from` / `type` bindings.
+    if fix_ts(ts_cfg, "src/fp1.ts", "import unused, { type console } from './side.js';\nconsole.log('GLOBAL');\n") !=
+       "import './side.js';\n" { return false }
+    if fix_ts(ts_cfg, "src/fp2.ts", "import { from } from './side.js';\nexport const ok = 1;\n") !=
+       "import './side.js';\nexport const ok = 1;\n" { return false }
+    if fix_ts(ts_cfg, "src/fp3.ts", "import { from, unused } from './side.js';\nconsole.info(from);\n") !=
+       "import { from } from './side.js';\nconsole.info(from);\n" { return false }
+    if fix_ts(ts_cfg, "src/fp4.ts", "import from from './side.js';\nexport const ok = 1;\n") !=
+       "import './side.js';\nexport const ok = 1;\n" { return false }
+    if fix_ts(ts_cfg, "src/fp5.ts", "import type from './side.js';\nexport const ok = 1;\n") !=
+       "import './side.js';\nexport const ok = 1;\n" { return false }
+    if fix_ts(ts_cfg, "src/fp6.ts", "import type from './side.js';\nconsole.info(type);\n") !=
+       "import type from './side.js';\nconsole.info(type);\n" { return false }
+    if fix_ts(ts_cfg, "src/fp7.ts", "import type, { unused } from './side.js';\nconsole.info(type);\n") !=
+       "import type from './side.js';\nconsole.info(type);\n" { return false }
+    if fix_ts(ts_cfg, "src/fp8.ts", "import type from from './side.js';\nexport const ok = 1;\n") !=
+       "export const ok = 1;\n" { return false }
+
+    // 4. Python alias tracking: chained, unpacking, module aliases, and rebind unlinking.
+    let py_cfg = Config { packs: ["python"] }
+    for bad_py in [
+        "import body_rules as br\na = b = br.SIZES\na.clear()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\na = b = br.SIZES\nb.clear()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\ndef test_empty():\n    a = b = br.SIZES\n    a.clear()\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\na, = (br.SIZES,)\na.clear()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\n(a,) = (br.SIZES,)\na.clear()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\na, b = br.SIZES, []\na.clear()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\ndef test_empty():\n    a, = (br.SIZES,)\n    a.clear()\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\nother = br\nother.SIZES.clear()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\ndef test_empty():\n    other = br\n    other.SIZES.clear()\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\nother = br\na = other.SIZES\na.clear()\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\nalias = br.SIZES\nalias.clear()\nalias = []\ndef test_empty():\n    for x in br.SIZES:\n        assert x\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "tests/test_py_alias_bad.py", bad_py, mut r)
+        if !contains_rule(r, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+    for clean_py in [
+        "import body_rules as br\nalias = br.SIZES\nalias = []\nalias.clear()\ndef test_ok():\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\ndef test_ok():\n    alias = br.SIZES\n    alias = []\n    alias.clear()\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\nalias = br.SIZES\ndef test_ok():\n    alias = []\n    alias.clear()\n    for x in br.SIZES:\n        assert x\n",
+        "import body_rules as br\nother = br\nother = object()\nother.SIZES.clear()\ndef test_ok():\n    for x in br.SIZES:\n        assert x\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "tests/test_py_alias_clean.py", clean_py, mut r)
+        if contains_rule(r, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+
+    // End-to-end `blint fix --pack ts` + `blint check --pack ts` + live Node execution for Findings #1, #2, #3.
+    let tmp = std.r#test.TempDir.with_prefix("blint-rc2")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let side_js = "globalThis.__side = (globalThis.__side || 0) + 1;\nexport default 0;\nconst val = 1;\nexport { val as \"x-y\" };\n"
+    let kw_js = "export const o = { if(console) { console.log('saved'); } };\nexport const o2 = { 'if'(console) { console.log('saved'); } };\nexport const o3 = { return(console) { console.log('saved'); } };\n"
+    let quoted_js = "import unused, { \"x-y\" as z } from './side.js';\nconsole.info(z);\n"
+    let mixed_ts = "import unused, { type console } from './side.js';\nconsole.log('GLOBAL');\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("src/side.js", side_js),
+        ("src/kw.js", kw_js.clone()),
+        ("src/quoted.js", quoted_js),
+        ("src/mixed.ts", mixed_ts),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    if (pinned(root, "src/kw.js", 65536) ?? "") != kw_js { return false }
+    if (pinned(root, "src/quoted.js", 65536) ?? "") != "import { \"x-y\" as z } from './side.js';\nconsole.info(z);\n" { return false }
+    if (pinned(root, "src/mixed.ts", 65536) ?? "") != "import './side.js';\n" { return false }
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    let node_kw = std.sys.command("node")
+    node_kw.cwd = root.clone()
+    node_kw.args = [
+        "--input-type=module", "-e",
+        "import { o, o2, o3 } from './src/kw.js'; const out = []; const rec = { log(m) { out.push(m); } }; o.if(rec); o2['if'](rec); o3.return(rec); process.stdout.write(out.join('|'));"
+    ]
+    node_kw.timeout_ns = 15000000000
+    let kw_res = std.sys.Process.run(node_kw) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    if kw_res.stdout != "saved|saved|saved" { return false }
+
+    let node_q = std.sys.command("node")
+    node_q.cwd = root.clone()
+    node_q.args = ["./src/quoted.js"]
+    node_q.timeout_ns = 15000000000
+    let q_res = std.sys.Process.run(node_q) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    if q_res.stdout.trim() != "1" { return false }
+
+    let node_m = std.sys.command("node")
+    node_m.cwd = root.clone()
+    node_m.args = [
+        "--input-type=module", "-e",
+        "await import('./src/mixed.ts'); process.stdout.write(String(globalThis.__side));"
+    ]
+    node_m.timeout_ns = 15000000000
+    let m_res = std.sys.Process.run(node_m) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    m_res.stdout == "1"
+}
+
 priv fn sota_cold_stress4_blockers_and_precision() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
     cold_stress4_runtime_fixers()? && cold_stress4_precision_cases() &&
-        astra_fn_regression_cases()? && qa_audit6_regressions()?
+        astra_fn_regression_cases()? && qa_audit6_regressions()? && qa_recheck2_regressions()?
 }
 
 // Torture #51: Independent QA audit regression suite (all items).
@@ -1706,6 +1871,9 @@ test "Astra QA audit false-negative regression suite" {
 }
 test "QA audit 6 fixes (object methods, TS namespace, expr/var scopes, Python alias mutations, type-only & mixed imports)" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_audit6_regressions()? }
+}
+test "QA re-check #2 fixes (keyword object methods, legacy TS module, ES2022 quoted imports, mixed import fixed point, Python alias tracking)" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_recheck2_regressions()? }
 }
 test "Cold Stress Test #4 runtime fixer blockers and secrets/Python precision" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress4_blockers_and_precision()? }

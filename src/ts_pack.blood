@@ -405,7 +405,7 @@ priv fn ts_is_obj_literal_brace(ts: [JsTok], i: u64, parent_is_obj: bool, is_cla
     if is_class || is_fn || i == 0 { return false }
     let prev = ts[i - 1]
     if is_one(prev.text, [
-        "=", "(", "[", ",", "?", "&&", "||", "??", "!", "~", "+", "-", "...",
+        "=", "(", "[", ",", "?", "&&", "||", "??", "??=", "||=", "&&=", "!", "~", "+", "-", "...",
         "return", "throw", "yield", "await", "of", "in"
     ]) {
         return true
@@ -481,7 +481,8 @@ priv fn ts_is_param_list_before_brace(ts: [JsTok], open: u64, body_open: u64, in
     if ts[head].text == "function" { return true }
     if head > 0 && ts[head - 1].text == "function" { return true }
     if head > 1 && ts[head - 1].text == "*" && ts[head - 2].text == "function" { return true }
-    if is_one(ts[head].text, ["if", "for", "while", "with", "switch", "return", "throw", "yield", "await", "new", "typeof", "void", "delete", "case"]) {
+    if !in_obj && !in_class && ts[head].kind == JTK_IDENT &&
+       is_one(ts[head].text, ["if", "for", "while", "with", "switch", "return", "throw", "yield", "await", "new", "typeof", "void", "delete", "case"]) {
         return false
     }
     if ts[head].kind != JTK_IDENT && ts[head].kind != JTK_STR && ts[head].kind != JTK_NUM && ts[head].text != "]" {
@@ -508,7 +509,7 @@ priv fn ts_param_body_span(ts: [JsTok], ends: [u64], open: u64, in_class: bool, 
         return .Some((bs, ts_arrow_expr_end(ts, ends, bs), false))
     }
     if ts[after].text == "{" && ends[after] < ts.len() && ts_is_param_list_before_brace(ts, open, after, in_class, in_obj) {
-        let is_fn = open == 0 || ts[open - 1].text != "catch"
+        let is_fn = in_class || in_obj || open == 0 || ts[open - 1].kind != JTK_IDENT || ts[open - 1].text != "catch"
         return .Some((after, ends[after] + 1, is_fn))
     }
     .None
@@ -558,6 +559,37 @@ priv fn ts_pop_scopes(i: u64, mut block_stack: Vec<TsBlock>, mut fn_stack: Vec<(
     }
 }
 
+// Find the top-level `from` keyword before a module specifier string in an ES import statement.
+// Skips `{ from }` inside named import braces and `from` used as a default binding (`import from from '...'`).
+priv fn ts_find_import_from(ts: [JsTok], start: u64) -> u64 {
+    if start < ts.len() && ts[start].kind == JTK_STR { return ts.len() }
+    let brace: u64 = 0
+    let k = start
+    while k < ts.len() {
+        let t = ts[k]
+        if t.text == ";" { break }
+        if t.text == "{" { brace += 1; k += 1; continue }
+        if t.text == "}" { if brace > 0 { brace -= 1 }; k += 1; continue }
+        if brace == 0 && t.kind == JTK_IDENT && t.text == "from" &&
+           k + 1 < ts.len() && ts[k + 1].kind == JTK_STR {
+            return k
+        }
+        k += 1
+    }
+    ts.len()
+}
+
+priv fn ts_is_import_type_modifier(ts: [JsTok], j: u64, from_idx: u64) -> bool {
+    j + 1 < from_idx && ts[j].kind == JTK_IDENT && ts[j].text == "type" && ts[j + 1].text != ","
+}
+
+priv fn ts_is_named_item_type_modifier(ts: [JsTok], k: u64, close: u64) -> bool {
+    if k + 1 >= close || ts[k].kind != JTK_IDENT || ts[k].text != "type" { return false }
+    if ts[k + 1].kind == JTK_STR { return true }
+    if ts[k + 1].kind != JTK_IDENT { return false }
+    !(ts[k + 1].text == "as" && k + 2 < close && ts[k + 2].kind == JTK_IDENT && ts[k + 2].text != "as")
+}
+
 // Compute per-token mask of positions where identifier `console` is shadowed by a local
 // parameter, destructuring binding, `const`/`let`/`var`, function/class/namespace declaration, or value import.
 priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
@@ -595,8 +627,10 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
         if t.text == "(" && ends[i] < ts.len() {
             let close = ends[i]
             pdepth += 1
-            let is_for = i > 0 && ts[i - 1].text == "for" ||
-                (i > 1 && ts[i - 1].text == "await" && ts[i - 2].text == "for")
+            let is_for = !cur_blk.in_obj && !cur_blk.in_class &&
+                ((i > 0 && ts[i - 1].kind == JTK_IDENT && ts[i - 1].text == "for") ||
+                 (i > 1 && ts[i - 1].kind == JTK_IDENT && ts[i - 1].text == "await" &&
+                  ts[i - 2].kind == JTK_IDENT && ts[i - 2].text == "for"))
             if is_for {
                 for_stack.push((i, ts_for_stmt_end(ts, ends, close)))
                 i += 1
@@ -635,9 +669,14 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             i += 1
             continue
         }
-        // TypeScript namespace declaration: `namespace console { ... }` or `namespace console.sub { ... }`
-        if t.text == "namespace" && i + 2 < ts.len() && ts[i + 1].kind == JTK_IDENT &&
-           (i == 0 || ts[i - 1].text != "declare") {
+        // TypeScript namespace or legacy non-ambient module declaration:
+        // `namespace console { ... }`, `module console { ... }`, `namespace console.sub { ... }`
+        // (excludes ambient `declare namespace/module` and string `module "name"`).
+        if is_one(t.text, ["namespace", "module"]) && !cur_blk.in_obj && !cur_blk.in_class &&
+           pdepth == cur_blk.base_pdepth && i + 2 < ts.len() && ts[i + 1].kind == JTK_IDENT &&
+           ts[i + 1].line == t.line &&
+           (i == 0 || ts[i - 1].text != "declare") &&
+           !(i > 1 && ts[i - 1].text == "export" && ts[i - 2].text == "declare") {
             let k = i + 1
             let binds_console = ts[k].text == "console"
             k += 1
@@ -650,7 +689,8 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             }
         }
         // Class declaration/expression: track body brace & optional `class console`
-        if t.text == "class" {
+        if t.text == "class" &&
+           !(i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", ":", ",", "}", "=", ";", "<"])) {
             let is_decl = ts_is_decl_head(ts, i, cur_blk, pdepth)
             let k = i + 1
             let named_console = k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "console"
@@ -685,19 +725,14 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             i += 1
             continue
         }
-        // Value `import` bindings (`import console from ...`, `import { console }`, `import { x as console }`, `import * as console`)
+        // Value `import` bindings (`import console from ...`, `import { console }`, `import { "x-y" as console }`, `import * as console`)
         if t.text == "import" && (i + 1 >= ts.len() || !is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"])) {
             let j = i + 1
+            let from_idx = ts_find_import_from(ts, j)
             let is_type = false
-            if j < ts.len() && ts[j].text == "type" && j + 1 < ts.len() && !is_one(ts[j + 1].text, ["from", ","]) {
+            if from_idx < ts.len() && ts_is_import_type_modifier(ts, j, from_idx) {
                 is_type = true
                 j += 1
-            }
-            let from_idx = ts.len()
-            let k = j
-            while k < ts.len() && ts[k].text != ";" {
-                if ts[k].kind == JTK_IDENT && ts[k].text == "from" { from_idx = k; break }
-                k += 1
             }
             if !is_type && from_idx < ts.len() {
                 let p = j
@@ -707,11 +742,15 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
                         p += 1
                         while p < from_idx && ts[p].text != "}" {
                             let item_type = false
-                            if ts[p].text == "type" && p + 1 < from_idx && ts[p + 1].kind == JTK_IDENT && ts[p + 1].text != "as" {
+                            if ts_is_named_item_type_modifier(ts, p, from_idx) {
                                 item_type = true
                                 p += 1
                             }
-                            if ts[p].kind == JTK_IDENT {
+                            if p < from_idx && ts[p].kind == JTK_STR && p + 2 < from_idx &&
+                               ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                                if !item_type && ts[p + 2].text == "console" { binds = true }
+                                p += 3
+                            } else if p < from_idx && ts[p].kind == JTK_IDENT {
                                 let local = ts[p].text
                                 if p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
                                     local = ts[p + 2].text
@@ -734,7 +773,8 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             continue
         }
         // Variable declarations: `const`, `let`, `var`
-        if is_one(t.text, ["const", "let", "var"]) {
+        if is_one(t.text, ["const", "let", "var"]) &&
+           !((cur_blk.in_obj || cur_blk.in_class) && pdepth == cur_blk.base_pdepth) {
             let is_var = t.text == "var"
             let in_for = !for_stack.is_empty() && i > for_stack[for_stack.len() - 1].0 &&
                 ends[for_stack[for_stack.len() - 1].0] < ts.len() &&
@@ -846,18 +886,12 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, src: [u8], ts: [JsTok], 
         if i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"]) { i += 1; continue }
         let stmt_start = i
         let j = i + 1
-        if j < ts.len() && ts[j].text == "type" && j + 1 < ts.len() && !is_one(ts[j + 1].text, ["from", ","]) { j += 1 }
         // Side-effect import: `import './styles.css'`
         if j < ts.len() && ts[j].kind == JTK_STR { i = j + 1; continue }
-        // Scan until `from` keyword
-        let from_idx = ts.len()
-        let k = j
-        while k < ts.len() {
-            if ts[k].kind == JTK_IDENT && ts[k].text == "from" { from_idx = k; break }
-            if ts[k].text == ";" { break }
-            k += 1
-        }
+        // Scan until top-level `from '<module>'` keyword
+        let from_idx = ts_find_import_from(ts, j)
         if from_idx == ts.len() { i += 1; continue }
+        if ts_is_import_type_modifier(ts, j, from_idx) { j += 1 }
         let stmt_end = from_idx + 1
         if stmt_end < ts.len() && ts[stmt_end].kind == JTK_STR { stmt_end += 1 }
         if stmt_end < ts.len() && ts[stmt_end].text == ";" { stmt_end += 1 }
@@ -869,8 +903,12 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, src: [u8], ts: [JsTok], 
             if tok.text == "{" {
                 p += 1
                 while p < from_idx && ts[p].text != "}" {
-                    if ts[p].text == "type" && p + 1 < from_idx && ts[p + 1].kind == JTK_IDENT && ts[p + 1].text != "as" { p += 1 }
-                    if ts[p].kind == JTK_IDENT {
+                    if ts_is_named_item_type_modifier(ts, p, from_idx) { p += 1 }
+                    if p < from_idx && ts[p].kind == JTK_STR && p + 2 < from_idx &&
+                       ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                        imports.push(TsImport { name: ts[p + 2].text.clone(), line: ts[p + 2].line.to_u64() })
+                        p += 3
+                    } else if p < from_idx && ts[p].kind == JTK_IDENT {
                         let local = ts[p].text.clone()
                         let iline = ts[p].line.to_u64()
                         if p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
@@ -938,9 +976,8 @@ priv fn ts_collect_script_idents(src: [u8], start_line: u32, mut used: Set<str>)
         if ts[i].kind == JTK_IDENT && ts[i].text == "import" &&
            (i == 0 || !is_one(ts[i - 1].text, [".", "?."])) &&
            (i + 1 >= ts.len() || !is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"])) {
-            let k = i + 1
-            while k < ts.len() && ts[k].text != ";" && !(ts[k].kind == JTK_IDENT && ts[k].text == "from") { k += 1 }
-            if k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "from" {
+            let k = ts_find_import_from(ts, i + 1)
+            if k < ts.len() {
                 let end = k + 1
                 if end < ts.len() && ts[end].kind == JTK_STR { end += 1 }
                 if end < ts.len() && ts[end].text == ";" { end += 1 }

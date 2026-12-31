@@ -262,29 +262,54 @@ priv fn bare_side_effect_import(raw_line: str, indent: str, ts: [JsTok], from_id
     .Some("${indent}import $mod_tail")
 }
 
-priv fn parse_named_import_specs(ts: [JsTok], open: u64, close: u64, is_type: bool, unused: Set<str>) -> (Vec<str>, bool, bool, bool) {
+priv fn parse_named_import_specs(raw_line: str, ts: [JsTok], open: u64, close: u64, is_type: bool, unused: Set<str>) -> (Vec<str>, bool, bool, bool) {
     let kept: Vec<str> = []
     let dropped = false
     let has_value_spec = false
     let kept_value_spec = false
     let k = open + 1
     while k < close {
+        let spec_start = k
         let item_type = false
-        if ts[k].text == "type" && k + 1 < close && ts[k + 1].kind == JTK_IDENT && ts[k + 1].text != "as" {
+        if ts_is_named_item_type_modifier(ts, k, close) {
             item_type = true
             k += 1
         }
-        if ts[k].kind == JTK_IDENT {
+        if k < close && ts[k].kind == JTK_STR && k + 2 < close && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT {
             let is_val = !is_type && !item_type
             if is_val { has_value_spec = true }
-            let imported = ts[k].text.clone()
-            let local = imported.clone()
-            let rendered = if item_type { "type $imported" } else { imported.clone() }
+            let local = ts[k + 2].text
+            let s = ts[spec_start].start.to_u64()
+            let e = ts[k + 2].end.to_u64()
+            let rendered = if s < e && e <= raw_line.len() {
+                raw_line[s..e].clone()
+            } else {
+                let raw_imp = raw_line[ts[k].start.to_u64()..ts[k].end.to_u64()]
+                if item_type { "type $raw_imp as $local" } else { "$raw_imp as $local" }
+            }
+            k += 3
+            if unused.contains(local) { dropped = true }
+            else {
+                kept.push(move rendered)
+                if is_val { kept_value_spec = true }
+            }
+        } else if k < close && ts[k].kind == JTK_IDENT {
+            let is_val = !is_type && !item_type
+            if is_val { has_value_spec = true }
+            let local = ts[k].text
+            let spec_end = k
             if k + 2 < close && ts[k + 1].text == "as" && ts[k + 2].kind == JTK_IDENT {
-                local = ts[k + 2].text.clone()
-                rendered = if item_type { "type $imported as $local" } else { "$imported as $local" }
+                local = ts[k + 2].text
+                spec_end = k + 2
                 k += 3
             } else { k += 1 }
+            let s = ts[spec_start].start.to_u64()
+            let e = ts[spec_end].end.to_u64()
+            let rendered = if s < e && e <= raw_line.len() {
+                raw_line[s..e].clone()
+            } else {
+                if item_type { "type $local" } else { local.clone() }
+            }
             if unused.contains(local) { dropped = true }
             else {
                 kept.push(move rendered)
@@ -307,14 +332,31 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     if !t.starts_with("import") || !t.contains("from") { return .None }
     let (ts, _, _, ok) = lex_js(raw_line, 1, 256)
     if !ok || ts.len() < 4 || ts[0].text != "import" { return .None }
+    // Handle a bare side-effect import followed on the same line by a second import statement
+    // (e.g., `import './side.js'; import { type console } from './side.js';`) so fixed-point
+    // cleanup collapses redundant side-effect duplicates cleanly.
+    if ts.len() >= 6 && ts[1].kind == JTK_STR && ts[2].text == ";" && ts[3].text == "import" {
+        let prefix_end = ts[2].end.to_u64()
+        let rest_start = ts[3].start.to_u64()
+        if prefix_end <= raw_line.len() && rest_start < raw_line.len() {
+            if rewrite_import_line(raw_line[rest_start..raw_line.len()].clone(), unused) is .Some(rest) {
+                let prefix = raw_line[0..prefix_end]
+                let trimmed = rest.trim()
+                let mod_start = ts[1].start.to_u64()
+                let mod_end = ts[1].end.to_u64()
+                let mod_str = if mod_start < mod_end && mod_end <= raw_line.len() { raw_line[mod_start..mod_end] } else { "" }
+                if trimmed.is_empty() || (!mod_str.is_empty() && (trimmed == "import $mod_str" || trimmed == "import $mod_str;")) {
+                    return .Some(prefix.clone())
+                }
+                return .Some("$prefix $trimmed")
+            }
+        }
+        return .None
+    }
     let f = Facts {}
     let ends = js_delimiters(ts, mut f)
     if !f.parsed { return .None }
-    let from_idx = ts.len()
-    for i in 1..ts.len() {
-        if ts[i].kind == JTK_IDENT && ts[i].text == "from" { from_idx = i; break }
-        if ts[i].text == ";" { break }
-    }
+    let from_idx = ts_find_import_from(ts, 1)
     if from_idx == ts.len() || from_idx + 1 >= ts.len() || ts[from_idx + 1].kind != JTK_STR { return .None }
     let stmt_end = from_idx + 2
     if stmt_end < ts.len() && ts[stmt_end].text == ";" { stmt_end += 1 }
@@ -325,7 +367,7 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     // Handle `import [type] Default from '...'` or `import [type] * as NS from '...'`
     let j: u64 = 1
     let is_type = false
-    if j < from_idx && ts[j].text == "type" { is_type = true; j += 1 }
+    if ts_is_import_type_modifier(ts, j, from_idx) { is_type = true; j += 1 }
     if j + 1 == from_idx && ts[j].kind == JTK_IDENT {
         if unused.contains(ts[j].text) {
             if is_type { return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing) }
@@ -356,25 +398,17 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
             return .Some("${indent}import * as $ns_name $tail")
         }
         if ts[j + 2].text == "{" && ends[j + 2] + 1 == from_idx {
-            let (kept, dropped_named, _, kept_value_spec) = parse_named_import_specs(ts, j + 2, ends[j + 2], false, unused)
+            let (kept, dropped_named, _, _) = parse_named_import_specs(raw_line, ts, j + 2, ends[j + 2], false, unused)
             if keep_def && !dropped_named { return .None }
             if !keep_def && kept.is_empty() { return bare_side_effect_import(raw_line, indent, ts, from_idx) }
             if keep_def && kept.is_empty() { return .Some("${indent}import $def_name $tail") }
             if keep_def { return .Some("${indent}import $def_name, { ${std.text.join(kept, ", ")} } $tail") }
-            if !kept_value_spec {
-                let mod_start = ts[from_idx + 1].start.to_u64()
-                let mod_end = ts[from_idx + 1].end.to_u64()
-                if mod_start < mod_end && mod_end <= raw_line.len() {
-                    let mod_str = raw_line[mod_start..mod_end]
-                    return .Some("${indent}import $mod_str; import { ${std.text.join(kept, ", ")} } $tail")
-                }
-            }
             return .Some("${indent}import { ${std.text.join(kept, ", ")} } $tail")
         }
     }
     // Handle `import [type] { A, B as C } from '...'` (pure named imports on one line)
     if j < from_idx && ts[j].text == "{" && ends[j] + 1 == from_idx {
-        let (kept, dropped, has_value_spec, kept_value_spec) = parse_named_import_specs(ts, j, ends[j], is_type, unused)
+        let (kept, dropped, has_value_spec, kept_value_spec) = parse_named_import_specs(raw_line, ts, j, ends[j], is_type, unused)
         if !dropped { return .None }
         if kept.is_empty() {
             if is_type {
