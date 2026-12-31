@@ -772,7 +772,8 @@ priv fn ts_skip_angle_group(ts: [JsTok], ends: [u64], open_idx: u64) -> Option<u
 }
 
 priv fn ts_is_non_ascii_tok(t: JsTok) -> bool {
-    t.kind == JTK_OP && !t.text.is_empty() && t.text.byte(0) >= 0x80u8
+    t.kind == JTK_OP && !t.text.is_empty() && t.text.byte(0) >= 0x80u8 &&
+        js_unicode_ws_len(t.text, 0) == 0
 }
 
 priv fn ts_is_all_hex(s: str) -> bool {
@@ -841,8 +842,12 @@ priv fn ts_skip_js_ident(ts: [JsTok], ends: [u64], start: u64) -> Option<u64> {
 // (`class Generic<T extends {}>`, `const Anon = class<T>`, and generic/Unicode `extends`/`implements`
 // clauses) while rejecting methods like `{ class<T>() {} }`.
 priv fn ts_class_body_brace(ts: [JsTok], ends: [u64], class_idx: u64) -> Option<u64> {
-    if class_idx > 0 && ts[class_idx - 1].end == ts[class_idx].start && ts_is_non_ascii_tok(ts[class_idx - 1]) {
-        return .None
+    if class_idx > 0 && ts[class_idx - 1].end == ts[class_idx].start {
+        if ts_is_non_ascii_tok(ts[class_idx - 1]) { return .None }
+        if class_idx >= 5 && tok_punct(ts[class_idx - 1], "}") &&
+           ts_skip_unicode_escape(ts, ends, class_idx - 5) is .Some(end_idx) && end_idx == class_idx {
+            return .None
+        }
     }
     let k = class_idx + 1
     if k >= ts.len() { return .None }

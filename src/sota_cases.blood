@@ -2203,10 +2203,20 @@ priv fn stress5_class_field_debugger() -> bool
     let repro = "class Job {\n  debugger;\n}\nconsole.info(Object.hasOwn(new Job(), \"debugger\"));\n"
     let generic_repro = "class Generic<T extends {}> {\n  debugger;\n}\nconst Anon = class<T> {\n  debugger;\n};\nconsole.info(Object.hasOwn(new Generic(), \"debugger\"), Object.hasOwn(new Anon(), \"debugger\"));\n"
     let unicode_repro = "export {};\nclass Δ { debugger; }\nclass \\u0041 { debugger; }\nclass \\u{42} { debugger; }\nconsole.info(Object.hasOwn(new Δ(), \"debugger\"), Object.hasOwn(new \\u0041(), \"debugger\"), Object.hasOwn(new \\u{42}(), \"debugger\"));\n"
+    let bom_repro = "\u{feff}class BomC {\n  debugger;\n}\nconsole.info(Object.hasOwn(new BomC(), \"debugger\"));\n"
+    let ws_repro = "export\u{a0}class NbspC {\n  debugger;\n}\nclass\u{3000}IdeoC {\n  debugger;\n}\nconsole.info(Object.hasOwn(new NbspC(), \"debugger\"), Object.hasOwn(new IdeoC(), \"debugger\"));\n"
+    let typed_repro = "\u{feff}export\u{a0}class\u{3000}BomTyped {\n  debugger?: boolean;\n}\nclass GenericTyped<T extends {}> {\n  debugger?: boolean;\n}\nconst AnonTyped = class<T> {\n  debugger: boolean = true;\n};\nclass ΔTyped { debugger?: boolean; }\nclass \\u0041Typed { debugger: boolean = true; }\nclass \\u{42}Typed { debugger?: boolean; }\nconsole.info(Object.hasOwn(new BomTyped(), \"debugger\"), Object.hasOwn(new GenericTyped(), \"debugger\"), Object.hasOwn(new AnonTyped(), \"debugger\"), Object.hasOwn(new ΔTyped(), \"debugger\"), Object.hasOwn(new \\u0041Typed(), \"debugger\"), Object.hasOwn(new \\u{42}Typed(), \"debugger\"));\n"
     for keep_src in [
         repro.clone(),
         generic_repro.clone(),
         unicode_repro.clone(),
+        bom_repro.clone(),
+        ws_repro.clone(),
+        typed_repro.clone(),
+        "\u{feff}class C { debugger; }\n",
+        "export\u{a0}class C { debugger; }\n",
+        "class\u{3000}C { debugger; }\n",
+        "export\u{1680}class\u{2000}A\u{200a}{\n  debugger;\n}\nexport\u{2028}class\u{2029}B\u{202f}{\n  debugger;\n}\nexport\u{205f}class\u{feff}D {\n  debugger;\n}\n",
         "class Job {\n  static debugger;\n  public readonly debugger!: number;\n}\n",
         "const Job = class {\n  debugger;\n};\n",
         "class Generic<T extends { a: number; b: () => { c: string } }> extends Base<T, { d: boolean }> implements Iface<{ e: number }> {\n  debugger;\n}\n",
@@ -2227,6 +2237,7 @@ priv fn stress5_class_field_debugger() -> bool
         if fix_ts(ts_cfg, "src/job.ts", keep_src) != keep_src { return false }
     }
     // Genuine `debugger;` inside methods, `static { ... }`, arrow field initializers, generic methods named `class`,
+    // non-keyword Unicode/escaped identifiers (`Δclass`, `classΔ`, `\u0041class`, `class\u0041`, `\u{41}class`),
     // or after generic classes MUST still flag and be removed by `--fix`!
     for drop_src in [
         "class Job {\n  run() {\n    debugger;\n  }\n}\n",
@@ -2238,6 +2249,14 @@ priv fn stress5_class_field_debugger() -> bool
         "const Anon = class<T> {\n  fn = () => {\n    debugger;\n  };\n};\n",
         "const obj = {\n  class<T>() {\n    debugger;\n  }\n};\n",
         "const obj = {\n  classΔ() {\n    debugger;\n  }\n};\n",
+        "const obj = {\n  Δclass() {\n    debugger;\n  }\n};\n",
+        "const obj = {\n  class\\u0041() {\n    debugger;\n  }\n};\n",
+        "const obj = {\n  \\u0041class() {\n    debugger;\n  }\n};\n",
+        "const obj = {\n  \\u{41}class() {\n    debugger;\n  }\n};\n",
+        "const Δclass = 1;\nΔclass\n{\n  debugger;\n}\n",
+        "const classΔ = 1;\nclassΔ\n{\n  debugger;\n}\n",
+        "const \\u{41}class = 1;\n\\u{41}class\n{\n  debugger;\n}\n",
+        "const class\\u0041 = 1;\nclass\\u0041\n{\n  debugger;\n}\n",
         "class Generic<T extends {}> {\n  debugger;\n}\ndebugger;\n",
         "class Δ {\n  debugger;\n  run() {\n    debugger;\n  }\n}\n",
         "class \\u0041 {\n  debugger;\n  static {\n    debugger;\n  }\n}\n",
@@ -2260,6 +2279,9 @@ priv fn stress5_class_field_debugger() -> bool
         ("job.js", repro.clone()),
         ("generic.ts", generic_repro.clone()),
         ("unicode_cls.ts", unicode_repro.clone()),
+        ("bom_cls.ts", bom_repro.clone()),
+        ("ws_cls.ts", ws_repro.clone()),
+        ("typed_cls.ts", typed_repro.clone()),
     ])?
     provide { std.sys.Stdio.Capture } {
         if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
@@ -2268,23 +2290,46 @@ priv fn stress5_class_field_debugger() -> bool
     if (pinned(root, "job.js", 65536) ?? "") != repro { return false }
     if (pinned(root, "generic.ts", 65536) ?? "") != generic_repro { return false }
     if (pinned(root, "unicode_cls.ts", 65536) ?? "") != unicode_repro { return false }
+    if (pinned(root, "bom_cls.ts", 65536) ?? "") != bom_repro { return false }
+    if (pinned(root, "ws_cls.ts", 65536) ?? "") != ws_repro { return false }
+    if (pinned(root, "typed_cls.ts", 65536) ?? "") != typed_repro { return false }
     let .Some(job_out) = run_cmd_stdout(root, "node", ["./job.js"]) else { return false }
     if job_out.trim() != "true" { return false }
     let .Some(gen_out) = run_cmd_stdout(root, "node", ["./generic.ts"]) else { return false }
     if gen_out.trim() != "true true" { return false }
     let .Some(uni_out) = run_cmd_stdout(root, "node", ["./unicode_cls.ts"]) else { return false }
     if uni_out.trim() != "true true true" { return false }
+    let .Some(bom_out) = run_cmd_stdout(root, "node", ["./bom_cls.ts"]) else { return false }
+    if bom_out.trim() != "true" { return false }
+    let .Some(ws_out) = run_cmd_stdout(root, "node", ["./ws_cls.ts"]) else { return false }
+    if ws_out.trim() != "true true" { return false }
+    let .Some(typed_out) = run_cmd_stdout(root, "node", ["./typed_cls.ts"]) else { return false }
+    if typed_out.trim() != "true true true true true true" { return false }
     if has_tsc_on_path() {
         for (mode, out_dir) in [("true", "dist_true"), ("false", "dist_false")] {
+            // Strict mode (TS 5.9.3 `--strict` and TS 6.0.3 defaults) on typed class fields (`debugger?: boolean;`, `debugger: boolean = true;`).
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
+                "--verbatimModuleSyntax", mode.clone(), "--outDir", "${out_dir}_strict",
+                "typed_cls.ts",
+            ]) else { return false }
+            let .Some(tout) = run_cmd_stdout(root, "node", ["./${out_dir}_strict/typed_cls.js"]) else { return false }
+            if tout.trim() != "true true true true true true" { return false }
+            // Bare unannotated `debugger;` class fields validated under both TS 5.9.3 and TS 6.0.3 (strict defaults).
             let .Some(_) = run_cmd_stdout(root, "tsc", [
                 "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
+                "--noImplicitAny", "false", "--strictPropertyInitialization", "false",
                 "--verbatimModuleSyntax", mode.clone(), "--outDir", out_dir.clone(),
-                "generic.ts", "unicode_cls.ts",
+                "generic.ts", "unicode_cls.ts", "bom_cls.ts", "ws_cls.ts",
             ]) else { return false }
             let .Some(out) = run_cmd_stdout(root, "node", ["./$out_dir/generic.js"]) else { return false }
             if out.trim() != "true true" { return false }
             let .Some(uout) = run_cmd_stdout(root, "node", ["./$out_dir/unicode_cls.js"]) else { return false }
             if uout.trim() != "true true true" { return false }
+            let .Some(bout) = run_cmd_stdout(root, "node", ["./$out_dir/bom_cls.js"]) else { return false }
+            if bout.trim() != "true" { return false }
+            let .Some(wout) = run_cmd_stdout(root, "node", ["./$out_dir/ws_cls.js"]) else { return false }
+            if wout.trim() != "true true" { return false }
         }
     }
     true
@@ -2570,5 +2615,36 @@ test "Astra QA Re-Check #7: Unicode and \\uXXXX class names protect class-field 
         check_source(ts_cfg, "src/unicode_bad.ts", bad, mut r)
         assert contains_rule(r, "TS_DEBUG_LEFTOVER")
         assert fix_ts(ts_cfg, "src/unicode_bad.ts", bad) != bad
+    }
+}
+test "Astra QA Re-Check #8: UTF-8 BOM and ECMAScript Unicode whitespace around class preserve debugger field" {
+    let ts_cfg = Config { packs: ["ts"] }
+    for keep in [
+        "\u{feff}class C {\n  debugger;\n}\n",
+        "\u{feff}class C { debugger; }\n",
+        "export\u{a0}class C {\n  debugger;\n}\n",
+        "export\u{a0}class C { debugger; }\n",
+        "class\u{3000}C {\n  debugger;\n}\n",
+        "class\u{3000}C { debugger; }\n",
+        "export\u{1680}class\u{2000}A\u{200a}{\n  debugger;\n}\nexport\u{2028}class\u{2029}B\u{202f}{\n  debugger;\n}\nexport\u{205f}class\u{feff}D {\n  debugger;\n}\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ws_cls.ts", keep, mut r)
+        assert !contains_rule(r, "TS_DEBUG_LEFTOVER")
+        assert fix_ts(ts_cfg, "src/ws_cls.ts", keep) == keep
+    }
+    for bad in [
+        "const Δclass = 1;\nΔclass\n{\n  debugger;\n}\n",
+        "const classΔ = 1;\nclassΔ\n{\n  debugger;\n}\n",
+        "const \\u{41}class = 1;\n\\u{41}class\n{\n  debugger;\n}\n",
+        "const class\\u0041 = 1;\nclass\\u0041\n{\n  debugger;\n}\n",
+        "const obj = {\n  Δclass() {\n    debugger;\n  }\n};\n",
+        "const obj = {\n  classΔ() {\n    debugger;\n  }\n};\n",
+        "const obj = {\n  class<T>() {\n    debugger;\n  }\n};\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ws_bad.ts", bad, mut r)
+        assert contains_rule(r, "TS_DEBUG_LEFTOVER")
+        assert fix_ts(ts_cfg, "src/ws_bad.ts", bad) != bad
     }
 }

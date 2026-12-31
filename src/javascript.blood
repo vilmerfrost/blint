@@ -206,6 +206,62 @@ priv fn js_template_expr_end(raw: [u8], start: u64) -> u64 {
     raw.len()
 }
 
+// Return UTF-8 byte length (2 or 3) if `raw[pos..]` starts with an ECMAScript
+// Unicode WhiteSpace or LineTerminator:
+// U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF.
+priv fn js_unicode_ws_len(raw: [u8], pos: u64) -> u64 {
+    let n = raw.len()
+    if pos + 1 < n && raw[pos] == 0xc2u8 && raw[pos + 1] == 0xa0u8 {
+        return 2
+    }
+    if pos + 2 < n {
+        let b0 = raw[pos]
+        let b1 = raw[pos + 1]
+        let b2 = raw[pos + 2]
+        if b0 == 0xefu8 && b1 == 0xbbu8 && b2 == 0xbfu8 { return 3 }
+        if b0 == 0xe1u8 && b1 == 0x9au8 && b2 == 0x80u8 { return 3 }
+        if b0 == 0xe2u8 {
+            if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8au8) || b2 == 0xa8u8 || b2 == 0xa9u8 || b2 == 0xafu8) {
+                return 3
+            }
+            if b1 == 0x81u8 && b2 == 0x9fu8 { return 3 }
+        }
+        if b0 == 0xe3u8 && b1 == 0x80u8 && b2 == 0x80u8 { return 3 }
+    }
+    0
+}
+
+priv fn js_unicode_lt(raw: [u8], pos: u64) -> bool {
+    pos + 2 < raw.len() && raw[pos] == 0xe2u8 && raw[pos + 1] == 0x80u8 &&
+        (raw[pos + 2] == 0xa8u8 || raw[pos + 2] == 0xa9u8)
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    b >= 0x80u8 && b <= 0xbfu8
+}
+
+priv fn js_utf8_char_len(raw: [u8], pos: u64) -> u64 {
+    let n = raw.len()
+    if pos >= n { return 0 }
+    let b0 = raw[pos]
+    if b0 < 0x80u8 { return 1 }
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 && pos + 1 < n && is_utf8_cont(raw[pos + 1]) {
+        return 2
+    }
+    if b0 >= 0xe0u8 && b0 <= 0xefu8 && pos + 2 < n && is_utf8_cont(raw[pos + 1]) && is_utf8_cont(raw[pos + 2]) {
+        let b1 = raw[pos + 1]
+        if (b0 == 0xe0u8 && b1 < 0xa0u8) || (b0 == 0xedu8 && b1 >= 0xa0u8) { return 1 }
+        return 3
+    }
+    if b0 >= 0xf0u8 && b0 <= 0xf4u8 && pos + 3 < n &&
+       is_utf8_cont(raw[pos + 1]) && is_utf8_cont(raw[pos + 2]) && is_utf8_cont(raw[pos + 3]) {
+        let b1 = raw[pos + 1]
+        if (b0 == 0xf0u8 && b1 < 0x90u8) || (b0 == 0xf4u8 && b1 > 0x8fu8) { return 1 }
+        return 4
+    }
+    1
+}
+
 priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsComment>, u32, bool) {
     let tokens: Vec<JsTok> = []
     let comments: Vec<JsComment> = []
@@ -224,7 +280,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
             return (tokens, comments, line, false)
         }
         let b = raw[pos]
-        if b == ' ' || b == '\t' || b == '\r' {
+        if b == ' ' || b == '\t' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 {
             pos = pos + 1u64
             continue
         }
@@ -233,13 +289,24 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
             pos = pos + 1u64
             continue
         }
+        if b >= 0x80u8 {
+            let ws_len = js_unicode_ws_len(raw, pos)
+            if ws_len > 0 {
+                pos = pos + ws_len
+                continue
+            }
+            let ch_len = js_utf8_char_len(raw, pos)
+            tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + ch_len), line, start: pos.to_u32(), end: (pos + ch_len).to_u32() })
+            pos = pos + ch_len
+            continue
+        }
 
         // Single-line comment // ...
         if b == '/' && pos + 1u64 < n && raw[pos + 1u64] == '/' {
             let standalone = js_line_prefix_blank(raw, pos)
             let cstart = pos + 2u64
             pos = pos + 2u64
-            while pos < n && raw[pos] != '\n' {
+            while pos < n && raw[pos] != '\n' && !js_unicode_lt(raw, pos) {
                 pos = pos + 1u64
             }
             let cend = pos
