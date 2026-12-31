@@ -281,7 +281,7 @@ priv fn sota_explain_followups_and_fix() -> bool
     std.sys.Fs.write_atomic(ts_file, "import { keep } from './mod'\nexport const v = keep(1)\n")?
     std.sys.Fs.write_atomic(md_file, "# Notes\n")?
     let _ = commit_fixture(root)?
-    let dirty_ts = "import { keep, unusedOne } from './mod'\nimport { type InlineDead } from './inline'\nimport type { DeadType } from './types'\nexport function run() {\n  console.log('temp')\n  debugger;\n  return keep(2)\n}\n"
+    let dirty_ts = "import { keep, type InlineDead, unusedOne } from './mod'\nimport type { DeadType } from './types'\nexport function run() {\n  console.log('temp')\n  debugger;\n  return keep(2)\n}\n"
     let dirty_md = "# Notes   \r\n```sh\nkeep trailing   \n```\ntail  "
     std.sys.Fs.write_atomic(ts_file, dirty_ts)?
     std.sys.Fs.write_atomic(md_file, dirty_md)?
@@ -382,7 +382,10 @@ priv fn qa_autofix_safety() -> bool {
     if fix_ts(cfg, "app.ts", "import type { Unused } from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.ts", "import type deadDef from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.ts", "import type * as deadNs from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
-    if fix_ts(cfg, "app.ts", "import { type Unused } from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.ts", "import { type Unused } from './types'; export const live = 7;\n") !=
+       "import { type Unused } from './types'; export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.ts", "import { type Unused, used } from './types'; export const live = used;\n") !=
+       "import { used } from './types'; export const live = used;\n" { return false }
     if fix_ts(cfg, "app.js", "import { used, unused } from './lib.js'; export const live = used;\n") !=
        "import { used } from './lib.js'; export const live = used;\n" { return false }
     let md_crlf = "# Title   \r\n```sh\r\nkeep   \r\nline2\r\n```\r\ntail  "
@@ -822,12 +825,14 @@ priv fn side_effect_import_fix_cases() -> bool
     // Partially used value imports drop only the unused binding.
     if fix_ts(cfg, "app.js", "import { used, unused } from './side.js'\nexport const v = used\n") !=
        "import { used } from './side.js'\nexport const v = used\n" { return false }
-    // Purely type-only imports (including all-inline-`type`) delete cleanly when another module marker exists.
+    // Top-level `import type` deletes cleanly when another module marker exists;
+    // all-inline-`type` imports without top-level `import type` stay untouched (diagnostic only)
+    // so both `--verbatimModuleSyntax true` (side effects) and `false` (`.d.ts` erasure) stay sound.
     if fix_ts(cfg, "app.ts", "import type { Unused } from './types'\nexport const v = 1\n") != "export const v = 1\n" { return false }
     if fix_ts(cfg, "app.ts", "import type Unused from './types';\nexport const v = 1\n") != "export const v = 1\n" { return false }
     if fix_ts(cfg, "app.ts", "import type * as Unused from './types'\nexport const v = 1\n") != "export const v = 1\n" { return false }
     if fix_ts(cfg, "app.ts", "import { type Unused, type Other as Alias } from './types';\nexport const v = 1\n") !=
-       "export const v = 1\n" { return false }
+       "import { type Unused, type Other as Alias } from './types';\nexport const v = 1\n" { return false }
 
     // Bare side-effect imports must remain valid & unflagged by `blint check --pack ts`.
     let bare_r = Report {}
@@ -1352,16 +1357,19 @@ priv fn cold_stress4_runtime_fixers() -> bool
     fails { std.sys.IoError, NoAnswer }
 {
     let ts_cfg = Config { packs: ["ts"] }
-    // 1. All-type imports (`import { type Spare } from './side.js'` and `import type ...`) delete cleanly
-    //    when another module marker exists (or emit `export {};` when sole module marker) — NEVER `import './side.js'`.
+    // 1. Top-level `import type ...` deletes cleanly when another module marker exists (or emits `export {};`
+    //    when sole module marker); all-inline-`type` `import { type Spare } from './side.js'` stays untouched
+    //    as a diagnostic (preserving both `--verbatimModuleSyntax true` side effects and `false` `.d.ts` erasure).
     if fix_ts(ts_cfg, "app.ts", "import { type Spare } from './side.js'\nexport const ok = 1\n") !=
-       "export const ok = 1\n" { return false }
+       "import { type Spare } from './side.js'\nexport const ok = 1\n" { return false }
     if fix_ts(ts_cfg, "app.ts", "import { type Spare } from \"./side.js\";\nexport const ok = 1\n") !=
-       "export const ok = 1\n" { return false }
+       "import { type Spare } from \"./side.js\";\nexport const ok = 1\n" { return false }
     if fix_ts(ts_cfg, "app.ts", "import { type Spare } from './side.js'; run()\n") !=
-       "export {}; run()\n" { return false }
+       "import { type Spare } from './side.js'; run()\n" { return false }
     if fix_ts(ts_cfg, "app.ts", "import type { Spare } from './side.js'\nexport const ok = 1\n") !=
        "export const ok = 1\n" { return false }
+    if fix_ts(ts_cfg, "app.ts", "import type { Spare } from './side.js'; run()\n") !=
+       "export {}; run()\n" { return false }
     if fix_ts(ts_cfg, "app.ts", "import type Spare from './side.js';\nexport const ok = 1\n") !=
        "export const ok = 1\n" { return false }
     if fix_ts(ts_cfg, "app.ts", "import type * as NS from './side.js'\nexport const ok = 1\n") !=
@@ -1423,13 +1431,15 @@ priv fn cold_stress4_runtime_fixers() -> bool
     let side_ts = "import { type Spare } from './side.js'\nimport type { Erased } from './types.js'\nexport function record(console) {\n  console.log('saved');\n}\nexport function noisy() {\n  console.log('debug');\n}\n"
     bsafe.fixture.write_fixture_tree(root, [("src/entry.ts", side_ts)])?
     provide { std.sys.Stdio.Capture } {
-        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 1 { return false }
     }
     let after = pinned(root, "src/entry.ts", 65536) ?? ""
-    if !after.starts_with("export function record(console) {\n") { return false }
-    if after.contains("Spare") || after.contains("Erased") || !after.contains("console.log('saved');") || after.contains("console.log('debug');") { return false }
-    provide { std.sys.Stdio.Capture } {
-        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    if !after.starts_with("import { type Spare } from './side.js'\nexport function record(console) {\n") { return false }
+    if after.contains("Erased") || !after.contains("console.log('saved');") || after.contains("console.log('debug');") { return false }
+    let r_after = Report {}
+    check_source(ts_cfg, "src/entry.ts", after, mut r_after)
+    if r_after.findings.len() != 1 || r_after.findings[0].rule != "TS_UNUSED_IMPORT" || r_after.findings[0].symbol != "Spare" {
+        return false
     }
     true
 }
@@ -1708,6 +1718,8 @@ priv fn qa_recheck2_regressions() -> bool
     if fix_ts(ts_cfg, "src/q4.js", "import { \"x-y\" as z } from './side.js';\nexport const ok = 1;\n") !=
        "import './side.js';\nexport const ok = 1;\n" { return false }
     if fix_ts(ts_cfg, "src/q5.ts", "import { type \"x-y\" as console } from './side.js';\nconsole.log('GLOBAL');\n") !=
+       "import { type \"x-y\" as console } from './side.js';\n" { return false }
+    if fix_ts(ts_cfg, "src/q5b.ts", "import type { \"x-y\" as console } from './side.js';\nconsole.log('GLOBAL');\n") !=
        "export {};\n" { return false }
 
     // 3. Mixed import fixed point & `from` / `type` bindings.
@@ -1844,18 +1856,18 @@ priv fn qa_recheck3_regressions() -> bool
         if !r.findings.is_empty() { return false }
         if fix_ts(ts_cfg, "src/qp.ts", keep_src) != keep_src { return false }
     }
-    // Type-only quoted punctuation and `type as as console` must NOT shadow runtime `console`,
-    // and when all bindings are inline-`type` they clean up to `export {};` (never `import './side.js';`).
-    for drop_src in [
-        "import { type \";\" as console } from './side.js';\nconsole.log('GLOBAL');\n",
-        "import { type \"{\" as console } from './side.js';\nconsole.log('GLOBAL');\n",
-        "import { type \"}\" as console } from './side.js';\nconsole.log('GLOBAL');\n",
-        "import { type as as console } from './side.js';\nconsole.log('GLOBAL');\n",
+    // Type-only quoted punctuation and `type as as console` must NOT shadow runtime `console`;
+    // `console.log('GLOBAL');` is removed while all-inline-`type` imports stay untouched (diagnostic only).
+    for (drop_src, expected_after) in [
+        ("import { type \";\" as console } from './side.js';\nconsole.log('GLOBAL');\n", "import { type \";\" as console } from './side.js';\n"),
+        ("import { type \"{\" as console } from './side.js';\nconsole.log('GLOBAL');\n", "import { type \"{\" as console } from './side.js';\n"),
+        ("import { type \"}\" as console } from './side.js';\nconsole.log('GLOBAL');\n", "import { type \"}\" as console } from './side.js';\n"),
+        ("import { type as as console } from './side.js';\nconsole.log('GLOBAL');\n", "import { type as as console } from './side.js';\n"),
     ] {
         let r = Report {}
         check_source(ts_cfg, "src/qp_drop.ts", drop_src, mut r)
         if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
-        if fix_ts(ts_cfg, "src/qp_drop.ts", drop_src) != "export {};\n" { return false }
+        if fix_ts(ts_cfg, "src/qp_drop.ts", drop_src) != expected_after { return false }
     }
 
     // 2. Exact TypeScript `type` modifier grammar in named import specifiers.
@@ -1868,11 +1880,13 @@ priv fn qa_recheck3_regressions() -> bool
     if fix_ts(ts_cfg, "src/t4.ts", "import unused, { type as } from './side.js';\nexport type T = as;\n") !=
        "import { type as } from './side.js';\nexport type T = as;\n" { return false }
     if fix_ts(ts_cfg, "src/t5.ts", "import { type as } from './side.js';\nexport const ok = 1;\n") !=
+       "import { type as } from './side.js';\nexport const ok = 1;\n" { return false }
+    if fix_ts(ts_cfg, "src/t5b.ts", "import type { as } from './side.js';\nexport const ok = 1;\n") !=
        "export const ok = 1;\n" { return false }
     if fix_ts(ts_cfg, "src/t6.ts", "import unused, { type as as Foo } from './side.js';\nexport type T = Foo;\n") !=
        "import { type as as Foo } from './side.js';\nexport type T = Foo;\n" { return false }
     if fix_ts(ts_cfg, "src/t7.ts", "import { type as as Foo } from './side.js';\nexport const ok = 1;\n") !=
-       "export const ok = 1;\n" { return false }
+       "import { type as as Foo } from './side.js';\nexport const ok = 1;\n" { return false }
     if fix_ts(ts_cfg, "src/t8.js", "import unused, { \";\" as a, \"{\" as b, \"}\" as c } from './side.js';\nconsole.info(a, b, c);\n") !=
        "import { \";\" as a, \"{\" as b, \"}\" as c } from './side.js';\nconsole.info(a, b, c);\n" { return false }
     for clean_ts in [
@@ -2022,25 +2036,65 @@ priv fn qa_recheck4_regressions() -> bool {
     true
 }
 
-// Cold Stress Test #5 — Item 1 & 2: pure inline-type imports never become runtime side-effect imports,
-// whole-statement unused TS value imports are skipped (preserving both `--verbatimModuleSyntax` modes),
-// and deleting the sole top-level `import`/`export` in `.ts`/`.tsx`/`.mts`/`.cts` emits `export {};`.
+priv fn run_cmd_stdout(cwd: str, bin: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.cwd = cwd.clone()
+    let owned: Vec<str> = []
+    for a in args { owned.push(a.clone()) }
+    cmd.args = move owned
+    cmd.timeout_ns = 15000000000
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    .Some(res.stdout)
+}
+
+priv fn has_tsc_on_path() -> bool needs { std.sys.Process } {
+    let probe = std.sys.command("tsc")
+    probe.args = ["--version"]
+    probe.timeout_ns = 10000000000
+    let _ = std.sys.Process.run(probe) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    true
+}
+
+// Cold Stress Test #5 — Item 1 & 2 (plus Astra QA P0):
+// - Top-level `import type ...` is always erased under both `--verbatimModuleSyntax true` and `false`
+//   -> deletes cleanly (or replaces with `export {};` when it is the sole top-level module marker in a TS file).
+// - All-inline-type `import { type T } from "..."` (without top-level `import type`) when ALL specifiers are
+//   unused is left untouched as a `TS_UNUSED_IMPORT` diagnostic (neither deleted nor rewritten to `import "..."`),
+//   preserving BOTH `./side.js` side effects under `verbatimModuleSyntax=true` AND `types.d.ts` under `false`!
+// - Partial pruning (e.g. `import { type T, used } from "./mod"`) still safely removes only the unused specifiers.
 priv fn stress5_ts_imports_and_module_markers() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
     let ts_cfg = Config { packs: ["ts"] }
-    // 1. Exact Astra repro: all-inline-type import pointing to `.d.ts` becomes `export {};` (never `import "./types.js";`).
-    let consumer = "import { type T } from \"./types.js\";\nconsole.info(\"ready\");\n"
-    let fixed_consumer = fix_ts(ts_cfg, "consumer.ts", consumer)
-    if fixed_consumer != "export {};\nconsole.info(\"ready\");\n" { return false }
-    if fix_ts(ts_cfg, "consumer.ts", fixed_consumer) != fixed_consumer { return false }
-
-    // Same-line trailing code + sole module marker
-    if fix_ts(ts_cfg, "inline.ts", "import { type T } from \"./types.js\"; console.info(\"ready\");\n") !=
+    // 1. Exact Astra QA P0 repros: all-inline-type imports report TS_UNUSED_IMPORT AND stay safely untouched by `--fix`!
+    let types_consumer = "import { type T } from \"./types.js\";\nconsole.info(\"ready\");\n"
+    let side_consumer = "import { type T } from \"./side.js\";\nconsole.info(\"ready\");\n"
+    for inline_only in [
+        types_consumer.clone(),
+        side_consumer.clone(),
+        "import { type T } from \"./types.js\"; console.info(\"ready\");\n",
+        "import { type T, type U as V } from \"./types.js\";\nexport const ok = 1;\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "consumer.ts", inline_only, mut r)
+        if !contains_rule(r, "TS_UNUSED_IMPORT") { return false }
+        if fix_ts(ts_cfg, "consumer.ts", inline_only) != inline_only { return false }
+    }
+    // Partial pruning of inline `type` alongside a used value specifier still safely prunes only `type T`.
+    if fix_ts(ts_cfg, "src/partial_inline.ts", "import { type T, used } from \"./mod.js\";\nexport const out = used;\n") !=
+       "import { used } from \"./mod.js\";\nexport const out = used;\n" { return false }
+    // Top-level `import type` with trailing code or sole module marker emits `export {};`
+    if fix_ts(ts_cfg, "inline.ts", "import type { T } from \"./types.js\"; console.info(\"ready\");\n") !=
        "export {}; console.info(\"ready\");\n" { return false }
-    // Another top-level export present -> delete cleanly with no redundant `export {};`
-    if fix_ts(ts_cfg, "mod.ts", "import { type T, type U as V } from \"./types.js\";\nexport const ok = 1;\n") !=
+    // Another top-level export present -> top-level `import type` deletes cleanly with no redundant `export {};`
+    if fix_ts(ts_cfg, "mod.ts", "import type { T, U as V } from \"./types.js\";\nexport const ok = 1;\n") !=
        "export const ok = 1;\n" { return false }
     // Whole-statement unused value imports in TS are left untouched (diagnostic only, never bare `import "./mod.js";`)
     for keep_ts in [
@@ -2058,63 +2112,107 @@ priv fn stress5_ts_imports_and_module_markers() -> bool
     // Mixed used-type + unused-value in TS prunes only the unused value without emitting a side-effect import.
     if fix_ts(ts_cfg, "src/mix.ts", "import { type T, unused } from \"./mod.js\";\nexport const x: T = 1;\n") !=
        "import { type T } from \"./mod.js\";\nexport const x: T = 1;\n" { return false }
-    // Vue `<script setup lang="ts">` deletes pure inline-type import cleanly without injecting `export {};`.
-    let vue_src = "<script setup lang=\"ts\">\nimport { type T } from \"./types.js\";\nconsole.info(\"ready\");\n</script>\n"
-    if fix_ts(ts_cfg, "App.vue", vue_src) != "<script setup lang=\"ts\">\nconsole.info(\"ready\");\n</script>\n" { return false }
+    // Vue `<script setup lang="ts">`: top-level `import type` deletes cleanly without injecting `export {};`,
+    // while all-inline-type `import { type T }` stays untouched as a diagnostic.
+    let vue_top_type = "<script setup lang=\"ts\">\nimport type { T } from \"./types.js\";\nconsole.info(\"ready\");\n</script>\n"
+    if fix_ts(ts_cfg, "App.vue", vue_top_type) != "<script setup lang=\"ts\">\nconsole.info(\"ready\");\n</script>\n" { return false }
+    let vue_inline_type = "<script setup lang=\"ts\">\nimport { type T } from \"./types.js\";\nconsole.info(\"ready\");\n</script>\n"
+    if fix_ts(ts_cfg, "App.vue", vue_inline_type) != vue_inline_type { return false }
 
     // 2. Exact Astra TS1280 repro: `namespace App { export const value = 5; }` is NOT a top-level module export!
     let ns_repro = "import type { T } from \"./types.js\";\nnamespace App { export const value = 5; }\nconsole.info(App.value);\n"
     let fixed_ns = fix_ts(ts_cfg, "ns.ts", ns_repro)
     if fixed_ns != "export {};\nnamespace App { export const value = 5; }\nconsole.info(App.value);\n" { return false }
     if fix_ts(ts_cfg, "ns.ts", fixed_ns) != fixed_ns { return false }
-    // Multiple unused type imports with no other top-level import/export -> first deleted, last becomes `export {};`
-    let two_types = "import type { A } from \"./a.js\";\nimport { type B } from \"./b.js\";\nnamespace App { export const value = 5; }\n"
+    // Multiple unused top-level type imports with no other top-level import/export -> first deleted, last becomes `export {};`
+    let two_types = "import type { A } from \"./a.js\";\nimport type { B } from \"./b.js\";\nnamespace App { export const value = 5; }\n"
     if fix_ts(ts_cfg, "two.ts", two_types) != "export {};\nnamespace App { export const value = 5; }\n" { return false }
     // Dynamic `import(...)` and `import.meta` do NOT count as top-level module markers
     let dyn_imp = "import type { T } from \"./types.js\";\nconst load = () => import(\"./lazy.js\");\nconsole.info(import.meta.url, load);\n"
     if fix_ts(ts_cfg, "dyn.ts", dyn_imp) != "export {};\nconst load = () => import(\"./lazy.js\");\nconsole.info(import.meta.url, load);\n" { return false }
 
-    // End-to-end `blint fix --pack ts` + `blint check --pack ts` + live Node execution on `consumer.ts`
-    // (with ONLY `types.d.ts` on disk, NO `types.js`, proving zero `ERR_MODULE_NOT_FOUND`!).
+    // End-to-end `blint fix --pack ts` + `blint check --pack ts` + live `node` + live `tsc` (BOTH
+    // `--verbatimModuleSyntax true` and `false` when `tsc` is on PATH) on both `side_consumer.ts`
+    // (`./side.js` side effect) and `types_consumer.ts` (`types.d.ts` only, no `types.js`).
     let tmp = std.r#test.TempDir.with_prefix("blint-s5-imp")?
     defer std.r#test.TempDir.close(move tmp)?
     let root = tmp.path()
     bsafe.fixture.write_fixture_tree(root, [
         ("package.json", "{\"type\":\"module\"}\n"),
         ("types.d.ts", "export type T = number;\n"),
-        ("consumer.ts", consumer),
+        ("side.ts", "export type T = number;\nconsole.info(\"side\");\n"),
+        ("side.js", "console.info(\"side\");\n"),
+        ("types_consumer.ts", types_consumer.clone()),
+        ("side_consumer.ts", side_consumer.clone()),
         ("ns.ts", ns_repro),
     ])?
     provide { std.sys.Stdio.Capture } {
-        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
-        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 1 { return false }
     }
-    let after_c = pinned(root, "consumer.ts", 65536) ?? ""
-    if after_c != "export {};\nconsole.info(\"ready\");\n" { return false }
+    let after_t = pinned(root, "types_consumer.ts", 65536) ?? ""
+    if after_t != types_consumer { return false }
+    let after_s = pinned(root, "side_consumer.ts", 65536) ?? ""
+    if after_s != side_consumer { return false }
     let after_ns = pinned(root, "ns.ts", 65536) ?? ""
     if after_ns != "export {};\nnamespace App { export const value = 5; }\nconsole.info(App.value);\n" { return false }
-    let node_cmd = std.sys.command("node")
-    node_cmd.cwd = root.clone()
-    node_cmd.args = ["./consumer.ts"]
-    node_cmd.timeout_ns = 15000000000
-    let res = std.sys.Process.run(node_cmd) catch {
-        std.sys.IoError { .. } => return false,
-        std.sys.Nonzero { .. } => return false,
+    // Verify `TS_UNUSED_IMPORT` is still reported on both untouched inline-type imports, while `ns.ts` is 100% clean.
+    let rt = Report {}
+    check_source(ts_cfg, "types_consumer.ts", after_t, mut rt)
+    let rs = Report {}
+    check_source(ts_cfg, "side_consumer.ts", after_s, mut rs)
+    let rns = Report {}
+    check_source(ts_cfg, "ns.ts", after_ns, mut rns)
+    if !contains_rule(rt, "TS_UNUSED_IMPORT") || !contains_rule(rs, "TS_UNUSED_IMPORT") || !rns.findings.is_empty() {
+        return false
     }
-    res.stdout.trim() == "ready"
+    // Live Node direct execution of `side_consumer.ts` proves `./side.js` side effect still runs.
+    let .Some(direct_out) = run_cmd_stdout(root, "node", ["./side_consumer.ts"]) else { return false }
+    if direct_out.trim() != "side\nready" { return false }
+    // Live `tsc` + `node` under BOTH `--verbatimModuleSyntax true` and `false` (when `tsc` is on PATH).
+    if has_tsc_on_path() {
+        let .Some(_) = run_cmd_stdout(root, "tsc", [
+            "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
+            "--verbatimModuleSyntax", "true", "--outDir", "dist_true",
+            "side.ts", "side_consumer.ts", "ns.ts",
+        ]) else { return false }
+        let .Some(s_true) = run_cmd_stdout(root, "node", ["./dist_true/side_consumer.js"]) else { return false }
+        if s_true.trim() != "side\nready" { return false }
+        let .Some(ns_true) = run_cmd_stdout(root, "node", ["./dist_true/ns.js"]) else { return false }
+        if ns_true.trim() != "5" { return false }
+
+        let .Some(_) = run_cmd_stdout(root, "tsc", [
+            "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
+            "--verbatimModuleSyntax", "false", "--outDir", "dist_false",
+            "types_consumer.ts", "ns.ts",
+        ]) else { return false }
+        let .Some(t_false) = run_cmd_stdout(root, "node", ["./dist_false/types_consumer.js"]) else { return false }
+        if t_false.trim() != "ready" { return false }
+        let .Some(ns_false) = run_cmd_stdout(root, "node", ["./dist_false/ns.js"]) else { return false }
+        if ns_false.trim() != "5" { return false }
+    }
+    true
 }
 
-// Cold Stress Test #5 — Item 3: JS/TS class field `debugger;` is NOT a debugger statement.
+// Cold Stress Test #5 — Item 3 (plus Astra QA P1): JS/TS class field `debugger;` is NOT a debugger statement,
+// including generic class declarations (`class Generic<T extends {}>`) and anonymous generic class expressions (`const Anon = class<T>`).
 priv fn stress5_class_field_debugger() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
     let ts_cfg = Config { packs: ["ts"] }
     let repro = "class Job {\n  debugger;\n}\nconsole.info(Object.hasOwn(new Job(), \"debugger\"));\n"
+    let generic_repro = "class Generic<T extends {}> {\n  debugger;\n}\nconst Anon = class<T> {\n  debugger;\n};\nconsole.info(Object.hasOwn(new Generic(), \"debugger\"), Object.hasOwn(new Anon(), \"debugger\"));\n"
     for keep_src in [
         repro.clone(),
+        generic_repro.clone(),
         "class Job {\n  static debugger;\n  public readonly debugger!: number;\n}\n",
         "const Job = class {\n  debugger;\n};\n",
+        "class Generic<T extends { a: number; b: () => { c: string } }> extends Base<T, { d: boolean }> implements Iface<{ e: number }> {\n  debugger;\n}\n",
+        "const Anon = class<T extends { a: number }> extends Base<T> {\n  debugger;\n};\n",
+        "class Sub extends (class Inner<U extends {}> {\n  debugger;\n}) {\n  debugger;\n}\n",
+        "export default class<T extends {}> {\n  debugger;\n}\n",
+        "class DefaultGen<T extends Map<string, number>=Map<string, number>> {\n  debugger;\n}\n",
+        "class console<T extends {}> {\n  debugger;\n  run() { console.log(\"shadowed\"); }\n}\n",
         "class Outer {\n  run() {\n    class Inner {\n      debugger;\n    }\n    return Inner;\n  }\n}\n",
     ] {
         let r = Report {}
@@ -2122,12 +2220,18 @@ priv fn stress5_class_field_debugger() -> bool
         if contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
         if fix_ts(ts_cfg, "src/job.ts", keep_src) != keep_src { return false }
     }
-    // Genuine `debugger;` inside methods, `static { ... }`, arrow field initializers, or after class MUST still flag!
+    // Genuine `debugger;` inside methods, `static { ... }`, arrow field initializers, generic methods named `class`,
+    // or after generic classes MUST still flag and be removed by `--fix`!
     for drop_src in [
         "class Job {\n  run() {\n    debugger;\n  }\n}\n",
         "class Job {\n  static {\n    debugger;\n  }\n}\n",
         "class Job {\n  fn = () => {\n    debugger;\n  };\n}\n",
         "class Job {\n  debugger;\n}\ndebugger;\n",
+        "class Generic<T extends {}> {\n  run() {\n    debugger;\n  }\n}\n",
+        "class Generic<T extends {}> {\n  static {\n    debugger;\n  }\n}\n",
+        "const Anon = class<T> {\n  fn = () => {\n    debugger;\n  };\n};\n",
+        "const obj = {\n  class<T>() {\n    debugger;\n  }\n};\n",
+        "class Generic<T extends {}> {\n  debugger;\n}\ndebugger;\n",
     ] {
         let r = Report {}
         check_source(ts_cfg, "src/job_bad.ts", drop_src, mut r)
@@ -2135,24 +2239,39 @@ priv fn stress5_class_field_debugger() -> bool
         let fixed = fix_ts(ts_cfg, "src/job_bad.ts", drop_src)
         if fixed == drop_src { return false }
     }
-    // Live Node execution check on exact Astra repro after `blint fix --pack ts`.
+    if fix_ts(ts_cfg, "src/gen_outer.ts", "class Generic<T extends {}> {\n  debugger;\n}\ndebugger;\n") !=
+       "class Generic<T extends {}> {\n  debugger;\n}\n" { return false }
+    // Live Node + live `tsc` execution check on exact Astra repros after `blint fix --pack ts`.
     let tmp = std.r#test.TempDir.with_prefix("blint-s5-dbg")?
     defer std.r#test.TempDir.close(move tmp)?
     let root = tmp.path()
-    bsafe.fixture.write_fixture_tree(root, [("package.json", "{\"type\":\"module\"}\n"), ("job.js", repro.clone())])?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("job.js", repro.clone()),
+        ("generic.ts", generic_repro.clone()),
+    ])?
     provide { std.sys.Stdio.Capture } {
         if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
     }
     if (pinned(root, "job.js", 65536) ?? "") != repro { return false }
-    let node_cmd = std.sys.command("node")
-    node_cmd.cwd = root.clone()
-    node_cmd.args = ["./job.js"]
-    node_cmd.timeout_ns = 15000000000
-    let res = std.sys.Process.run(node_cmd) catch {
-        std.sys.IoError { .. } => return false,
-        std.sys.Nonzero { .. } => return false,
+    if (pinned(root, "generic.ts", 65536) ?? "") != generic_repro { return false }
+    let .Some(job_out) = run_cmd_stdout(root, "node", ["./job.js"]) else { return false }
+    if job_out.trim() != "true" { return false }
+    let .Some(gen_out) = run_cmd_stdout(root, "node", ["./generic.ts"]) else { return false }
+    if gen_out.trim() != "true true" { return false }
+    if has_tsc_on_path() {
+        for (mode, out_dir) in [("true", "dist_true"), ("false", "dist_false")] {
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
+                "--verbatimModuleSyntax", mode.clone(), "--outDir", out_dir.clone(),
+                "generic.ts",
+            ]) else { return false }
+            let .Some(out) = run_cmd_stdout(root, "node", ["./$out_dir/generic.js"]) else { return false }
+            if out.trim() != "true true" { return false }
+        }
     }
-    res.stdout.trim() == "true"
+    true
 }
 
 // Cold Stress Test #5 — Item 4: Reopened TypeScript `namespace` inherits exported `console` shadow.
@@ -2377,4 +2496,38 @@ test "Cold Stress Test #5: Blood typed range bounds and nonempty array len preco
 }
 test "Cold Stress Test #5: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress5_regressions()? }
+}
+test "Astra QA P0: compiler-flag-safe inline-type TS imports preserve both verbatimModuleSyntax modes" {
+    let ts_cfg = Config { packs: ["ts"] }
+    for src in [
+        "import { type T } from \"./side.js\";\nconsole.info(\"ready\");\n",
+        "import { type T } from \"./types.js\";\nconsole.info(\"ready\");\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/entry.ts", src, mut r)
+        assert contains_rule(r, "TS_UNUSED_IMPORT")
+        assert fix_ts(ts_cfg, "src/entry.ts", src) == src
+    }
+    assert fix_ts(ts_cfg, "src/entry.ts", "import { type T, used } from \"./mod.js\";\nexport const v = used;\n") ==
+        "import { used } from \"./mod.js\";\nexport const v = used;\n"
+    assert fix_ts(ts_cfg, "src/entry.ts", "import type { T } from \"./types.js\";\nconsole.info(\"ready\");\n") ==
+        "export {};\nconsole.info(\"ready\");\n"
+}
+test "Astra QA P1: generic class headers protect class-field debugger declarations" {
+    let ts_cfg = Config { packs: ["ts"] }
+    for keep in [
+        "class Generic<T extends {}> {\n  debugger;\n}\n",
+        "const Anon = class<T> {\n  debugger;\n};\n",
+        "class Sub<T extends { a: number }> extends Base<T, { b: string }> implements I<{ c: boolean }> {\n  debugger;\n}\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/gen.ts", keep, mut r)
+        assert !contains_rule(r, "TS_DEBUG_LEFTOVER")
+        assert fix_ts(ts_cfg, "src/gen.ts", keep) == keep
+    }
+    let bad = "class Generic<T extends {}> {\n  debugger;\n  run() {\n    debugger;\n  }\n}\n"
+    let r_bad = Report {}
+    check_source(ts_cfg, "src/gen_bad.ts", bad, mut r_bad)
+    assert contains_rule(r_bad, "TS_DEBUG_LEFTOVER")
+    assert fix_ts(ts_cfg, "src/gen_bad.ts", bad) == "class Generic<T extends {}> {\n  debugger;\n  run() {\n  }\n}\n"
 }

@@ -740,6 +740,90 @@ priv fn ts_collect_ns_console_exports(ts: [JsTok], ends: [u64]) -> (Map<u64, str
     (move ns_braces, move ns_exports)
 }
 
+// Skip a balanced `<...>` generic type-parameter/argument list starting at `open_idx`.
+// Jumps over nested `{...}`, `(...)`, and `[...]` via `ends` so object-type constraints like
+// `<T extends { a: number; b: string }>` never trigger early termination.
+priv fn ts_skip_angle_group(ts: [JsTok], ends: [u64], open_idx: u64) -> Option<u64> {
+    if open_idx >= ts.len() || !tok_op(ts[open_idx], "<") { return .None }
+    let adepth: u64 = 1
+    let k = open_idx + 1
+    while k < ts.len() && adepth > 0 {
+        let tk = ts[k]
+        if tok_op(tk, "<") {
+            adepth += 1
+            k += 1
+            continue
+        }
+        if tok_op(tk, ">") || tok_op(tk, ">=") {
+            adepth -= 1
+            k += 1
+            continue
+        }
+        if ends[k] < ts.len() {
+            k = ends[k] + 1
+            continue
+        }
+        if tok_punct(tk, ";") || tok_punct(tk, "}") || tok_punct(tk, ")") || tok_punct(tk, "]") {
+            return .None
+        }
+        k += 1
+    }
+    if adepth == 0 { .Some(k) } else { .None }
+}
+
+// Locate the opening `{` of a JS/TS `class` declaration or expression body starting at `class_idx`.
+// Tracks balanced `<...>` generic headers (`class Generic<T extends {}>`, `const Anon = class<T>`,
+// and generic `extends`/`implements` clauses) while rejecting generic methods like `{ class<T>() {} }`.
+priv fn ts_class_body_brace(ts: [JsTok], ends: [u64], class_idx: u64) -> Option<u64> {
+    let k = class_idx + 1
+    if k >= ts.len() { return .None }
+    if tok_non_str_one(ts[k], ["(", ")", "[", "]", ":", ",", "}", "=", ";", "?", "!", ".", "?."]) {
+        return .None
+    }
+    if ts[k].kind == JTK_IDENT && !is_one(ts[k].text, ["extends", "implements"]) {
+        k += 1
+    }
+    if k < ts.len() && tok_op(ts[k], "<") {
+        let .Some(after_gen) = ts_skip_angle_group(ts, ends, k) else { return .None }
+        k = after_gen
+    }
+    if k >= ts.len() { return .None }
+    if tok_punct(ts[k], "{") {
+        return if ends[k] < ts.len() { .Some(k) } else { .None }
+    }
+    if !tok_ident(ts[k], "extends") && !tok_ident(ts[k], "implements") {
+        return .None
+    }
+    let adepth: u64 = 0
+    while k < ts.len() {
+        let tk = ts[k]
+        if adepth == 0 {
+            if tok_punct(tk, "{") {
+                return if ends[k] < ts.len() { .Some(k) } else { .None }
+            }
+            if tok_punct(tk, ";") || tok_punct(tk, "}") || tok_punct(tk, ")") || tok_punct(tk, "]") {
+                return .None
+            }
+        }
+        if tok_op(tk, "<") {
+            adepth += 1
+            k += 1
+            continue
+        }
+        if adepth > 0 && (tok_op(tk, ">") || tok_op(tk, ">=")) {
+            adepth -= 1
+            k += 1
+            continue
+        }
+        if ends[k] < ts.len() {
+            k = ends[k] + 1
+            continue
+        }
+        k += 1
+    }
+    .None
+}
+
 // Compute per-token masks for:
 // 1. positions where identifier `console` is shadowed (params, destructuring, `const`/`let`/`var`,
 //    function/class/namespace declarations, reopened namespace `export`s, or value imports);
@@ -862,22 +946,17 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
             }
         }
         // Class declaration/expression: track body brace & optional `class console`
-        if t.text == "class" &&
-           !(i + 1 < ts.len() && tok_non_str_one(ts[i + 1], ["(", ":", ",", "}", "=", ";", "<"])) {
+        if t.text == "class" {
             let is_decl = ts_is_decl_head(ts, i, cur_blk, pdepth)
-            let k = i + 1
-            let named_console = k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "console"
-            while k < ts.len() && !tok_punct(ts[k], "{") && !tok_punct(ts[k], ";") {
-                if ends[k] < ts.len() { k = ends[k] }
-                k += 1
-            }
-            if k < ts.len() && tok_punct(ts[k], "{") && ends[k] < ts.len() {
-                let _ = class_braces.insert(k)
+            let named_console = i + 1 < ts.len() && ts[i + 1].kind == JTK_IDENT && ts[i + 1].text == "console"
+            if ts_class_body_brace(ts, ends, i) is .Some(body_open) {
+                let _ = class_braces.insert(body_open)
                 if has_console && named_console {
                     if is_decl { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
-                    else { ts_mark_shadow(mut shadowed, k, ends[k] + 1) }
+                    else { ts_mark_shadow(mut shadowed, body_open, ends[body_open] + 1) }
                 }
-            } else if has_console && named_console && is_decl {
+            } else if has_console && named_console && is_decl &&
+                      !(i + 1 < ts.len() && tok_non_str_one(ts[i + 1], ["(", ":", ",", "}", "=", ";"])) {
                 ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close)
             }
             i += 1

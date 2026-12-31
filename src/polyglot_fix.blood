@@ -428,9 +428,12 @@ priv fn remove_or_preserve_module_import(raw_line: str, indent: str, ts: [JsTok]
 }
 
 // Rewrite a single-line ES import by dropping unused bindings without altering runtime side effects:
-// - Pure type-only imports (`import type ...` OR all-inline-`type` like `import { type T } from './types.js'`)
-//   are deleted cleanly (or replaced with `export {};` if deleting the last module marker in a TS file);
-//   they NEVER rewrite to a runtime side-effect `import './types.js'`.
+// - Top-level `import type ...` is always erased under both `--verbatimModuleSyntax true` and `false`,
+//   so it deletes cleanly (or replaces with `export {};` if deleting the last module marker in a TS file).
+// - All-inline-type imports without top-level `import type` (e.g. `import { type T } from './side.js'`)
+//   are left untouched (diagnostic only) when ALL specifiers are unused: deleting would drop `./side.js`
+//   under `verbatimModuleSyntax=true`, while rewriting to `import './types.js'` would break `.d.ts`-only
+//   targets under `verbatimModuleSyntax=false`. Partial pruning (e.g. `import { type T, used }`) still runs.
 // - Whole-statement unused value imports in TypeScript (`.ts`/`.tsx`/`.mts`/`.cts` or `<script lang="ts">`)
 //   are left untouched (diagnostic only) so both `--verbatimModuleSyntax true` and `false` preserve exact
 //   runtime behavior; in JavaScript (`.js`/`.jsx`/`.mjs`/`.cjs`) they rewrite to bare `import './side.js'`.
@@ -532,10 +535,10 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>, is_ts: bool, preser
         let (kept, dropped, has_value_spec, _) = parse_named_import_specs(raw_line, ts, j, ends[j], is_type, unused)
         if !dropped { return .None }
         if kept.is_empty() {
-            if is_type || !has_value_spec {
+            if is_type {
                 return remove_or_preserve_module_import(raw_line, indent, ts, from_idx, has_trailing, preserve_module, mut module_markers)
             }
-            if is_ts { return .None }
+            if is_ts || !has_value_spec { return .None }
             return bare_side_effect_import(raw_line, indent, ts, from_idx)
         }
         let from_at = ts[from_idx].start.to_u64()

@@ -295,7 +295,7 @@ priv fn torture() -> u8 needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, std
         "side-effect-safe unused imports, .key property access precision, and Python error/clock polish",
         "lockfile SRI hashes, benign UI/storage keys, TS literal array loops, and Python clock/assertion precision",
         "verbatimModuleSyntax side effects, shadowed console protection, secrets prose/placeholder/echo precision, and Python imported-const/or/except/walrus polish",
-        "Cold Stress Test #5 precision & autofix (all-type/value TS imports, TS1280 export {}, class field debugger, reopened namespace console, non-leaking blint-ok, Blood typed ranges & array len)"]
+        "Cold Stress Test #5 precision & autofix (compiler-flag-safe TS imports, TS1280 export {}, generic class-field debugger, reopened namespace console, non-leaking blint-ok, Blood typed ranges & array len)"]
     let passed: u64 = 0
     for i in 0..names.len() {
         let ok = match i {
