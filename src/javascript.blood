@@ -44,6 +44,8 @@ priv struct JsTok {
     pub kind: u8,
     pub text: str,
     pub line: u32,
+    pub start: u32 = 0,
+    pub end: u32 = 0,
 }
 
 priv struct JsComment {
@@ -196,7 +198,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
         if b == '/' && (pos == 0 || raw[pos - 1] != '<') && prev_allows_regex(tokens) {
             let end = regex_end(raw, pos)
             if end > pos {
-                tokens.push(JsTok { kind: JTK_REGEX, text: "/re/", line })
+                tokens.push(JsTok { kind: JTK_REGEX, text: "/re/", line, start: pos.to_u32(), end: end.to_u32() })
                 pos = end
                 continue
             }
@@ -205,6 +207,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
         // String literal '...' or "..."
         if b == '\'' || b == '"' {
             let sline = line
+            let tok_start = pos
             let q = b
             let sstart = pos + 1u64
             pos = pos + 1u64
@@ -231,18 +234,19 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 pos = pos + 1u64
             }
             if send == n { return (tokens, comments, line, false) }
-            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, sstart, send), line: sline })
+            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, sstart, send), line: sline, start: tok_start.to_u32(), end: pos.to_u32() })
             continue
         }
 
         // Template literal `...` (strictly linear bounded scan, skips ${...} cleanly)
         if b == '`' {
             let tline = line
+            let tok_start = pos
             let tstart = pos + 1u64
             let tend = js_binding_end(raw, tstart, '`', mut line)
             if tend == n { return (tokens, comments, line, false) }
             pos = tend + 1
-            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, tstart, tend), line: tline })
+            tokens.push(JsTok { kind: JTK_STR, text: slice_to_str(raw, tstart, tend), line: tline, start: tok_start.to_u32(), end: pos.to_u32() })
             continue
         }
 
@@ -253,7 +257,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
             while pos < n && is_ident_cont(raw[pos]) {
                 pos = pos + 1u64
             }
-            tokens.push(JsTok { kind: JTK_IDENT, text: slice_to_str(raw, start, pos), line })
+            tokens.push(JsTok { kind: JTK_IDENT, text: slice_to_str(raw, start, pos), line, start: start.to_u32(), end: pos.to_u32() })
             continue
         }
 
@@ -266,7 +270,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 || raw[pos] == 'b' || raw[pos] == 'B' || raw[pos] == 'n' || raw[pos] == 'e' || raw[pos] == 'E') {
                 pos = pos + 1u64
             }
-            tokens.push(JsTok { kind: JTK_NUM, text: slice_to_str(raw, start, pos), line })
+            tokens.push(JsTok { kind: JTK_NUM, text: slice_to_str(raw, start, pos), line, start: start.to_u32(), end: pos.to_u32() })
             continue
         }
 
@@ -280,7 +284,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 || (b == '?' && b1 == '?' && b2 == '=')
                 || (b == '&' && b1 == '&' && b2 == '=')
                 || (b == '|' && b1 == '|' && b2 == '=') {
-                tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + 3u64), line })
+                tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + 3u64), line, start: pos.to_u32(), end: (pos + 3u64).to_u32() })
                 pos = pos + 3u64
                 continue
             }
@@ -296,7 +300,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 || (b == '-' && b1 == '=') || (b == '*' && b1 == '=')
                 || (b == '/' && b1 == '=') || (b == '%' && b1 == '=')
                 || (b == '*' && b1 == '*') {
-                tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + 2u64), line })
+                tokens.push(JsTok { kind: JTK_OP, text: slice_to_str(raw, pos, pos + 2u64), line, start: pos.to_u32(), end: (pos + 2u64).to_u32() })
                 pos = pos + 2u64
                 continue
             }
@@ -308,7 +312,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
         } else {
             JTK_OP
         }
-        tokens.push(JsTok { kind: tk_kind, text: slice_to_str(raw, pos, pos + 1u64), line })
+        tokens.push(JsTok { kind: tk_kind, text: slice_to_str(raw, pos, pos + 1u64), line, start: pos.to_u32(), end: (pos + 1u64).to_u32() })
         pos = pos + 1u64
     }
     (tokens, comments, line, true)

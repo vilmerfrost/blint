@@ -64,7 +64,7 @@ struct Options {
 }
 priv fn usage() -> NoAnswer { NoAnswer { why: HELP } }
 priv fn bad_value(flag: str, value: str, expected: str) -> NoAnswer {
-    let safe = display_path(bsafe.redact.redact(value))
+    let safe = display_path(redact_text(value))
     NoAnswer { why: "invalid $flag '$safe' (expected $expected)" }
 }
 
@@ -257,7 +257,7 @@ priv fn run_counted(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 {
     provide { CountStdout(total) } {
         try { run(args)? } catch {
-            NoAnswer { why } => { std.sys.Stdio.eprintln("blint: $why"); 2 },
+            NoAnswer { why } => { std.sys.Stdio.eprintln("blint: ${redact_text(why)}"); 2 },
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("blint: I/O failed"); 2 },
         }
     }

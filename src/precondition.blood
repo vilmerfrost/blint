@@ -248,23 +248,113 @@ priv fn guarded_nonempty_var(ts: [JsTok], ends: [u64], i: u64, a: u64, b: u64, p
     ""
 }
 
-// Invalidate known-nonempty local variables when mutated (clear/pop/remove/del/slice/reassign).
-priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool, in_branch: bool, mut known: Set<str>) {
+// Invalidate `var_name` and every variable sharing its alias group from `known`.
+priv fn invalidate_known_group(var_name: str, mut known: Set<str>, group: Map<str, u64>) {
+    let _ = known.remove(var_name)
+    let gid = group.get(var_name) ?? 0u64
+    if gid != 0 {
+        let drop: Vec<str> = []
+        for (name, g) in group.entries() {
+            if g == gid { drop.push(name.clone()) }
+        }
+        for name in drop { let _ = known.remove(name) }
+    }
+}
+
+priv fn assign_rhs_ident(ts: [JsTok], ends: [u64], start: u64, end: u64) -> Option<str> {
+    let a = start
+    let b = end
+    while a + 2 <= b && token_at(ts, a, "(") && ends[a] + 1 == b {
+        a += 1
+        b -= 1
+    }
+    if a + 1 == b && ts[a].kind == JTK_IDENT { .Some(ts[a].text.clone()) } else { .None }
+}
+
+priv fn bind_assigned_var(lhs: str, ts: [JsTok], ends: [u64], rhs_start: u64, rhs_end: u64,
+                          mut known: Set<str>, mut group: Map<str, u64>, mut next_gid: u64) {
+    if assign_rhs_ident(ts, ends, rhs_start, rhs_end) is .Some(rhs_name) {
+        if rhs_name == lhs { return }
+        let gid = group.get(rhs_name) ?? 0u64
+        if gid != 0 {
+            group.insert(lhs.clone(), gid)
+        } else if known.contains(rhs_name) {
+            next_gid += 1
+            group.insert(rhs_name.clone(), next_gid)
+            group.insert(lhs.clone(), next_gid)
+        } else {
+            let _ = group.remove(lhs)
+        }
+        if known.contains(rhs_name) { let _ = known.insert(lhs.clone()) } else { let _ = known.remove(lhs) }
+        return
+    }
+    let _ = group.remove(lhs)
+    if nonempty_iterable(ts, ends, rhs_start, rhs_end, known) {
+        next_gid += 1
+        group.insert(lhs.clone(), next_gid)
+        let _ = known.insert(lhs.clone())
+    } else {
+        let _ = known.remove(lhs)
+    }
+}
+
+priv fn track_branch_alias(ts: [JsTok], ends: [u64], k: u64, a: u64, b: u64, py: bool,
+                           known: Set<str>, mut bgroup: Map<str, u64>, mut next_gid: u64) {
+    if k >= b || ts[k].kind != JTK_IDENT { return }
+    let w = ts[k].text
+    let lhs = ""
+    let eq = b
+    if !py && is_one(w, ["const", "let", "var"]) && k + 3 < b && ts[k + 1].kind == JTK_IDENT {
+        lhs = ts[k + 1].text.clone()
+        eq = k + 2
+        if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, b) }
+    } else if (k == a || token_at(ts, k - 1, ";") || token_at(ts, k - 1, "{") || token_at(ts, k - 1, "}") || ts[k - 1].line < ts[k].line) &&
+              !is_one(w, ["if", "for", "while", "def", "function", "return", "assert", "class", "with", "try", "except", "elif", "else", "from", "import", "del", "const", "let", "var", "throw", "delete", "export"]) {
+        lhs = w.clone()
+        eq = k + 1
+        if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, b) }
+    }
+    if lhs.is_empty() || eq + 1 >= b || !token_at(ts, eq, "=") { return }
+    let rhs_end = eq + 1
+    while rhs_end < b && !token_at(ts, rhs_end, ";") && (py || ts[rhs_end].line == ts[eq + 1].line) {
+        if ends[rhs_end] < b { rhs_end = ends[rhs_end] }
+        rhs_end += 1
+    }
+    if assign_rhs_ident(ts, ends, eq + 1, rhs_end) is .Some(rhs_name) {
+        if rhs_name == lhs { return }
+        let gid = bgroup.get(rhs_name) ?? 0u64
+        if gid != 0 {
+            bgroup.insert(move lhs, gid)
+        } else if known.contains(rhs_name) {
+            next_gid += 1
+            bgroup.insert(move rhs_name, next_gid)
+            bgroup.insert(move lhs, next_gid)
+        } else {
+            let _ = bgroup.remove(lhs)
+        }
+    } else {
+        let _ = bgroup.remove(lhs)
+    }
+}
+
+// Invalidate known-nonempty local variables (and any aliases) when mutated (clear/pop/remove/del/slice/aug-assign/reassign).
+priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool, in_branch: bool,
+                          mut known: Set<str>, group: Map<str, u64>) {
     if k >= limit || ts[k].kind != JTK_IDENT { return }
     let w = ts[k].text
     if (py && w == "del") || (!py && w == "delete") {
         let p = k + 1
         while p < limit && !token_at(ts, p, ";") && (py || ts[p].line == ts[k].line) {
-            if ts[p].kind == JTK_IDENT && known.contains(ts[p].text) &&
+            if ts[p].kind == JTK_IDENT && (known.contains(ts[p].text) || group.contains(ts[p].text)) &&
                (p == k + 1 || is_one(ts[p - 1].text, [",", "("])) {
-                let _ = known.remove(ts[p].text)
+                invalidate_known_group(ts[p].text, mut known, group)
             }
             if is_one(ts[p].text, ["[", "{"]) && ends[p] < limit { p = ends[p] }
             p += 1
         }
         return
     }
-    if !known.contains(w) { return }
+    if !known.contains(w) && !group.contains(w) { return }
     if k + 3 < limit && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT && token_at(ts, k + 3, "(") {
         let m = ts[k + 2].text
         let mutates = if py {
@@ -273,24 +363,25 @@ priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool
         } else {
             is_one(m, ["clear", "pop", "shift", "splice", "delete"])
         }
-        if mutates { let _ = known.remove(w); return }
+        if mutates { invalidate_known_group(w, mut known, group); return }
     }
     if !py && k + 2 < limit && sequence(ts, k + 1, [".", "length"]) {
         let shrunk = (k + 3 < limit && is_one(ts[k + 3].text, ["=", "-=", "/=", "%=", "++", "--"])) ||
             (k > 0 && is_one(ts[k - 1].text, ["++", "--"]))
-        if shrunk { let _ = known.remove(w); return }
+        if shrunk { invalidate_known_group(w, mut known, group); return }
     }
     if py && k + 1 < limit && token_at(ts, k + 1, "[") && ends[k + 1] < limit {
         let close = ends[k + 1]
         if close + 1 < limit && token_at(ts, close + 1, "=") && has_top_level_tok(ts, ends, k + 2, close, ":") {
-            let _ = known.remove(w)
+            invalidate_known_group(w, mut known, group)
             return
         }
     }
     let eq = k + 1
     if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, limit) }
-    if eq < limit && is_one(ts[eq].text, ["-=", "&=", "^="]) {
-        let _ = known.remove(w)
+    if eq < limit && (is_one(ts[eq].text, ["*=", "/=", "//=", "%=", "-=", "&=", "^=", ">>=", "<<=", "**=", "@="]) ||
+        (is_one(ts[eq].text, ["&", "^", ">", "<", "**"]) && eq + 1 < limit && is_one(ts[eq + 1].text, ["=", ">="]))) {
+        invalidate_known_group(w, mut known, group)
         return
     }
     if in_branch && eq + 1 < limit && token_at(ts, eq, "=") {
@@ -305,10 +396,13 @@ priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool
     }
 }
 
-priv fn invalidate_mutated_known(ts: [JsTok], ends: [u64], a: u64, b: u64, py: bool, mut known: Set<str>) {
+priv fn invalidate_mutated_known(ts: [JsTok], ends: [u64], a: u64, b: u64, py: bool,
+                                 mut known: Set<str>, group: Map<str, u64>, mut next_gid: u64) {
     if known.is_empty() { return }
+    let bgroup = group.clone()
     for k in a..b {
-        check_mutation_at(ts, ends, k, b, py, true, mut known)
+        track_branch_alias(ts, ends, k, a, b, py, known, mut bgroup, mut next_gid)
+        check_mutation_at(ts, ends, k, b, py, true, mut known, bgroup)
     }
 }
 
@@ -319,6 +413,8 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
     let checked = false
     let condition = end
     let known = Set.new<str>()
+    let group = Map.new<str, u64>()
+    let next_gid: u64 = 0
     let i = start
     while i < end {
         if ts[i].kind != JTK_IDENT { i += 1; continue }
@@ -335,12 +431,11 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                         if ends[rhs_end] < end { rhs_end = ends[rhs_end] }
                         rhs_end += 1
                     }
-                    if nonempty_iterable(ts, ends, eq + 1, rhs_end, known) { known.insert(ts[i + 1].text.clone()) }
-                    else { let _ = known.remove(ts[i + 1].text) }
+                    bind_assigned_var(ts[i + 1].text, ts, ends, eq + 1, rhs_end, mut known, mut group, mut next_gid)
                 }
             }
         }
-        // Track plain JS/TS reassignments (`items = items.filter(...)`, `items = []`)
+        // Track plain JS/TS reassignments (`items = items.filter(...)`, `items = []`, `alias = items`)
         if !py && i + 2 < end && (i == start || token_at(ts, i - 1, ";") || token_at(ts, i - 1, "{") || token_at(ts, i - 1, "}") || ts[i - 1].line < ts[i].line) &&
            !is_one(word, ["if", "for", "while", "function", "return", "const", "let", "var", "class", "try", "catch", "else", "import", "export", "throw", "delete"]) {
             if token_at(ts, i + 1, "=") {
@@ -349,11 +444,10 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                     if ends[rhs_end] < end { rhs_end = ends[rhs_end] }
                     rhs_end += 1
                 }
-                if nonempty_iterable(ts, ends, i + 2, rhs_end, known) { known.insert(word.clone()) }
-                else { let _ = known.remove(word) }
+                bind_assigned_var(word, ts, ends, i + 2, rhs_end, mut known, mut group, mut next_gid)
             }
         }
-        // Track Python local assignments to non-empty literals: `cases = ("a", "b")`
+        // Track Python local assignments to non-empty literals or aliases: `cases = ("a", "b")`, `alias = items`
         if py && i + 2 < end && (i == start || token_at(ts, i - 1, ";") || token_at(ts, i - 1, "{") || ts[i - 1].line < ts[i].line) &&
            !is_one(word, ["if", "for", "while", "def", "return", "assert", "class", "with", "try", "except", "elif", "else", "from", "import", "del"]) {
             let eq = i + 1
@@ -364,12 +458,11 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                     if ends[rhs_end] < end { rhs_end = ends[rhs_end] }
                     rhs_end += 1
                 }
-                if nonempty_iterable(ts, ends, eq + 1, rhs_end, known) { known.insert(word.clone()) }
-                else { let _ = known.remove(word) }
+                bind_assigned_var(word, ts, ends, eq + 1, rhs_end, mut known, mut group, mut next_gid)
             }
         }
-        // Invalidate known non-empty variables on in-place mutation (`items.clear()`, `del items[0]`, etc.)
-        check_mutation_at(ts, ends, i, end, py, false, mut known)
+        // Invalidate known non-empty variables (and aliases) on in-place mutation (`items.clear()`, `items *= 0`, `del items[0]`, etc.)
+        check_mutation_at(ts, ends, i, end, py, false, mut known, group)
         if is_one(word, ["def","function"]) {
             if py {
                 if py_suite(ts, ends, i+1) is .Some(pair) { i = std.num.max(i+1, pair.1); continue }
@@ -387,12 +480,16 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                 let guaranteed = guaranteed_branch(ts, ends, i, pair.0, known)
                 if word == "if" {
                     let gvar = guarded_nonempty_var(ts, ends, i, pair.0, pair.1, py)
-                    if !gvar.is_empty() { known.insert(move gvar) }
+                    if !gvar.is_empty() {
+                        next_gid += 1
+                        group.insert(gvar.clone(), next_gid)
+                        known.insert(move gvar)
+                    }
                 }
                 while arm < end {
                     let (a,b) = bounds
                     if b > end { return }
-                    invalidate_mutated_known(ts, ends, a, b, py, mut known)
+                    invalidate_mutated_known(ts, ends, a, b, py, mut known, group, mut next_gid)
                     let asserted = false
                     for j in a..b {
                         if !assertion_start(ts, j) { continue }

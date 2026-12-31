@@ -343,13 +343,40 @@ priv fn qa_autofix_safety() -> bool {
         "console.log(yield item)\n",
         "console.log(delete obj.k)\n",
         "console.log(`v=$${queue.pop()}`)\n",
+        "const x = 1 ===\n  console.log(1);\n",
+        "const x = 1 !==\n  console.log(1);\n",
+        "const x = 1 ==\n  console.log(1);\n",
+        "const x = 1 !=\n  console.log(1);\n",
+        "console.log(1)\n  || retry();\n",
+        "console.log(1)\n  && retry();\n",
+        "console.log(1)\n  ?? fallback();\n",
+        "console.log(1)\n  ? a() : b();\n",
+        "console.log(1)\n  + 2;\n",
+        "console.log(1)\n  .toString();\n",
+        "console.log(1)\n  ?.foo;\n",
+        "console.log(1)\n  [0];\n",
+        "console.log(1)\n  (x);\n",
+        "console.log(1)\n  === undefined;\n",
+        "const x = 1 ===\n  /* comment */\n  console.log(1);\n",
+        "console.log(1)\n  /* comment */\n  || retry();\n",
+        "console.log(obj.x)\n",
+        "console.log(obj?.x)\n",
+        "console.log(arr[0])\n",
+        "console.log(...xs)\n",
+        "console.debug(a, ...xs)\n",
+        "console.log(a + b)\n",
     ]
     for src in keep_untouched {
         if fix_ts(cfg, "app.js", src) != src { return false }
     }
-    let pure_src = "export function f(x: number, obj: { name: string }) {\n  console.log('hi', x, obj.name)\n  console.debug(123)\n  return x\n}\n"
-    if fix_ts(cfg, "app.ts", pure_src) != "export function f(x: number, obj: { name: string }) {\n  return x\n}\n" { return false }
+    let pure_src = "export function f(x: number, ok: boolean) {\n  console.log('debug', 123, ok)\n  console.debug(true, false, null, undefined)\n  console.log()\n  console.log(`raw`)\n  return x\n}\n"
+    if fix_ts(cfg, "app.ts", pure_src) != "export function f(x: number, ok: boolean) {\n  return x\n}\n" { return false }
     if fix_ts(cfg, "app.js", "import { unused } from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import { unused } /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import { used, unused } /* from 'other'; */ from './lib.js'; export const live = used;\n") !=
+       "import { used } from './lib.js'; export const live = used;\n" { return false }
+    if fix_ts(cfg, "app.js", "import deadDef /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.js", "import * as deadNs /* from 'other'; */ from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.js", "import deadDef from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.js", "import * as deadNs from './lib.js'; export const live = 7;\n") != "export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.js", "import { used, unused } from './lib.js'; export const live = used;\n") !=
@@ -473,10 +500,19 @@ priv fn qa_vacuous_privacy_polish() -> bool
         ("test_m.py", "def test_cond_clear(flag):\n    items = [1]\n    if flag:\n        items.clear()\n    for x in items:\n        assert x\n"),
         ("a.test.ts", "it('pop', () => { let items = [1]; items.pop(); for (const x of items) { expect(x).toBe(1); } });"),
         ("a.test.ts", "it('filter', () => { let items = [1]; items = items.filter(Boolean); for (const x of items) { expect(x).toBe(1); } });"),
+        ("test_m.py", "def test_imul():\n    items = [1]\n    items *= 0\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_alias_clear():\n    items = [1]\n    alias = items\n    alias.clear()\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_alias_chain():\n    items = [1]\n    a = items\n    b = a\n    b.pop()\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_alias_branch(flag):\n    items = [1]\n    alias = items\n    if flag:\n        alias.clear()\n    for x in items:\n        assert x\n"),
+        ("test_m.py", "def test_alias_in_branch(flag):\n    items = [1]\n    if flag:\n        alias = items\n        alias.clear()\n    for x in items:\n        assert x\n"),
+        ("a.test.ts", "it('alias pop', () => { const items = [1]; const alias = items; alias.pop(); for (const x of items) { expect(x).toBe(1); } });"),
     ]
     for (p, src) in mut_cases {
         let r = contract_hits(p, src)
         if r.findings.len() != 1 || r.findings[0].rule != "VACUOUS_PRECONDITION_ASSERT" { return false }
+    }
+    if !contract_hits("test_m.py", "def test_alias_rebind():\n    items = [1]\n    alias = items\n    alias = []\n    for x in items:\n        assert x\n").findings.is_empty() {
+        return false
     }
 
     // 8b. Non-statement `debugger` usages must NOT trigger TS_DEBUG_LEFTOVER, while real `debugger;` must.
@@ -489,13 +525,28 @@ priv fn qa_vacuous_privacy_polish() -> bool
     check_source(Config { packs: ["ts"] }, "a.ts", "export function f() { debugger; return 1 }\n", mut real_dbg)
     if real_dbg.findings.len() != 1 || real_dbg.findings[0].rule != "TS_DEBUG_LEFTOVER" { return false }
 
-    // 7. Relative traversal home path redaction in symbol & --handle output (while normal src/home/ stays).
+    // 7. Relative traversal home path redaction in symbol, evidence, why & --handle output (while normal src/home/ stays).
     if redact_home_traversals("src/home/index.ts") != "src/home/index.ts" { return false }
+    if redact_home_traversals("./src/home/index.ts") != "./src/home/index.ts" { return false }
+    if redact_home_traversals("/src/home/index.ts") != "/src/home/index.ts" { return false }
+    for leak in [
+        "./../../../../Users/QAPlaceholder99/fixtures/readme.md",
+        "./Users/QAPlaceholder99/fixtures/readme.md",
+        "./home/QAPlaceholder99/notes.md",
+        "/Users/QAPlaceholder99/fixtures/readme.md",
+        "/home/QAPlaceholder99/notes.md",
+        "file:///Users/QAPlaceholder99/fixtures/readme.md",
+        "Users/QAPlaceholder99/fixtures/readme.md",
+        "home/QAPlaceholder99/notes.md",
+    ] {
+        if redact_text(leak).contains("QAPlaceholder99") { return false }
+    }
+    if bad_value("--repo", "./../../../../Users/QAPlaceholder99/repo", "dir").why.contains("QAPlaceholder99") { return false }
     let tmp = std.r#test.TempDir.with_prefix("blint-qa-priv")?
     defer std.r#test.TempDir.close(move tmp)?
     let root = tmp.path()
     bsafe.fixture.write_fixture_tree(root, [
-        ("two words.ts", "// See [x](../../../../Users/QAPlaceholder99/fixtures/readme.md)\n// And [y](../../home/QAPlaceholder99/notes.md)\nexport const ok = 1\n"),
+        ("two words.ts", "// See [x](../../../../Users/QAPlaceholder99/fixtures/readme.md)\n// And [y](../../home/QAPlaceholder99/notes.md)\n// And [z](./../../../../Users/QAPlaceholder99/fixtures/readme.md)\nexport const ok = 1\n"),
     ])?
     provide { std.sys.Stdio.Capture } {
         if run(["check", "--repo", root.clone(), "--pack", "ts", "--handle"])? != 1 { return false }
@@ -505,7 +556,12 @@ priv fn qa_vacuous_privacy_polish() -> bool
         }
         let .Ok(env) = try bsafe.handle.decode_envelope(raw) else { return false }
         let .Ok(p) = try std.json.decode<HandleReport>(env.payload_json) else { return false }
-        if p.findings.len() != 2 || p.findings[0].symbol != "[HOME]" || p.findings[1].symbol != "[HOME]" { return false }
+        if p.findings.len() != 3 || p.findings[0].symbol != "[HOME]" || p.findings[1].symbol != "[HOME]" || p.findings[2].symbol != "[HOME]" {
+            return false
+        }
+        for h in p.findings {
+            if h.evidence.contains("QAPlaceholder99") || !h.evidence.contains("[HOME]") { return false }
+        }
         // 8a. Shell-quoted filename with spaces in follow_ups[]
         let has_quoted = for cmd in p.follow_ups {
             if cmd == "bcode read 'two words.ts' --lines 1..11" { break true }
@@ -524,12 +580,48 @@ priv fn qa_vacuous_privacy_polish() -> bool
     true
 }
 
-// Torture #51: Independent QA audit regression suite (all 8 items).
+// QA Re-Check #1 Item 6: Vue contract precision (directory-scoped imports, <template>-only scan, aliased imports).
+priv fn qa_vue_contract_precision() -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-qa-vue-prec")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    bsafe.fixture.write_fixture_tree(root, [
+        ("a/Card.vue", "<template><div /></template>\n<script setup lang=\"ts\">\ndefineProps<{ title?: string }>()\n</script>\n"),
+        ("b/Card.vue", "<template><div /></template>\n<script setup lang=\"ts\">\ndefineProps<{ title?: string }>()\n</script>\n"),
+        ("b/Parent.vue", "<template><Card /></template>\n<script setup lang=\"ts\">\nimport Card from './Card.vue'\n</script>\n"),
+        ("a/ScriptStr.vue", "<template><div /></template>\n<script setup lang=\"ts\">\nimport Card from './Card.vue'\nexport const html = '<Card />'\n</script>\n"),
+        ("a/AliasedPascal.vue", "<template><MyCard /></template>\n<script setup lang=\"ts\">\nimport MyCard from './Card.vue'\n</script>\n"),
+        ("a/AliasedKebab.vue", "<template><my-card /></template>\n<script setup lang=\"ts\">\nimport MyCard from './Card.vue'\n</script>\n"),
+        ("a/DirectGood.vue", "<template><Card title=\"ok\" /></template>\n<script setup lang=\"ts\">\nimport Card from './Card.vue'\n</script>\n"),
+    ])?
+    let _ = commit_fixture(root)?
+    // Tighten ONLY a/Card.vue!
+    bsafe.fixture.write_fixture_tree(root, [
+        ("a/Card.vue", "<template><div /></template>\n<script setup lang=\"ts\">\ndefineProps<{ title: string }>()\n</script>\n"),
+    ])?
+    let r = review(Options { repo: root.clone(), base: "HEAD" })?
+    let saw_pascal = false
+    let saw_kebab = false
+    for h in r.findings {
+        if h.rule != "PR_VUE_PROP_CONTRACT" { continue }
+        if h.path == "b/Parent.vue" || h.path == "a/ScriptStr.vue" || h.path == "a/DirectGood.vue" { return false }
+        if h.path == "a/AliasedPascal.vue" && h.symbol.contains("MyCard") && h.symbol.contains("title") { saw_pascal = true }
+        if h.path == "a/AliasedKebab.vue" && h.symbol.contains("my-card") && h.symbol.contains("title") { saw_kebab = true }
+    }
+    saw_pascal && saw_kebab
+}
+
+// Torture #51: Independent QA audit regression suite (all items).
 priv fn sota_qa_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
-    qa_autofix_safety() && qa_line_shifts_and_review_fix()? && qa_contracts_and_api()? && qa_vacuous_privacy_polish()?
+    qa_autofix_safety() && qa_line_shifts_and_review_fix()? && qa_contracts_and_api()? &&
+        qa_vue_contract_precision()? && qa_vacuous_privacy_polish()?
 }
 
 test "SOTA Vue script setup visibility and symbol names" { assert sota_vue_visibility_and_symbols()? }
@@ -549,6 +641,9 @@ test "QA review line-shift stability and hunk-scoped review --fix" {
 }
 test "QA public API and cross-file contract edge cases" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_contracts_and_api()? }
+}
+test "QA Vue contract precision (dir-scoped imports, template-only, aliases)" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_vue_contract_precision()? }
 }
 test "QA vacuous mutation invalidation, home traversal privacy, follow-ups and debugger" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_vacuous_privacy_polish()? }

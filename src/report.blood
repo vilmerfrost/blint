@@ -83,18 +83,23 @@ priv fn path_sep_len(tok: [u8], pos: u64) -> u64 {
     0
 }
 
+priv fn skip_path_seps(tok: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < tok.len() {
+        let extra = path_sep_len(tok, p)
+        if extra == 0 { break }
+        p += extra
+    }
+    p
+}
+
 priv fn has_home_segment(tok: [u8], pos: u64, require_slash_after: bool) -> bool {
     let after = if starts_at(tok, pos, "Users") { pos + 5 }
         else if starts_at(tok, pos, "home") { pos + 4 }
         else { return false }
     let sep = path_sep_len(tok, after)
     if sep == 0 { return false }
-    let p = after + sep
-    while p < tok.len() {
-        let extra = path_sep_len(tok, p)
-        if extra == 0 { break }
-        p += extra
-    }
+    let p = skip_path_seps(tok, after + sep)
     let name_start = p
     while p < tok.len() && path_sep_len(tok, p) == 0 { p += 1 }
     if p == name_start { return false }
@@ -105,25 +110,43 @@ priv fn has_home_segment(tok: [u8], pos: u64, require_slash_after: bool) -> bool
 }
 
 priv fn is_home_traversal_token(tok: [u8]) -> bool {
-    if has_home_segment(tok, 0, true) { return true }
-    let has_parent = starts_at(tok, 0, "../") || starts_at(tok, 0, "..\\") ||
-        starts_at_ci(tok, 0, "..%2f") || starts_at_ci(tok, 0, "..%5c")
-    if !has_parent { return false }
-    let i: u64 = 0
-    while i < tok.len() {
-        let sep = path_sep_len(tok, i)
-        if sep > 0 {
-            let next = i + sep
-            while next < tok.len() {
-                let extra = path_sep_len(tok, next)
-                if extra == 0 { break }
-                next += extra
-            }
-            if has_home_segment(tok, next, false) { return true }
-            i = next
-            continue
+    let n = tok.len()
+    if n == 0 { return false }
+    // Leading separator(s): `/Users/<name>`, `/home/<name>`, `\Users\<name>`, `///Users/<name>`, `//host/Users/<name>`
+    let sep0 = path_sep_len(tok, 0)
+    if sep0 > 0 {
+        let after_seps = skip_path_seps(tok, 0)
+        if has_home_segment(tok, after_seps, false) { return true }
+        if after_seps > sep0 {
+            let host_end = after_seps
+            while host_end < n && path_sep_len(tok, host_end) == 0 { host_end += 1 }
+            let host = tok[after_seps..host_end]
+            let is_unc = tok[0] == '\\' || starts_at_ci(tok, 0, "%5c")
+            if (is_unc || starts_at_ci(host, 0, "localhost") && host.len() == 9) &&
+               has_home_segment(tok, skip_path_seps(tok, host_end), false) { return true }
         }
-        i += 1
+        return false
+    }
+    // Relative dot/parent prefixes (`./`, `../`, `./../../../../`, `foo/../../`) or bare `Users/<name>/` / `home/<name>/`.
+    // Preserves normal repo paths like `src/home/index.ts`, `./src/home/index.ts`, and `home/index.ts`.
+    let pos: u64 = 0
+    let saw_parent = false
+    let all_dots = true
+    while pos < n {
+        let seg_start = pos
+        while pos < n && path_sep_len(tok, pos) == 0 { pos += 1 }
+        let seg = tok[seg_start..pos]
+        if all_dots {
+            if has_home_segment(tok, seg_start, !saw_parent) { return true }
+        } else if saw_parent {
+            if has_home_segment(tok, seg_start, false) { return true }
+        }
+        if same(seg, "..") {
+            saw_parent = true
+        } else if !same(seg, ".") {
+            all_dots = false
+        }
+        pos = skip_path_seps(tok, pos)
     }
     false
 }
@@ -139,6 +162,16 @@ priv fn redact_home_traversals(text: str) -> str {
             out.push_byte(raw[i])
             i += 1
             continue
+        }
+        if starts_at_ci(raw, i, "file:") && i + 5 < raw.len() && path_sep_len(raw, i + 5) > 0 {
+            let end = i + 5
+            while end < raw.len() && !is_path_boundary(raw[end]) { end += 1 }
+            if is_home_traversal_token(raw[i + 5..end]) {
+                out.push_str("[HOME]")
+                changed = true
+                i = end
+                continue
+            }
         }
         let start = i
         while i < raw.len() && !is_path_boundary(raw[i]) { i += 1 }

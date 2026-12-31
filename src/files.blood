@@ -255,12 +255,12 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
     let out = Report {}
     let f = bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, opt.repo, path, MAX_SOURCE_BYTES) catch {
         bsafe.pinned.PinnedError.TooLarge { .. } => {
-            out.warnings.push("Skipped file over 8 MiB: ${display_path(bsafe.redact.redact(path))}")
+            out.warnings.push("Skipped file over 8 MiB: ${display_path(redact_text(path))}")
             return out
         },
         err => {
             let why = err.message()
-            emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", bsafe.redact.redact(why)), path, "")
+            emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", redact_text(why)), path, "")
             return out
         }
     }

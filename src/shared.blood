@@ -43,7 +43,7 @@ priv fn handle_output(command: str, report: Report, opt: Options) -> str
 {
     let page_opt = opt.clone()
     resolve_read_followup(report, mut page_opt)
-    let payload = redact_home_traversals(bsafe.handle.strip_home_paths(std.json.encode(handle_page(detail_page(report, page_opt)))))
+    let payload = redact_text(std.json.encode(handle_page(detail_page(report, page_opt))))
     let repo = short_hash(std.sys.Fs.resolve(opt.repo) ?? opt.repo.clone())
     let tree = short_hash("${report.base}\0${report.input_hash}")
     let receipt = bsafe.handle.HandleEnvelope {

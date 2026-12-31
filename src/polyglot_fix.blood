@@ -63,32 +63,33 @@ priv fn fix_docs(text: str) -> str {
     fix_docs_scoped(text, .None)
 }
 
-// Verify arguments inside `console.log(...)` / `console.debug(...)` are side-effect-free
-// (literals, identifiers, property reads, pure operators — never calls, mutations, or keywords).
+// Strictly conservative purity check for `console.log(...)` / `console.debug(...)`:
+// ONLY allow primitive literals (string, raw template with zero `${...}`, number,
+// true/false/null/undefined), empty args, or plain local identifiers (no `.prop`,
+// `?.prop`, `[...]`, `...xs`, calls, operators, or assignments).
+priv fn is_pure_log_atom(has_bt: bool, t: JsTok) -> bool {
+    if t.kind == JTK_NUM { return true }
+    if t.kind == JTK_STR {
+        return !(has_bt && t.text.contains(r#"${"#))
+    }
+    if t.kind == JTK_IDENT {
+        return !is_one(t.text, ["new", "await", "yield", "delete", "function", "class", "import", "eval", "super"])
+    }
+    false
+}
+
 priv fn is_pure_log_args(raw_line: str, ts: [JsTok], start: u64, end: u64) -> bool {
+    if start == end { return true }
     let has_bt = raw_line.contains("`")
+    let expect_arg = true
     for k in start..end {
         let t = ts[k]
-        if is_one(t.text, ["=", "+=", "-=", "*=", "/=", "%=", "??=", "||=", "&&=", "++", "--", "=>"]) {
-            return false
-        }
-        if t.kind == JTK_IDENT && is_one(t.text, ["new", "await", "yield", "delete", "function", "class", "import", "eval"]) {
-            return false
-        }
-        if t.text == "(" {
-            // Only allow grouping parens, never function/method calls (`fn()`, `a.b()`, `a?.()`, `a[0]()`, `(f)()`).
-            if k > start && !is_one(ts[k - 1].text, [
-                ",", "(", "[", "{", ":", "?", "+", "-", "*", "/", "%", "**",
-                "==", "===", "!=", "!==", "<", "<=", ">", ">=", "&&", "||", "??", "!", "~", "..."
-            ]) {
-                return false
-            }
-        }
-        if has_bt && t.kind == JTK_STR {
-            if t.text.contains(r#"${"#) { return false }
-            if k > start && (ts[k - 1].kind == JTK_IDENT || is_one(ts[k - 1].text, [")", "]", "}"])) {
-                return false
-            }
+        if expect_arg {
+            if !is_pure_log_atom(has_bt, t) { return false }
+            expect_arg = false
+        } else {
+            if t.kind != JTK_PUNCT || t.text != "," { return false }
+            expect_arg = true
         }
     }
     true
@@ -115,9 +116,54 @@ priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
     is_pure_log_args(raw_line, ts, 4, close)
 }
 
-// Collect 1-based line numbers whose immediately preceding code token is a braceless
-// control-flow/arrow header or expression continuation where deleting the line would
-// corrupt JS syntax or semantics.
+priv fn is_safe_prev_delete_tok(ts: [JsTok], open_of: [u64], p: u64) -> bool {
+    let pt = ts[p]
+    if pt.kind == JTK_PUNCT {
+        if is_one(pt.text, [";", "{", "}", "]"]) { return true }
+        if pt.text == ")" {
+            let op = open_of[p]
+            if op >= ts.len() { return false }
+            if op > 0 && is_one(ts[op - 1].text, ["if", "for", "while", "with", "switch", "catch"]) {
+                return false
+            }
+            if op > 1 && ts[op - 1].text == "await" && ts[op - 2].text == "for" {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+    if pt.kind == JTK_NUM || pt.kind == JTK_STR || pt.kind == JTK_REGEX { return true }
+    if pt.kind == JTK_IDENT {
+        return !is_one(pt.text, [
+            "else", "do", "return", "throw", "yield", "await", "export", "default", "case",
+            "in", "of", "instanceof", "typeof", "void", "delete", "new",
+            "const", "let", "var", "function", "class", "extends", "implements",
+            "import", "from", "as", "satisfies", "try", "catch", "finally",
+            "if", "for", "while", "with", "switch", "async", "static",
+            "public", "private", "protected", "readonly", "abstract", "declare",
+            "type", "interface", "enum", "namespace", "module", "keyof", "infer",
+            "break", "continue"
+        ])
+    }
+    false
+}
+
+priv fn is_next_continuation_tok(nt: JsTok) -> bool {
+    if nt.kind == JTK_IDENT {
+        return is_one(nt.text, ["in", "instanceof", "else", "catch", "finally", "as", "satisfies"])
+    }
+    is_one(nt.text, [
+        "||", "&&", "??", "?", ":", ".", "?.", "[", "(",
+        "+", "-", "*", "/", "%", "**",
+        "===", "!==", "==", "!=", "<", ">", "<=", ">=",
+        ",", ")", "]", "&", "|", "^",
+        "=", "+=", "-=", "*=", "/=", "%=", "??=", "||=", "&&=", "=>"
+    ])
+}
+
+// Collect 1-based line numbers whose immediately preceding OR immediately following
+// significant code token prevents safely deleting the line as a standalone statement.
 priv fn collect_unsafe_delete_lines(src: [u8], start_line: u32, mut unsafe: Set<u64>) -> bool {
     let (ts, _, _, ok) = lex_js(src, start_line, MAX_TOKENS)
     if !ok { return false }
@@ -127,26 +173,17 @@ priv fn collect_unsafe_delete_lines(src: [u8], start_line: u32, mut unsafe: Set<
     for i in 0..ts.len() {
         if ends[i] < ts.len() { open_of[ends[i]] = i }
     }
-    for i in 1..ts.len() {
-        if ts[i].line == ts[i - 1].line { continue }
-        let p = i - 1
-        let pt = ts[p]
-        let need_stmt = is_one(pt.text, [
-            "else", "do", "return", "throw", "yield", "await", "export", "default", "case",
-            "=>", "?", ":", "&&", "||", "??", ",", "=", "+=", "-=", "*=", "/=", "%=", "??=", "||=", "&&=",
-            "(", "[", "+", "-", "*", "/", "%", "**", "!", "~", ".", "?."
-        ])
-        if !need_stmt && pt.text == ")" {
-            let op = open_of[p]
-            if op >= ts.len() {
-                need_stmt = true
-            } else if op > 0 && is_one(ts[op - 1].text, ["if", "for", "while", "with"]) {
-                need_stmt = true
-            } else if op > 1 && ts[op - 1].text == "await" && ts[op - 2].text == "for" {
-                need_stmt = true
-            }
-        }
-        if need_stmt { unsafe.insert(ts[i].line.to_u64()) }
+    let i: u64 = 0
+    while i < ts.len() {
+        let line = ts[i].line
+        let first = i
+        while i + 1 < ts.len() && ts[i + 1].line == line { i += 1 }
+        let last = i
+        let prev_safe = if first == 0 { true } else { is_safe_prev_delete_tok(ts, open_of, first - 1) }
+        let next_cont = last + 1 < ts.len() && (is_next_continuation_tok(ts[last + 1]) ||
+            (ts[last + 1].kind == JTK_STR && ts[last + 1].start.to_u64() < src.len() && src[ts[last + 1].start.to_u64()] == '`'))
+        if !prev_safe || next_cont { unsafe.insert(line.to_u64()) }
+        i += 1
     }
     true
 }
@@ -196,33 +233,20 @@ priv fn unsafe_delete_lines_for_file(path: str, text: str) -> (Set<u64>, bool) {
     (move unsafe, all_ok)
 }
 
-// Given the byte offset of `from` in an ES import statement, find the byte immediately
-// after the module string literal and its trailing `;`.
-priv fn import_stmt_end_byte(raw_line: str, from_at: u64) -> Option<u64> {
-    let n = raw_line.len()
-    let pos = from_at + 4
-    while pos < n && is_one_byte(raw_line.byte(pos), " \t") { pos += 1 }
-    if pos >= n { return .None }
-    let q = raw_line.byte(pos)
-    if q != '\'' && q != '"' { return .None }
-    pos += 1
-    while pos < n {
-        let c = raw_line.byte(pos)
-        if c == '\\' { pos += 2; continue }
-        if c == q { pos += 1; break }
-        pos += 1
+// Locate the byte immediately after the import statement's terminating `;` using
+// lex_js token spans (naturally skipping `/* ... */`, `//`, and string literals).
+priv fn import_stmt_end_byte(ts: [JsTok], from_idx: u64, raw_len: u64) -> Option<u64> {
+    if from_idx + 2 >= ts.len() || ts[from_idx + 1].kind != JTK_STR || ts[from_idx + 2].text != ";" {
+        return .None
     }
-    if pos > n || raw_line.byte(pos - 1) != q { return .None }
-    while pos < n && is_one_byte(raw_line.byte(pos), " \t") { pos += 1 }
-    if pos >= n || raw_line.byte(pos) != ';' { return .None }
-    .Some(pos + 1)
+    let semi_end = ts[from_idx + 2].end.to_u64()
+    if semi_end > raw_len { return .None }
+    .Some(semi_end)
 }
 
-priv fn strip_import_prefix(raw_line: str, indent: str, has_trailing: bool, search_from: u64) -> Option<str> {
+priv fn strip_import_prefix(raw_line: str, indent: str, ts: [JsTok], from_idx: u64, has_trailing: bool) -> Option<str> {
     if !has_trailing { return .Some("") }
-    let from_at = find_word(raw_line, search_from, "from", true)
-    if from_at == NOPOS { return .None }
-    let .Some(semi_end) = import_stmt_end_byte(raw_line, from_at) else { return .None }
+    let .Some(semi_end) = import_stmt_end_byte(ts, from_idx, raw_line.len()) else { return .None }
     let rest_start = semi_end
     while rest_start < raw_line.len() && is_one_byte(raw_line.byte(rest_start), " \t") { rest_start += 1 }
     let rest = raw_line[rest_start..raw_line.len()]
@@ -235,7 +259,7 @@ priv fn strip_import_prefix(raw_line: str, indent: str, has_trailing: bool, sear
 priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     if raw_line.contains("blint-ok:") { return .None }
     let t = raw_line.trim()
-    if !t.starts_with("import ") || !t.contains(" from ") { return .None }
+    if !t.starts_with("import") || !t.contains("from") { return .None }
     let (ts, _, _, ok) = lex_js(raw_line, 1, 256)
     if !ok || ts.len() < 4 || ts[0].text != "import" { return .None }
     let f = Facts {}
@@ -258,11 +282,11 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     let is_type = false
     if j < from_idx && ts[j].text == "type" { is_type = true; j += 1 }
     if j + 1 == from_idx && ts[j].kind == JTK_IDENT {
-        if unused.contains(ts[j].text) { return strip_import_prefix(raw_line, indent, has_trailing, indent_end + 6) }
+        if unused.contains(ts[j].text) { return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing) }
         return .None
     }
     if j + 3 == from_idx && ts[j].text == "*" && ts[j + 1].text == "as" && ts[j + 2].kind == JTK_IDENT {
-        if unused.contains(ts[j + 2].text) { return strip_import_prefix(raw_line, indent, has_trailing, indent_end + 6) }
+        if unused.contains(ts[j + 2].text) { return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing) }
         return .None
     }
     // Handle `import { A, B as C } from '...'` (pure named imports on one line)
@@ -287,14 +311,12 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
             } else { k += 1 }
         }
         if !dropped { return .None }
-        let close_brace = std.bytes.find_byte(raw_line, indent_end, raw_line.len(), '}')
-        if close_brace >= raw_line.len() { return .None }
-        if kept.is_empty() { return strip_import_prefix(raw_line, indent, has_trailing, close_brace + 1) }
-        let from_at = find(raw_line, close_brace + 1, " from ")
-        if from_at == NOPOS { return .None }
+        if kept.is_empty() { return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing) }
+        let from_at = ts[from_idx].start.to_u64()
+        if from_at >= raw_line.len() { return .None }
         let tail = raw_line[from_at..raw_line.len()]
         let type_kw = if is_type { "type " } else { "" }
-        return .Some("${indent}import ${type_kw}{ ${std.text.join(kept, ", ")} }$tail")
+        return .Some("${indent}import ${type_kw}{ ${std.text.join(kept, ", ")} } $tail")
     }
     .None
 }

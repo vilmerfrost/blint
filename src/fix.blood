@@ -73,7 +73,7 @@ priv fn receipts(path: str, before: str, after: str, preview: bool) -> Vec<Edit>
         a_lines.push(after[s..p].clone())
     }
     let edits: Vec<Edit> = []
-    let safe_path = bsafe.redact.redact(path)
+    let safe_path = redact_text(path)
     // Fast same-line-count path (preserves exact byte deltas for whitespace fixes)
     if b_lines.len() == a_lines.len() {
         for i in 0..b_lines.len() {

@@ -377,15 +377,83 @@ priv fn scan_repo_for_route(cfg: Config, target_path: str, src: str, rem: Remove
     }
 }
 
-priv fn scan_vue_parent_contracts(cfg: Config, target_path: str, src: str, chg: VueContractChange, mut out: Report) {
-    if target_path == chg.source_file || !path_contains_tag(src, chg.comp_name, chg.kebab_name) { return }
-    let raw: [u8] = src
-    let c = VueCursor {}
-    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
-    while c.pos < raw.len() {
+priv fn vue_add_tag_names(local_name: str, mut tags: Set<str>) {
+    if local_name.is_empty() { return }
+    let _ = tags.insert(local_name.clone())
+    let kb = to_kebab(local_name)
+    if !kb.is_empty() { let _ = tags.insert(move kb) }
+}
+
+priv fn collect_vue_imported_tags(target_path: str, body: [u8], chg: VueContractChange, mut tags: Set<str>) {
+    let (ts, _, _, ok) = lex_js(body, 1, MAX_TOKENS)
+    if !ok { return }
+    let i: u64 = 0
+    while i < ts.len() {
+        if ts[i].kind != JTK_IDENT || ts[i].text != "import" { i += 1; continue }
+        if i + 1 < ts.len() && is_one(ts[i + 1].text, ["(", "."]) { i += 1; continue }
+        let j = i + 1
+        if j < ts.len() && ts[j].text == "type" { i = j + 1; continue }
+        if j < ts.len() && ts[j].kind == JTK_STR { i = j + 1; continue }
+        let from_idx = ts.len()
+        let k = j
+        while k < ts.len() {
+            if ts[k].kind == JTK_IDENT && ts[k].text == "from" { from_idx = k; break }
+            if ts[k].text == ";" { break }
+            k += 1
+        }
+        if from_idx == ts.len() || from_idx + 1 >= ts.len() || ts[from_idx + 1].kind != JTK_STR {
+            i += 1
+            continue
+        }
+        let spec = ts[from_idx + 1].text
+        let stmt_end = from_idx + 2
+        if stmt_end < ts.len() && ts[stmt_end].text == ";" { stmt_end += 1 }
+        if js_import_matches_file(target_path, spec, chg.source_file) {
+            let p = j
+            while p < from_idx {
+                if ts[p].text == "{" {
+                    p += 1
+                    while p < from_idx && ts[p].text != "}" {
+                        if ts[p].text == "type" && p + 1 < from_idx && ts[p + 1].kind == JTK_IDENT { p += 2; continue }
+                        if ts[p].kind == JTK_IDENT {
+                            let imported = ts[p].text
+                            let local = imported.clone()
+                            if p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                                local = ts[p + 2].text.clone()
+                                p += 3
+                            } else { p += 1 }
+                            if imported == "default" || imported == chg.comp_name {
+                                vue_add_tag_names(local, mut tags)
+                            }
+                        } else { p += 1 }
+                    }
+                } else if ts[p].text == "*" && p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                    p += 3
+                } else if ts[p].kind == JTK_IDENT {
+                    vue_add_tag_names(ts[p].text, mut tags)
+                    p += 1
+                } else {
+                    p += 1
+                }
+            }
+        }
+        i = stmt_end
+    }
+}
+
+priv fn scan_vue_template_range(cfg: Config, target_path: str, raw: [u8], start_pos: u64, end_pos: u64, start_line: u32,
+                                chg: VueContractChange, matched_tags: Set<str>, mut out: Report) {
+    let c = VueCursor { pos: start_pos, line: start_line }
+    while c.pos < end_pos {
         if starts_at(raw, c.pos, "<!--") {
             let end = find(raw, c.pos + 4, "-->")
-            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            vue_advance(raw, mut c, if end == NOPOS { end_pos } else { std.num.min(end + 3, end_pos) })
+            continue
+        }
+        if starts_at(raw, c.pos, "{{") {
+            let line = c.line
+            let end = js_binding_end(raw, c.pos + 2, '}', mut line)
+            vue_advance(raw, mut c, if end >= end_pos { end_pos } else { end + 2 })
             continue
         }
         if raw[c.pos] != '<' {
@@ -395,12 +463,12 @@ priv fn scan_vue_parent_contracts(cfg: Config, target_path: str, src: str, chg: 
         }
         let tag_line = c.line.to_u64()
         c.pos += 1
-        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        if c.pos >= end_pos || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
         let tstart = c.pos
         c.pos = vue_tag_end(raw, tstart)
         let name = slice_to_str(raw, tstart, c.pos)
         let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
-        if tag.name != chg.comp_name && tag.name != chg.kebab_name { continue }
+        if !matched_tags.contains(tag.name) { continue }
         let has_spread = vue_has_attr(tag.attrs, ["v-bind"])
         for rp in chg.removed_props {
             let kb = to_kebab(rp)
@@ -434,8 +502,67 @@ priv fn scan_vue_parent_contracts(cfg: Config, target_path: str, src: str, chg: 
     }
 }
 
-priv fn path_contains_tag(src: str, pascal: str, kebab: str) -> bool {
-    src.contains("<$pascal") || (!kebab.is_empty() && src.contains("<$kebab"))
+priv fn scan_vue_parent_contracts(cfg: Config, target_path: str, src: str, chg: VueContractChange, mut out: Report) {
+    if target_path == chg.source_file || !src.contains("<template") || !src.contains("import") { return }
+    let raw: [u8] = src
+    let templates: Vec<(u64, u64, u32)> = []
+    let matched_tags = Set.new<str>()
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        if tag.self_closing { continue }
+        if tag.name == "template" {
+            let body_start = c.pos
+            let body_line = c.line
+            if vue_find_close(raw, body_start, "template") is .Some(close_at) {
+                templates.push((body_start, close_at, body_line))
+                vue_advance(raw, mut c, close_at)
+            }
+        } else if tag.name == "script" {
+            let body_start = c.pos
+            let end = body_start
+            while end < raw.len() {
+                end = std.bytes.find_byte(raw, end, raw.len(), '<')
+                if end == raw.len() { break }
+                let next = end + 8
+                if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+                end += 1
+            }
+            collect_vue_imported_tags(target_path, raw[body_start..end], chg, mut matched_tags)
+            vue_advance(raw, mut c, end)
+        } else if is_one(tag.name, ["style", "textarea"]) {
+            let end = c.pos
+            let close_pat = "</${tag.name}"
+            while end < raw.len() {
+                end = std.bytes.find_byte(raw, end, raw.len(), '<')
+                if end == raw.len() { break }
+                if starts_at(raw, end, close_pat) { break }
+                end += 1
+            }
+            vue_advance(raw, mut c, end)
+        }
+    }
+    if matched_tags.is_empty() { return }
+    for tpl in templates {
+        scan_vue_template_range(cfg, target_path, raw, tpl.0, tpl.1, tpl.2, chg, matched_tags, mut out)
+    }
 }
 
 priv fn normalize_rel_path(path: str) -> Option<str> {
