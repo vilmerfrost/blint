@@ -290,3 +290,49 @@ priv fn reconstruct_before_from_after(after_text: str, df: DiffFile) -> Option<s
     }
     .Some(std.text.from_utf8_lossy(out.view_of()))
 }
+
+/// Apply the hunks forward to the text before the change. `.None` when the text does not fit the diff.
+priv fn reconstruct_after_from_before(before_text: str, df: DiffFile) -> Option<str> {
+    if df.is_deleted && df.hunks.is_empty() {
+        return if before_text.is_empty() { .Some("") } else { .None }
+    }
+    if df.is_new && df.hunks.is_empty() { return .Some("") }
+    let before: Vec<str> = if df.is_new { [] } else { split_lines(before_text) }
+    let out = std.bytes.Bytes.with_capacity(before_text.len() + 256)
+    let at: u64 = 0
+    for h in df.hunks {
+        // A hunk without old lines names the line before it.
+        let start = h.old_start.to_u64()
+        if h.old_count > 0 {
+            if start == 0 { return .None }
+            start -= 1
+        }
+        if start < at || start > before.len() { return .None }
+        while at < start {
+            out.push_str(before[at])
+            out.push_byte('\n')
+            at += 1
+        }
+        for row in h.raw_lines {
+            let mark = row.byte(0)
+            if mark != '+' {
+                if at >= before.len() || before[at] != row[1..row.len()] { return .None }
+                at += 1
+            }
+            if mark != '-' {
+                out.push_str(row[1..row.len()])
+                out.push_byte('\n')
+            }
+        }
+    }
+    while at < before.len() {
+        out.push_str(before[at])
+        out.push_byte('\n')
+        at += 1
+    }
+    let untouched = !before_text.is_empty() && !before_text.ends_with("\n") && !df.old_missing_lf
+    if (df.new_missing_lf || untouched) && !out.is_empty() {
+        return .Some(std.text.from_utf8_lossy(out.view_of()[0..out.len() - 1]))
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}

@@ -46,6 +46,7 @@ priv struct JsTok {
     pub line: u32,
     pub start: u32 = 0,
     pub end: u32 = 0,
+    pub escaped: bool = false,
 }
 
 @derive(Copy)
@@ -92,6 +93,7 @@ priv fn prev_allows_regex(tokens: [JsTok]) -> bool {
         return false
     }
     if prev.kind == JTK_IDENT {
+        if prev.escaped { return false }
         let t = prev.text
         return t == "return" || t == "throw" || t == "case" || t == "in" || t == "of"
             || t == "typeof" || t == "void" || t == "delete" || t == "new"
@@ -316,6 +318,115 @@ priv fn js_unicode_escape_len(raw: [u8], pos: u64) -> u64 {
     0
 }
 
+priv fn js_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn js_hex4(raw: [u8], pos: u64, end: u64) -> Option<u32> {
+    if pos + 4 > end { return .None }
+    if !is_hex_digit(raw[pos]) || !is_hex_digit(raw[pos + 1]) ||
+       !is_hex_digit(raw[pos + 2]) || !is_hex_digit(raw[pos + 3]) {
+        return .None
+    }
+    let v = (js_hex_val(raw[pos]) << 12) | (js_hex_val(raw[pos + 1]) << 8) |
+        (js_hex_val(raw[pos + 2]) << 4) | js_hex_val(raw[pos + 3])
+    .Some(v.to_u32())
+}
+
+// Decode ECMAScript `\uXXXX` (including UTF-16 surrogate pairs) and `\u{HEX+}` identifier escapes
+// into canonical UTF-8. Zero-overhead fast path when no backslash byte is present.
+priv fn js_unescape_ident_bytes(raw: [u8], start: u64, end: u64) -> (str, bool) {
+    if start >= end || end > raw.len() { return ("", false) }
+    if std.bytes.find_byte(raw, start, end, '\\') >= end {
+        return (slice_to_str(raw, start, end), false)
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let escaped = false
+    let i = start
+    while i < end {
+        if raw[i] == '\\' && i + 1 < end && raw[i + 1] == 'u' {
+            if i + 2 < end && raw[i + 2] == '{' {
+                let k = i + 3
+                let cp: u64 = 0
+                let valid = true
+                while k < end && is_hex_digit(raw[k]) {
+                    cp = (cp << 4) | js_hex_val(raw[k])
+                    if cp > 0x10ffffu64 { valid = false; break }
+                    k += 1
+                }
+                if valid && k > i + 3 && k < end && raw[k] == '}' {
+                    let ucp = cp.to_u32()
+                    if ucp < 0xd800u32 || ucp > 0xdfffu32 {
+                        js_push_utf8(mut out, ucp)
+                        escaped = true
+                        i = k + 1
+                        continue
+                    }
+                }
+            } else if js_hex4(raw, i + 2, end) is .Some(u1) {
+                if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                    if i + 11 < end && raw[i + 6] == '\\' && raw[i + 7] == 'u' &&
+                       js_hex4(raw, i + 8, end) is .Some(u2) && u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                        let cp = 0x10000u32 + ((u1 - 0xd800u32) << 10) + (u2 - 0xdc00u32)
+                        js_push_utf8(mut out, cp)
+                        escaped = true
+                        i += 12
+                        continue
+                    }
+                } else if u1 < 0xdc00u32 || u1 > 0xdfffu32 {
+                    js_push_utf8(mut out, u1)
+                    escaped = true
+                    i += 6
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    (std.text.from_utf8_lossy(out.view_of()), escaped)
+}
+
+priv fn js_unescape_ident(raw: str) -> str {
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') >= raw.len() { return raw.clone() }
+    js_unescape_ident_bytes(raw, 0, raw.len()).0
+}
+
+// ECMAScript reserved words cannot contain Unicode escapes when used as keywords.
+priv fn js_is_reserved_word(s: str) -> bool {
+    is_one(s, [
+        "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+        "delete", "do", "else", "enum", "export", "extends", "false", "finally",
+        "for", "function", "if", "import", "in", "instanceof", "new", "null",
+        "return", "super", "switch", "this", "throw", "true", "try", "typeof",
+        "var", "void", "while", "with",
+    ])
+}
+
+priv fn js_make_ident_tok(raw: [u8], start: u64, end: u64, line: u32) -> JsTok {
+    let (ident_text, ident_esc) = js_unescape_ident_bytes(raw, start, end)
+    let tok_text = if ident_esc && js_is_reserved_word(ident_text) {
+        slice_to_str(raw, start, end)
+    } else {
+        move ident_text
+    }
+    JsTok { kind: JTK_IDENT, text: move tok_text, line, start: start.to_u32(), end: end.to_u32(), escaped: ident_esc }
+}
+
 priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsComment>, u32, bool) {
     let res = lex_js_full(raw, line_offset, limit)
     (move res.tokens, move res.comments, res.line, res.ok)
@@ -378,7 +489,7 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
                     break
                 }
             }
-            tokens.push(JsTok { kind: JTK_IDENT, text: slice_to_str(raw, start, pos), line, start: start.to_u32(), end: pos.to_u32() })
+            tokens.push(js_make_ident_tok(raw, start, pos, line))
             continue
         }
 
@@ -504,7 +615,7 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
                     break
                 }
             }
-            tokens.push(JsTok { kind: JTK_IDENT, text: slice_to_str(raw, start, pos), line, start: start.to_u32(), end: pos.to_u32() })
+            tokens.push(js_make_ident_tok(raw, start, pos, line))
             continue
         }
 

@@ -8,6 +8,10 @@ priv fn tok_ident(t: JsTok, s: str) -> bool {
     t.kind == JTK_IDENT && t.text == s
 }
 
+priv fn tok_kw(t: JsTok, s: str) -> bool {
+    t.kind == JTK_IDENT && !t.escaped && t.text == s
+}
+
 priv fn tok_op(t: JsTok, s: str) -> bool {
     t.kind == JTK_OP && t.text == s
 }
@@ -155,7 +159,8 @@ priv fn collect_raw_js_idents(raw: [u8], mut used: Set<str>) {
                     break
                 }
             }
-            used.insert(slice_to_str(raw, start, i))
+            let (id, _) = js_unescape_ident_bytes(raw, start, i)
+            used.insert(move id)
         } else {
             i += 1
         }
@@ -230,8 +235,10 @@ priv fn collect_template_idents(is_ts: bool, is_tsx: bool, src: [u8], ts: [JsTok
                     }
                 }
                 if !ok {
-                    if has_js_word(expr_raw, "eval") { has_eval = true }
-                    collect_raw_js_idents(expr_raw, mut used)
+                    let fb_used = Set.new<str>()
+                    collect_raw_js_idents(expr_raw, mut fb_used)
+                    if fb_used.contains("eval") { has_eval = true }
+                    for u in fb_used.items_view() { used.insert(u.clone()) }
                 }
                 p = if expr_end < raw_tpl.len() { expr_end + 1 } else { raw_tpl.len() }
                 continue
@@ -666,7 +673,7 @@ priv fn ts_find_import_from(ts: [JsTok], start: u64) -> u64 {
         if tok_punct(t, ";") { break }
         if tok_punct(t, "{") { brace += 1; k += 1; continue }
         if tok_punct(t, "}") { if brace > 0 { brace -= 1 }; k += 1; continue }
-        if brace == 0 && tok_ident(t, "from") &&
+        if brace == 0 && tok_kw(t, "from") &&
            k + 1 < ts.len() && ts[k + 1].kind == JTK_STR {
             return k
         }
@@ -676,7 +683,7 @@ priv fn ts_find_import_from(ts: [JsTok], start: u64) -> u64 {
 }
 
 priv fn ts_is_import_type_modifier(ts: [JsTok], j: u64, from_idx: u64) -> bool {
-    j + 1 < from_idx && tok_ident(ts[j], "type") && !tok_punct(ts[j + 1], ",")
+    j + 1 < from_idx && tok_kw(ts[j], "type") && !tok_punct(ts[j + 1], ",")
 }
 
 // Recognize TypeScript 5.9+ / ECMAScript phase modifiers:
@@ -684,7 +691,7 @@ priv fn ts_is_import_type_modifier(ts: [JsTok], j: u64, from_idx: u64) -> bool {
 // - `import source mod from "./mod.wasm"` (`source` followed by an identifier binding)
 // Plain default bindings (`import defer from "..."` or `import defer, { x } from "..."`) return false.
 priv fn ts_is_import_phase_modifier(ts: [JsTok], j: u64, from_idx: u64) -> bool {
-    if j + 1 >= from_idx || ts[j].kind != JTK_IDENT { return false }
+    if j + 1 >= from_idx || ts[j].kind != JTK_IDENT || ts[j].escaped { return false }
     if ts[j].text == "defer" { return tok_op(ts[j + 1], "*") }
     if ts[j].text == "source" { return ts[j + 1].kind == JTK_IDENT }
     false
@@ -701,12 +708,12 @@ priv fn ts_is_named_spec_end(ts: [JsTok], idx: u64, close: u64) -> bool {
 // - `type as <ident>` (including `type as as`) -> value import of `type` aliased to `<ident>` (NOT modifier)
 // - `type <ident != as>` or `type <string>` -> type-only modifier
 priv fn ts_is_named_item_type_modifier(ts: [JsTok], k: u64, close: u64) -> bool {
-    if k + 1 >= close || !tok_ident(ts[k], "type") { return false }
+    if k + 1 >= close || !tok_kw(ts[k], "type") { return false }
     if ts[k + 1].kind == JTK_STR { return true }
     if ts[k + 1].kind != JTK_IDENT { return false }
-    if ts[k + 1].text != "as" { return true }
+    if ts[k + 1].text != "as" || ts[k + 1].escaped { return true }
     if ts_is_named_spec_end(ts, k + 2, close) { return true }
-    k + 3 < close && tok_ident(ts[k + 2], "as") && ts[k + 3].kind == JTK_IDENT &&
+    k + 3 < close && tok_kw(ts[k + 2], "as") && ts[k + 3].kind == JTK_IDENT &&
         ts_is_named_spec_end(ts, k + 4, close)
 }
 
@@ -947,7 +954,7 @@ priv fn ts_class_body_brace(ts: [JsTok], ends: [u64], class_idx: u64) -> Option<
     if tok_non_str_one(ts[k], ["(", ")", "[", "]", ":", ",", "}", "=", ";", "?", "!", ".", "?."]) {
         return .None
     }
-    let is_clause_kw = ts[k].kind == JTK_IDENT && is_one(ts[k].text, ["extends", "implements"]) &&
+    let is_clause_kw = ts[k].kind == JTK_IDENT && !ts[k].escaped && is_one(ts[k].text, ["extends", "implements"]) &&
         !(k + 1 < ts.len() && ts[k + 1].start == ts[k].end && (ts_is_non_ascii_tok(ts[k + 1]) || tok_op(ts[k + 1], "\\")))
     if !is_clause_kw {
         if ts_skip_js_ident(ts, ends, k) is .Some(after_name) {
@@ -1095,7 +1102,7 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
             continue
         }
         // Class static initialization block: `static { ... }` (own `var` scope)
-        if t.text == "static" && cur_blk.in_class && i + 1 < ts.len() &&
+        if !t.escaped && t.text == "static" && cur_blk.in_class && i + 1 < ts.len() &&
            tok_punct(ts[i + 1], "{") && ends[i + 1] < ts.len() {
             let _ = fn_braces.insert(i + 1)
             i += 1
@@ -1104,11 +1111,11 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
         // TypeScript namespace or legacy non-ambient module declaration:
         // `namespace console { ... }`, `module console { ... }`, `namespace console.sub { ... }`
         // (excludes ambient `declare namespace/module` and string `module "name"`).
-        if is_one(t.text, ["namespace", "module"]) && !cur_blk.in_obj && !cur_blk.in_class &&
+        if !t.escaped && is_one(t.text, ["namespace", "module"]) && !cur_blk.in_obj && !cur_blk.in_class &&
            pdepth == cur_blk.base_pdepth && i + 2 < ts.len() && ts[i + 1].kind == JTK_IDENT &&
            ts[i + 1].line == t.line &&
-           (i == 0 || !tok_ident(ts[i - 1], "declare")) &&
-           !(i > 1 && tok_ident(ts[i - 1], "export") && tok_ident(ts[i - 2], "declare")) {
+           (i == 0 || !tok_kw(ts[i - 1], "declare")) &&
+           !(i > 1 && tok_ident(ts[i - 1], "export") && tok_kw(ts[i - 2], "declare")) {
             let k = i + 1
             let binds_console = ts[k].text == "console"
             k += 1
@@ -1203,7 +1210,7 @@ priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> 
             continue
         }
         // Variable declarations: `const`, `let`, `var`
-        if has_console && is_one(t.text, ["const", "let", "var"]) &&
+        if has_console && !t.escaped && is_one(t.text, ["const", "let", "var"]) &&
            !((cur_blk.in_obj || cur_blk.in_class) && pdepth == cur_blk.base_pdepth) {
             let is_var = t.text == "var"
             let in_for = !for_stack.is_empty() && i > for_stack[for_stack.len() - 1].0 &&
@@ -1275,11 +1282,11 @@ priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], t
             continue
         }
         // Check `: any` and `as any` in TypeScript code
-        if !is_ts || t.text != "any" { continue }
+        if !is_ts || t.escaped || t.text != "any" { continue }
         if i == 0 { continue }
         let next_bad = i + 1 < ts.len() && tok_non_str_one(ts[i + 1], [".", "("])
         if next_bad { continue }
-        let is_as_any = tok_ident(ts[i - 1], "as")
+        let is_as_any = tok_kw(ts[i - 1], "as")
         let is_colon_any = tok_punct(ts[i - 1], ":") && ternary_line != t.line &&
             (i + 1 == ts.len() || ts[i + 1].line > t.line ||
              tok_non_str_one(ts[i + 1], [",", ")", ";", "=", "|", "&", "[", ">", "{", "=>", "}"]))
@@ -1335,7 +1342,7 @@ priv fn ts_scan_ident_at(raw: [u8], start: u64) -> Option<str> {
             break
         }
     }
-    .Some(slice_to_str(raw, start, i))
+    .Some(js_unescape_ident_bytes(raw, start, i).0)
 }
 
 priv fn ts_is_jsx_ws(b: u8) -> bool {
@@ -1910,6 +1917,9 @@ priv fn ts_check_unused_imports(cfg: Config, path: str, is_ts: bool, src: [u8], 
     collect_jsdoc_type_idents(src, comments, mut used)
     if jsx || ts_has_jsx_syntax(ts) {
         collect_jsx_pragma_idents(src, comments, mut used)
+    }
+    if !vue_template.is_empty() && vue_template.contains("\\u") {
+        collect_raw_js_idents(vue_template, mut used)
     }
     for imp in imports {
         if imp.name.starts_with("_") { continue }

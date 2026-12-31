@@ -729,7 +729,7 @@ priv fn scan_py_for_export(cfg: Config, target_path: str, src: str, rem: Removed
 }
 
 priv fn scan_repo_for_export(cfg: Config, target_path: str, src: str, rem: RemovedExport, mut out: Report) {
-    if target_path == rem.source_file || !src.contains(rem.symbol) { return }
+    if target_path == rem.source_file || (!src.contains(rem.symbol) && !src.contains("\\u")) { return }
     if rem.is_python {
         if !python_path(target_path) { return }
         scan_py_for_export(cfg, target_path, src, rem, mut out)
@@ -807,21 +807,111 @@ priv fn scan_doc_for_flag(cfg: Config, target_path: str, src: str, rem: RemovedF
     }
 }
 
-// Run cross-file PR contract checks across the repository checkout.
+priv fn hunk_only_before_after(df: DiffFile) -> (str, str) {
+    let old = std.bytes.Bytes.new()
+    let fresh = std.bytes.Bytes.new()
+    for h in df.hunks {
+        for row in h.raw_lines {
+            let mark = row.byte(0)
+            let body = row[1..row.len()]
+            if mark != '+' { old.push_str(body); old.push_byte('\n') }
+            if mark != '-' { fresh.push_str(body); fresh.push_byte('\n') }
+        }
+    }
+    (std.text.from_utf8_lossy(old.view_of()), std.text.from_utf8_lossy(fresh.view_of()))
+}
+
+priv fn cross_file_relevant(path: str) -> bool {
+    !markdown(path) && (path.ends_with(".blood") || python_path(path) || js_path(path) || shell_path(path))
+}
+
+// Resolve `(before, after, used_hunk_only, patched_disk)` for a diff entry against `--repo`.
+// Supports both applied checkouts (`after` on disk) and unapplied detached patches (`before` on disk),
+// falling back to unified diff hunk context when a detached patch does not match the checkout file.
+priv fn resolve_cross_file_pair(opt: Options, path: str, df: DiffFile) -> Option<(str, str, bool, bool)> needs { std.sys.Fs } {
+    let detached = !opt.diff.is_empty()
+    if df.is_deleted {
+        if reconstruct_before_from_after("", df) is .Some(before) {
+            if !before.is_empty() || df.hunks.is_empty() && !detached {
+                return .Some((move before, "", false, false))
+            }
+        }
+        if detached {
+            if (try pinned(opt.repo, path, MAX_SOURCE_BYTES)) is .Ok(disk) {
+                return .Some((move disk, "", false, false))
+            }
+            if !df.hunks.is_empty() {
+                let (old, fresh) = hunk_only_before_after(df)
+                return .Some((move old, move fresh, true, false))
+            }
+        }
+        return .None
+    }
+    let disk_opt = (try pinned(opt.repo, path, MAX_SOURCE_BYTES)).ok()
+    if disk_opt is .Some(disk) {
+        if reconstruct_before_from_after(disk, df) is .Some(before) {
+            return .Some((move before, move disk, false, false))
+        }
+        if detached {
+            if reconstruct_after_from_before(disk, df) is .Some(after) {
+                return .Some((move disk, move after, false, true))
+            }
+        }
+    } else if detached && df.is_new {
+        if reconstruct_after_from_before("", df) is .Some(after) {
+            return .Some(("", move after, false, true))
+        }
+    }
+    if detached && !df.hunks.is_empty() {
+        let (old, fresh) = hunk_only_before_after(df)
+        return .Some((move old, move fresh, true, false))
+    }
+    .None
+}
+
+// Run cross-file PR contract checks across the repository checkout (Git and detached patches).
 priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out: Report) needs { std.sys.Fs } {
-    if !opt.diff.is_empty() || cfg.explicitReview || files.is_empty() { return }
+    if cfg.explicitReview || files.is_empty() { return }
+    let detached = !opt.diff.is_empty()
     let removed_routes: Vec<RemovedRoute> = []
     let all_added_routes = Set.new<str>()
     let vue_changes: Vec<VueContractChange> = []
     let removed_exports: Vec<RemovedExport> = []
     let removed_flags: Vec<RemovedFlag> = []
     let all_added_flags = Set.new<str>()
+    let patched_after = Map.new<str, str>()
+    let deleted_in_patch = Set.new<str>()
+    let hunk_only_files: Vec<str> = []
+    let missing_deleted_files: Vec<str> = []
 
     for df in files {
         let path = if df.is_deleted { df.old_path.clone() } else { df.new_path.clone() }
         if df.is_binary || fenced(path) || !selected(cfg, path) { continue }
-        let after = if df.is_deleted { "" } else { pinned(opt.repo, path, MAX_SOURCE_BYTES) ?? "" }
-        let .Some(before) = reconstruct_before_from_after(after, df) else { continue }
+        if detached && df.is_deleted { deleted_in_patch.insert(path.clone()) }
+        if !cross_file_relevant(path) {
+            if detached && !df.is_deleted && markdown(path) {
+                if (try pinned(opt.repo, path, MAX_SOURCE_BYTES)) is .Ok(disk) {
+                    if reconstruct_before_from_after(disk, df).is_none() {
+                        if reconstruct_after_from_before(disk, df) is .Some(after) {
+                            patched_after.insert(path.clone(), move after)
+                        }
+                    }
+                } else if df.is_new {
+                    if reconstruct_after_from_before("", df) is .Some(after) {
+                        patched_after.insert(path.clone(), move after)
+                    }
+                }
+            }
+            continue
+        }
+        let .Some((before, after, used_hunk_only, patched_disk)) = resolve_cross_file_pair(opt, path, df) else {
+            if detached && df.is_deleted && df.hunks.is_empty() {
+                missing_deleted_files.push(path.clone())
+            }
+            continue
+        }
+        if used_hunk_only { hunk_only_files.push(path.clone()) }
+        if patched_disk { patched_after.insert(path.clone(), after.clone()) }
 
         // 1. Backend routes
         let old_routes = extract_routes(path, before)
@@ -835,8 +925,22 @@ priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out:
 
         // 2. Vue defineProps / defineEmits changes
         if path.ends_with(".vue") && !df.is_deleted {
-            let (old_props, old_emits) = extract_vue_contracts(before)
-            let (new_props, new_emits) = extract_vue_contracts(after)
+            let (old_props, old_emits) = if used_hunk_only && !before.contains("<script") && !after.contains("<script") {
+                let op = Map.new<str, bool>()
+                let oe = Set.new<str>()
+                parse_vue_macros(before, mut op, mut oe)
+                (move op, move oe)
+            } else {
+                extract_vue_contracts(before)
+            }
+            let (new_props, new_emits) = if used_hunk_only && !before.contains("<script") && !after.contains("<script") {
+                let np = Map.new<str, bool>()
+                let ne = Set.new<str>()
+                parse_vue_macros(after, mut np, mut ne)
+                (move np, move ne)
+            } else {
+                extract_vue_contracts(after)
+            }
             let rprops: Vec<str> = []
             let remits: Vec<str> = []
             let req_added: Vec<str> = []
@@ -877,15 +981,35 @@ priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out:
         }
 
         // 4. Removed CLI flags
-        if !markdown(path) && (path.ends_with(".blood") || python_path(path) || js_path(path) || shell_path(path)) {
-            let old_flags = extract_cli_flags(before)
-            let new_flags = extract_cli_flags(after)
-            for fl in new_flags.items_view() { all_added_flags.insert(fl.clone()) }
-            for fl in old_flags.items_view() {
-                if !new_flags.contains(fl) {
-                    removed_flags.push(RemovedFlag { flag: fl.clone(), source_file: path.clone() })
-                }
+        let old_flags = extract_cli_flags(before)
+        let new_flags = extract_cli_flags(after)
+        for fl in new_flags.items_view() { all_added_flags.insert(fl.clone()) }
+        for fl in old_flags.items_view() {
+            if !new_flags.contains(fl) {
+                removed_flags.push(RemovedFlag { flag: fl.clone(), source_file: path.clone() })
             }
+        }
+    }
+
+    if !hunk_only_files.is_empty() {
+        let shown = std.num.min(3u64, hunk_only_files.len())
+        for k in 0..shown {
+            out.warnings.push("Cross-file review used hunk context only for ${display_path(redact_text(hunk_only_files[k]))} (detached patch did not match checkout).")
+        }
+        if hunk_only_files.len() > shown {
+            out.warnings.push("Cross-file review used hunk context only for ${hunk_only_files.len() - shown} additional detached patch file(s).")
+        }
+        if out.coverage.partial_reason is .None {
+            out.coverage.partial_reason = .Some("detached_patch_hunk_only")
+        }
+    }
+    if !missing_deleted_files.is_empty() {
+        let shown = std.num.min(3u64, missing_deleted_files.len())
+        for k in 0..shown {
+            out.warnings.push("Cross-file review skipped deleted file without hunk contents in detached patch (Git history unavailable): ${display_path(redact_text(missing_deleted_files[k]))}.")
+        }
+        if out.coverage.partial_reason is .None {
+            out.coverage.partial_reason = .Some("detached_patch_missing_history")
         }
     }
 
@@ -905,14 +1029,37 @@ priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out:
     mark_rule(mut out, "PR_DOC_FLAG_DRIFT")
 
     let walk_cfg = Config { packs: ["all"], exclude: cfg.exclude.clone(), recursiveExcludes: cfg.recursiveExcludes.clone() }
-    let (repo_paths, _) = walk_paths(opt.repo, walk_cfg) catch { NoAnswer { .. } => return }
+    let (repo_paths, _) = walk_paths(opt.repo, walk_cfg) catch {
+        NoAnswer { .. } => {
+            out.warnings.push("Cross-file contract checks skipped: unable to walk repository checkout.")
+            if out.coverage.partial_reason is .None {
+                out.coverage.partial_reason = .Some("cross_file_walk_failed")
+            }
+            return
+        }
+    }
+    if !patched_after.is_empty() {
+        let existing = Set.new<str>()
+        for rp in repo_paths { existing.insert(rp.clone()) }
+        let added_any = false
+        for (p, _) in patched_after.entries() {
+            if !existing.contains(p) { repo_paths.push(p.clone()); added_any = true }
+        }
+        if added_any { repo_paths.sort() }
+    }
     for rpath in repo_paths {
+        if deleted_in_patch.contains(rpath) { continue }
         let want_route = !active_routes.is_empty() && (js_path(rpath) || python_path(rpath))
         let want_vue = !vue_changes.is_empty() && rpath.ends_with(".vue")
         let want_exp = !removed_exports.is_empty() && (js_path(rpath) || python_path(rpath))
         let want_doc = !active_flags.is_empty() && markdown(rpath)
         if !want_route && !want_vue && !want_exp && !want_doc { continue }
-        let .Ok(src) = try pinned(opt.repo, rpath, MAX_SOURCE_BYTES) else { continue }
+        let src = if patched_after.get_view(rpath) is .Some(psrc) {
+            psrc.to_owned()
+        } else {
+            let .Ok(disk_src) = try pinned(opt.repo, rpath, MAX_SOURCE_BYTES) else { continue }
+            move disk_src
+        }
         if want_route {
             for rem in active_routes { scan_repo_for_route(cfg, rpath, src, rem, mut out) }
         }

@@ -18,7 +18,7 @@ Text and JSON summarize over 25 results. --compact always summarizes. --limit pa
 --rule filters display only. Exit 1 covers all active findings. SARIF defaults to all results.
 Blood packages run blood lint, including exit-0 advice. --no-compiler-lint skips this step.
 Blood counts top-level fn through closing brace, warning above 450 lines and error above 500.
-Repeat --pack or separate names with commas on check and review. Use --handle for a scrubbed JSON receipt.
+Repeat --pack or separate names with commas on check, review and fix. Use --handle for a scrubbed JSON receipt.
 Polyglot packs: vue, ts, python, blood, docs, contracts, subprocess, secrets, shell-portable, fail-open, all.
 Run blint rules for IDs and blint explain <RULE> for examples and false-positive guardrails.
 "#
@@ -42,7 +42,7 @@ When --pack is omitted, review auto-detects polyglot packs from changed files an
 Review checks credentials even on excluded paths. Compiler diagnostics cover the local package.
 "#,
         "fix" => r#"Use this instead of manual cleanup edits. blint fix --repo . --dry-run previews line changes.
-  blint fix [--repo DIR] [--pack all|blood|ts|vue|docs] [--dry-run] [--cache-dir DIR]
+  blint fix [--repo DIR] [--pack NAME[,NAME...]] [--dry-run] [--cache-dir DIR]
 Equivalent to check --fix. Safe mechanical fixes for Blood/Markdown whitespace, leftover TS/Vue debugger/console.log, and unused imports.
 "#,
         "rules" => "Use this instead of guessing rule IDs. blint rules [--pack NAME] [--json]\n  blint rules --pack vue\n",
@@ -97,7 +97,7 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
         if !is_one(flag, ["--repo","--format","--config","--base","--diff","--pack","--cache-dir","--cursor","--rule","--limit"]) {
             fail NoAnswer { why: "unknown flag $flag (try blint ${args[0]} --help)" }
         }
-        if !seen.insert(flag.clone()) && !(flag == "--pack" && is_one(args[0], ["check","review"])) { fail NoAnswer { why: "repeated flag $flag (specify it once)" } }
+        if !seen.insert(flag.clone()) && !(flag == "--pack" && is_one(args[0], ["check","review","fix"])) { fail NoAnswer { why: "repeated flag $flag (specify it once)" } }
         if i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("--") {
             fail NoAnswer { why: "missing value for $flag (try blint ${args[0]} --help)" }
         }
@@ -125,7 +125,7 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
             "--base" => { if v.starts_with("-") { fail bad_value(flag, v, "a Git ref such as HEAD") }; opt.base = v.clone() },
             "--diff" => { opt.diff = v.clone() },
             "--pack" => {
-                if v.contains(",") && !is_one(args[0], ["check","review"]) { fail bad_value(flag, v, "one pack") }
+                if v.contains(",") && !is_one(args[0], ["check","review","fix"]) { fail bad_value(flag, v, "one pack") }
                 for name in v.split(",") {
                     if !valid_pack(name) { fail bad_value(flag, name, "all, vue, ts, python, blood, docs, contracts, subprocess, secrets, shell-portable or fail-open") }
                     if !opt.packName.is_empty() { opt.packName.push(",") }

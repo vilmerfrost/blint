@@ -108,6 +108,13 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
                 bsafe.pinned.PinnedError.NotFound => .None,
                 _ => fail refuse(),
             }
+            if !opt.diff.is_empty() && full is .Some(disk) {
+                if reconstruct_before_from_after(disk, df).is_none() {
+                    if reconstruct_after_from_before(disk, df) is .Some(patched) {
+                        full = .Some(move patched)
+                    }
+                }
+            }
         }
         review_file(cfg, path, df, full, mut out)
         mark_rule(mut out, "SECRET_IN_DIFF")
@@ -394,7 +401,7 @@ priv fn finish_scope(mut out: Report) {
         if out.coverage.partial_reason is .None {
             out.coverage.partial_reason = .Some("binary, oversized or unreadable inputs")
         }
-    } else if out.coverage.excluded > 0 {
+    } else if out.coverage.excluded > 0 && out.coverage.partial_reason is .None {
         out.coverage.partial_reason = .Some("policy, pack or directory exclusions")
     }
 }

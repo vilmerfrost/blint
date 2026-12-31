@@ -3208,6 +3208,237 @@ priv fn stress7_astra_recheck12_regressions() -> bool
     true
 }
 
+priv fn stress8_unicode_escape_unit() -> bool {
+    if js_unescape_ident("plainIdent") != "plainIdent" { return false }
+    if js_unescape_ident("caf\\u00e9") != "café" { return false }
+    if js_unescape_ident("caf\\u{e9}") != "café" { return false }
+    if js_unescape_ident("use\\u0046etch") != "useFetch" { return false }
+    if js_unescape_ident("ev\\u0061l") != "eval" { return false }
+    if js_unescape_ident("c\\u006fnsole") != "console" { return false }
+    if js_unescape_ident("\\uD835\\uDC9C") != js_unescape_ident("\\u{1D49C}") { return false }
+    let ts_cfg = Config { packs: ["ts"] }
+    // 1. Equivalent identifier spellings preserve used imports and prune only unused ones.
+    let c1 = "import { caf\\u00e9, spare } from './dep.mjs';\nconsole.info(café);\n"
+    let c1_exp = "import { caf\\u00e9 } from './dep.mjs';\nconsole.info(café);\n"
+    if fix_ts(ts_cfg, "src/u1.mjs", c1) != c1_exp { return false }
+    let c2 = "import { café, spare } from './dep.mjs';\nconsole.info(caf\\u{e9});\n"
+    let c2_exp = "import { café } from './dep.mjs';\nconsole.info(caf\\u{e9});\n"
+    if fix_ts(ts_cfg, "src/u2.mjs", c2) != c2_exp { return false }
+    let c3 = "import { use\\u0046etch, spare } from './dep.mjs';\nconsole.info(useFetch);\n"
+    let c3_exp = "import { use\\u0046etch } from './dep.mjs';\nconsole.info(useFetch);\n"
+    if fix_ts(ts_cfg, "src/u3.mjs", c3) != c3_exp { return false }
+    let c4 = "import { useFetch, spare } from './dep.mjs';\nconsole.info(use\\u0046etch);\n"
+    let c4_exp = "import { useFetch } from './dep.mjs';\nconsole.info(use\\u0046etch);\n"
+    if fix_ts(ts_cfg, "src/u4.mjs", c4) != c4_exp { return false }
+    let c5 = "import { \\uD835\\uDC9C, spare } from './dep.mjs';\nconsole.info(\\u{1D49C});\n"
+    let c5_exp = "import { \\uD835\\uDC9C } from './dep.mjs';\nconsole.info(\\u{1D49C});\n"
+    if fix_ts(ts_cfg, "src/u5.mjs", c5) != c5_exp { return false }
+    let c6 = "import { caf\\u00e9, spare } from './dep.mjs';\nconsole.info(spare);\n"
+    let c6_exp = "import { spare } from './dep.mjs';\nconsole.info(spare);\n"
+    if fix_ts(ts_cfg, "src/u6.mjs", c6) != c6_exp { return false }
+    let c7 = "/** @type {caf\\u00e9} */\n/** @jsx h\\u0065lper */\nimport { café, helper, Card } from './dep.js';\nconsole.info(<Card />);\n"
+    let r7 = Report {}
+    check_source(ts_cfg, "src/u7.tsx", c7, mut r7)
+    if !r7.findings.is_empty() || fix_ts(ts_cfg, "src/u7.tsx", c7) != c7 { return false }
+    // Escaped reserved words are never treated as keywords or debugger statements or pure literals.
+    let (rts, _, _, rok) = lex_js("const o = { d\\u0065bugger: 1 }; console.log(tr\\u0075e);\n", 1, 256)
+    if !rok || rts.is_empty() { return false }
+    let r_esc = Report {}
+    check_source(ts_cfg, "src/esc_kw.ts", "const o = { d\\u0065bugger: 1 };\nexport const x = o;\n", mut r_esc)
+    if contains_rule(r_esc, "TS_DEBUG_LEFTOVER") { return false }
+    if is_safe_removable_debug_line("console.log(tr\\u0075e);", false) { return false }
+    true
+}
+
+priv fn stress8_escaped_eval_and_console_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // 2. Escaped direct eval preserves all value imports (direct and inside templates).
+    for keep in [
+        "import { café, spare } from './dep.mjs';\nconsole.info(ev\\u0061l('café'));\n",
+        "import { café, spare } from './dep.mjs';\nconsole.info((ev\\u{61}l)('café'));\n",
+        r#"import { café, spare } from './dep.mjs';
+console.info(`${ev\u0061l('café')}`);
+"#,
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ev.mjs", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/ev.mjs", keep) != keep { return false }
+    }
+    // 3. Escaped `console` shadowing protects console.log/debug in all binding positions.
+    for keep in [
+        "function record(c\\u006fnsole) {\n  console.log(\"audit\");\n}\nexport { record };\n",
+        "export const f = (c\\u{6f}nsole: { log: (s: string) => void }) => {\n  console.log(\"audit\");\n};\n",
+        "export const g = c\\u006fnsole => console.log(\"audit\");\n",
+        "export function h({ a: c\\u006fnsole }: { a: { log: (s: string) => void } }) {\n  console.log(\"audit\");\n}\n",
+        "const c\\u006fnsole = { log: (_s: string) => {} };\nconsole.log(\"audit\");\nexport { console };\n",
+        "import { c\\u006fnsole } from './logger.js';\nconsole.log(\"audit\");\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/sh.ts", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/sh.ts", keep) != keep { return false }
+    }
+    true
+}
+
+priv fn stress8_detached_patch_cross_file() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-s8-patch")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("src/cli.blood", "namespace demo\npub fn opts(flag: str) -> bool {\n    flag == \"--cursor\"\n}\n"),
+        ("README.md", "# Demo\nUse `--cursor` to page results.\n"),
+        ("AGENTS.md", "# Agents\nKeep `--cursor` working.\n"),
+        ("src/dep.ts", "export function computeTotal(n: number) { return n + 1; }\nexport const kept = 1;\n"),
+        ("src/consumer.ts", "import { computeTotal } from './dep';\nexport const out = computeTotal(1);\n"),
+        ("src/Card.vue", "<template><div /></template>\n<script setup lang=\"ts\">\ndefineProps<{ title?: string }>()\n</script>\n"),
+        ("src/Parent.vue", "<template><Card /></template>\n<script setup lang=\"ts\">\nimport Card from './Card.vue'\n</script>\n"),
+    ])?
+
+    // 1. Unapplied detached patch (`--diff -`) removing `--cursor`, removing TS export, and requiring Vue prop.
+    let flags_patch = "--- a/src/cli.blood\n+++ b/src/cli.blood\n@@ -1,4 +1,4 @@\n namespace demo\n pub fn opts(flag: str) -> bool {\n-    flag == \"--cursor\"\n+    flag == \"--page-index\"\n }\n"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(flags_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DOC_FLAG_DRIFT") || !raw.contains("README.md") || !raw.contains("AGENTS.md") { return false }
+    }
+    // Same patch when docs are updated together in the detached patch stays clean!
+    let clean_flags_patch = "${flags_patch}--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,2 @@\n # Demo\n-Use `--cursor` to page results.\n+Use `--page-index` to page results.\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1,2 +1,2 @@\n # Agents\n-Keep `--cursor` working.\n+Keep `--page-index` working.\n"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(clean_flags_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 0 { return false }
+    }
+    // Detached patch removing TS export + requiring Vue prop catches consumer & parent.
+    let combo_patch = "--- a/src/dep.ts\n+++ b/src/dep.ts\n@@ -1,2 +1,1 @@\n-export function computeTotal(n: number) { return n + 1; }\n export const kept = 1;\n--- a/src/Card.vue\n+++ b/src/Card.vue\n@@ -1,4 +1,4 @@\n <template><div /></template>\n <script setup lang=\"ts\">\n-defineProps<{ title?: string }>()\n+defineProps<{ title: string }>()\n </script>\n"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(combo_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("src/consumer.ts") { return false }
+        if !raw.contains("PR_VUE_PROP_CONTRACT") || !raw.contains("src/Parent.vue") { return false }
+    }
+    // Applied checkout with `--diff -` also catches `PR_DOC_FLAG_DRIFT`.
+    std.sys.Fs.write_atomic(tmp.join("src/cli.blood")?, "namespace demo\npub fn opts(flag: str) -> bool {\n    flag == \"--page-index\"\n}\n")?
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(flags_patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DOC_FLAG_DRIFT") { return false }
+    }
+    // Drifted/non-matching detached patch explicitly discloses hunk-only fallback in JSON and text.
+    let drifted_patch = "--- a/src/ghost.ts\n+++ b/src/ghost.ts\n@@ -1,1 +1,1 @@\n-export const oldFlag = \"--orphan-flag\";\n+export const newFlag = \"--modern-flag\";\n"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(drifted_patch)
+        let _ = run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])?
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("detached_patch_hunk_only") || !raw.contains("hunk context only") { return false }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(drifted_patch)
+        let _ = run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint"])?
+        let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !txt.contains("WARNING Cross-file review used hunk context only") { return false }
+    }
+    true
+}
+
+priv fn stress8_fix_pack_alignment() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let o1 = options(["fix", "--pack", "ts,vue,python"])?
+    let o2 = options(["check", "--fix", "--pack", "ts,vue,python"])?
+    if o1.packName != "ts,vue,python" || o1.packName != o2.packName || !o1.fix { return false }
+    let o3 = options(["fix", "--pack", "ts", "--pack", "vue", "--pack", "python"])?
+    if o3.packName != "ts,vue,python" { return false }
+    if (try options(["fix", "--pack", "ts,bogus"])).is_ok() { return false }
+    let tmp = std.r#test.TempDir.with_prefix("blint-s8-fixpack")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("src/a.ts", "export function f() {\n  debugger;\n  return 1;\n}\n"),
+        ("src/b.py", "def bad(xs=[]):\n    return xs\n"),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        // Fixes TS debugger and reports PY_MUTABLE_DEFAULT (exit 1), matching `check --fix`.
+        if run(["fix", "--repo", root.clone(), "--pack", "ts,vue,python", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PY_MUTABLE_DEFAULT") || !raw.contains("src/a.ts") { return false }
+    }
+    if (pinned(root, "src/a.ts", 4096) ?? "") != "export function f() {\n  return 1;\n}\n" { return false }
+    true
+}
+
+priv fn stress8_cold_stress8_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    if !stress8_unicode_escape_unit() || !stress8_escaped_eval_and_console_unit() { return false }
+    if !stress8_detached_patch_cross_file()? || !stress8_fix_pack_alignment()? { return false }
+    // Live blint fix + tsc + node parity on all 3 P0 repros plus useFetch & \u{e9}.
+    let tmp = std.r#test.TempDir.with_prefix("blint-s8-live")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let p1 = "import { caf\\u00e9, spare } from './dep.mjs';\nconsole.info(café);\n"
+    let p1_alt = "import { café, spare } from './dep.mjs';\nconsole.info(caf\\u{e9});\n"
+    let p1_fetch = "import { useFetch, spare } from './dep.mjs';\nconsole.info(use\\u0046etch());\n"
+    let p2 = "import { café, spare } from './dep.mjs';\nconsole.info(ev\\u0061l('café'));\n"
+    let p3 = "const seen: string[] = [];\nfunction record(c\\u006fnsole: { log: (s: string) => void }) {\n  console.log(\"audit\");\n}\nrecord({ log: (s: string) => { seen.push(s); } });\nconsole.info(JSON.stringify(seen));\n"
+    let p3_js = "const seen = [];\nfunction record(c\\u006fnsole) {\n  console.log(\"audit\");\n}\nrecord({ log: (s) => { seen.push(s); } });\nconsole.info(JSON.stringify(seen));\n"
+    let p1_ts = "import { caf\\u00e9, spare } from './dep_ts.js';\nconsole.info(café);\n"
+    let p1_fetch_ts = "import { use\\u0046etch, spare } from './dep_ts.js';\nconsole.info(useFetch());\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("dep.mjs", "export const café = 'espresso';\nexport const spare = 'unused';\nexport function useFetch() { return 'fetched'; }\n"),
+        ("dep_ts.ts", "export const café = 'espresso';\nexport const spare = 'unused';\nexport function useFetch() { return 'fetched'; }\n"),
+        ("repro1.mjs", move p1),
+        ("repro1_alt.mjs", move p1_alt),
+        ("repro1_fetch.mjs", move p1_fetch),
+        ("repro2_eval.mjs", p2.clone()),
+        ("repro3_console.mjs", p3_js.clone()),
+        ("repro1_ts.ts", move p1_ts),
+        ("repro1_fetch_ts.ts", move p1_fetch_ts),
+        ("repro3_ts.ts", p3.clone()),
+    ])?
+    let before_outs: Vec<str> = []
+    for f in ["repro1.mjs", "repro1_alt.mjs", "repro1_fetch.mjs", "repro2_eval.mjs", "repro3_console.mjs"] {
+        let .Some(o) = run_cmd_stdout(root, "node", ["./$f"]) else { return false }
+        before_outs.push(move o)
+    }
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    if (pinned(root, "repro1.mjs", 4096) ?? "") != "import { caf\\u00e9 } from './dep.mjs';\nconsole.info(café);\n" { return false }
+    if (pinned(root, "repro1_alt.mjs", 4096) ?? "") != "import { café } from './dep.mjs';\nconsole.info(caf\\u{e9});\n" { return false }
+    if (pinned(root, "repro1_fetch.mjs", 4096) ?? "") != "import { useFetch } from './dep.mjs';\nconsole.info(use\\u0046etch());\n" { return false }
+    if (pinned(root, "repro2_eval.mjs", 4096) ?? "") != p2 { return false }
+    if (pinned(root, "repro3_console.mjs", 4096) ?? "") != p3_js { return false }
+    if (pinned(root, "repro3_ts.ts", 4096) ?? "") != p3 { return false }
+    let scripts = ["repro1.mjs", "repro1_alt.mjs", "repro1_fetch.mjs", "repro2_eval.mjs", "repro3_console.mjs"]
+    for idx in 0..scripts.len() {
+        let .Some(after_o) = run_cmd_stdout(root, "node", ["./${scripts[idx]}"]) else { return false }
+        if after_o != before_outs[idx] { return false }
+    }
+    if before_outs[4].trim() != "[\"audit\"]" { return false }
+    if has_tsc_on_path() {
+        for (mode, out_dir) in [("true", "dist_true"), ("false", "dist_false")] {
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+                "--target", "ES2022", "--verbatimModuleSyntax", mode.clone(),
+                "--outDir", out_dir.clone(), "dep_ts.ts", "repro1_ts.ts", "repro1_fetch_ts.ts", "repro3_ts.ts",
+            ]) else { return false }
+            let .Some(o1) = run_cmd_stdout(root, "node", ["./$out_dir/repro1_ts.js"]) else { return false }
+            let .Some(o2) = run_cmd_stdout(root, "node", ["./$out_dir/repro1_fetch_ts.js"]) else { return false }
+            let .Some(o3) = run_cmd_stdout(root, "node", ["./$out_dir/repro3_ts.js"]) else { return false }
+            if o1.trim() != "espresso" || o2.trim() != "fetched" || o3.trim() != "[\"audit\"]" { return false }
+        }
+    }
+    true
+}
+
 priv fn sota_cold_stress6_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
@@ -3217,7 +3448,7 @@ priv fn sota_cold_stress6_regressions() -> bool
         stress6_import_defer_and_py_tuple_defaults() &&
         stress7_jsx_eval_directive_autofix()? && stress7_binding_aware_unused_imports() &&
         stress7_py_comp_utf8_and_lexer_edges()? && stress7_astra_autofix_guard_regressions()? &&
-        stress7_astra_recheck12_regressions()?
+        stress7_astra_recheck12_regressions()? && stress8_cold_stress8_regressions()?
 }
 
 priv fn sota_cold_stress5_regressions() -> bool
@@ -3514,6 +3745,21 @@ test "Astra QA Re-Check #12: template eval scan past 8,192 interpolations preser
 test "Astra QA Re-Check #12: combined regressions with live blint fix, tsc, and node" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress7_astra_recheck12_regressions()? }
 }
-test "Cold Stress Test #6 & #7: combined regression suite" {
+test "Cold Stress Test #8 P0: Unicode identifier escape normalization (\\uXXXX, \\u{HEX+}, surrogate pairs, reserved words)" {
+    assert stress8_unicode_escape_unit()
+}
+test "Cold Stress Test #8 P0: escaped direct eval and shadowed console preserve runtime semantics" {
+    assert stress8_escaped_eval_and_console_unit()
+}
+test "Cold Stress Test #8 P1: detached patch review (--diff -) enforces cross-file contracts and discloses hunk-only fallback" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress8_detached_patch_cross_file()? }
+}
+test "Cold Stress Test #8 P2: fix --pack accepts comma-separated and repeated packs matching check --fix" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress8_fix_pack_alignment()? }
+}
+test "Cold Stress Test #8: combined live blint fix, tsc, node, and review --diff - regressions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress8_cold_stress8_regressions()? }
+}
+test "Cold Stress Test #6, #7 & #8: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }
 }

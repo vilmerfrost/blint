@@ -152,6 +152,11 @@ priv fn review_pack(opt: Options, cfg: Config, facts: DocFacts, df: DiffFile, pa
             df.hunks, false, 0, mut out)
         return
     }
+    if !opt.diff.is_empty() && reconstruct_after_from_before(src, df) is .Some(after) {
+        classify_pack(pack_image(opt.repo, cfg, facts, path, src), pack_image(opt.repo, cfg, facts, path, after),
+            df.hunks, false, 0, mut out)
+        return
+    }
     // A detached patch may have no matching file. Compare each hunk in isolation.
     for i in 0..df.hunks.len() {
         let h = df.hunks[i]

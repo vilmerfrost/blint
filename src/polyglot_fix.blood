@@ -84,7 +84,7 @@ priv fn is_pure_log_value(src: str, ts: [JsTok], ends: [u64], idx: u64, end: u64
     if t.kind == JTK_STR {
         return if is_pure_log_str(src, t) { .Some(idx + 1) } else { .None }
     }
-    if t.kind == JTK_IDENT && is_one(t.text, ["true", "false", "null"]) {
+    if t.kind == JTK_IDENT && !t.escaped && is_one(t.text, ["true", "false", "null"]) {
         return .Some(idx + 1)
     }
     if tok_punct(t, "[") && ends[idx] < end {
@@ -623,20 +623,26 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>, is_ts: bool, preser
     // Handle mixed `import Default, * as NS from '...'` and `import Default, { ... } from '...'`
     if !is_type && j + 2 < from_idx && ts[j].kind == JTK_IDENT && tok_punct(ts[j + 1], ",") {
         let def_name = ts[j].text
+        let def_s = ts[j].start.to_u64()
+        let def_e = ts[j].end.to_u64()
+        let raw_def = if def_s < def_e && def_e <= raw_line.len() { raw_line[def_s..def_e] } else { def_name }
         let keep_def = !unused.contains(def_name)
         let from_at = ts[from_idx].start.to_u64()
         if from_at >= raw_line.len() { return .None }
         let tail = raw_line[from_at..raw_line.len()]
-        if j + 5 == from_idx && tok_op(ts[j + 2], "*") && tok_ident(ts[j + 3], "as") && ts[j + 4].kind == JTK_IDENT {
+        if j + 5 == from_idx && tok_op(ts[j + 2], "*") && tok_kw(ts[j + 3], "as") && ts[j + 4].kind == JTK_IDENT {
             let ns_name = ts[j + 4].text
+            let ns_s = ts[j + 4].start.to_u64()
+            let ns_e = ts[j + 4].end.to_u64()
+            let raw_ns = if ns_s < ns_e && ns_e <= raw_line.len() { raw_line[ns_s..ns_e] } else { ns_name }
             let keep_ns = !unused.contains(ns_name)
             if keep_def && keep_ns { return .None }
             if !keep_def && !keep_ns {
                 if is_ts { return .None }
                 return bare_side_effect_import(raw_line, indent, ts, from_idx)
             }
-            if keep_def { return .Some("${indent}import $def_name $tail") }
-            return .Some("${indent}import * as $ns_name $tail")
+            if keep_def { return .Some("${indent}import $raw_def $tail") }
+            return .Some("${indent}import * as $raw_ns $tail")
         }
         if tok_punct(ts[j + 2], "{") && ends[j + 2] + 1 == from_idx {
             let (kept, dropped_named, _, _) = parse_named_import_specs(raw_line, ts, j + 2, ends[j + 2], false, unused)
@@ -645,8 +651,8 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>, is_ts: bool, preser
                 if is_ts { return .None }
                 return bare_side_effect_import(raw_line, indent, ts, from_idx)
             }
-            if keep_def && kept.is_empty() { return .Some("${indent}import $def_name $tail") }
-            if keep_def { return .Some("${indent}import $def_name, { ${std.text.join(kept, ", ")} } $tail") }
+            if keep_def && kept.is_empty() { return .Some("${indent}import $raw_def $tail") }
+            if keep_def { return .Some("${indent}import $raw_def, { ${std.text.join(kept, ", ")} } $tail") }
             return .Some("${indent}import { ${std.text.join(kept, ", ")} } $tail")
         }
     }
