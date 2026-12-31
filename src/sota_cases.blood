@@ -3519,6 +3519,288 @@ priv fn stress8_cold_stress8_regressions() -> bool
     true
 }
 
+priv fn stress9_ts_wrapped_eval_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // P0 #1 & #2: TS-wrapped direct eval calls must trigger the direct-eval bailout
+    // (0 false TS_UNUSED_IMPORT findings and 0 autofix deletions).
+    for keep in [
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info(eval!(key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info(eval!!(key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info((eval as typeof eval)(\"typeof \" + key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info((eval as any)(key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info((eval satisfies typeof eval)(key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info((eval satisfies (s: string) => unknown)(key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info((<any>eval)(key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info((<(s: string) => unknown>eval)(key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info(((eval)!)(key), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info((eval! as typeof eval)!(key), tax);\n",
+        r#"import { rate, tax } from "./lib.js";
+const key = "ra" + "te";
+console.info(`${eval!(key)} ${tax}`);
+"#,
+        r#"import { rate, tax } from "./lib.js";
+const key = "ra" + "te";
+console.info(`${(eval as typeof eval)(key)} ${tax}`);
+"#,
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ev_wrap.ts", keep, mut r)
+        if contains_rule(r, "TS_UNUSED_IMPORT") || fix_ts(ts_cfg, "src/ev_wrap.ts", keep) != keep { return false }
+        if !keep.contains("as any") && !r.findings.is_empty() { return false }
+    }
+    // Negative controls: indirect eval forms must still report and prune unused `rate`.
+    for indirect in [
+        "import { rate, tax } from \"./lib.js\";\nconsole.info((0, eval!)(\"1\"), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconsole.info((0, eval as any)(\"1\"), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\nconsole.info((0, (eval as typeof eval))(\"1\"), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\ndeclare const obj: { eval?: (s: string) => unknown };\nconsole.info(obj.eval!(\"1\"), tax);\n",
+        "import { rate, tax } from \"./lib.js\";\ndeclare const obj: { eval: (s: string) => unknown };\nconsole.info((obj.eval as any)(\"1\"), tax);\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/ev_indirect.ts", indirect, mut r)
+        if !contains_rule(r, "TS_UNUSED_IMPORT") { return false }
+        if fix_ts(ts_cfg, "src/ev_indirect.ts", indirect).contains("rate") { return false }
+    }
+    true
+}
+
+priv fn stress9_console_mutation_autofix_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // P0 #3: Reassigning/mutating `console.log` or `console` must prevent autofix deletion.
+    for keep in [
+        "let count = 0;\nconsole.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconsole[\"log\"] = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconsole['log'] = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconst m = \"log\";\nconsole[m] = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nconsole = { ...console, log: () => { count++ } };\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nObject.assign(console, { log: () => { count++ } });\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nObject.defineProperty(console, \"log\", { value: () => { count++ } });\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nReflect.set(console, \"log\", () => { count++ });\nconsole.log(\"event\");\nconsole.info(count);\n",
+        "let count = 0;\nglobalThis.console.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/mut_console.ts", keep, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/mut_console.ts", keep) != keep { return false }
+    }
+    // Reading `console.log` without mutating it still permits safe literal removal.
+    let safe = "export const orig = console.log;\nconsole.log(\"leftover\");\n"
+    if fix_ts(ts_cfg, "src/safe_console.ts", safe) != "export const orig = console.log;\n" { return false }
+    // `debugger;` is still removable even when `console.log` is mutated.
+    let mixed = "let count = 0;\nconsole.log = () => { count++ };\nconsole.log(\"event\");\ndebugger;\nconsole.info(count);\n"
+    let mixed_exp = "let count = 0;\nconsole.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n"
+    fix_ts(ts_cfg, "src/mixed_console.ts", mixed) == mixed_exp
+}
+
+priv fn stress9_cross_file_index_reexport_ns() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-s9-xfile")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let api_idx_old = "export type Old = number;\nexport function old() { return 1; }\nexport const keep = 2;\n"
+    let api_idx_new = "export const keep = 2;\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("api/index.ts", move api_idx_old),
+        ("consumer_index.ts", "import type { Old } from \"./api\";\nexport type Shape = Old;\n"),
+        ("consumer_reexport.ts", "export { old } from \"./api\";\nexport { old as legacy } from \"./api/\";\nexport type { Old } from \"./api\";\n"),
+        ("consumer_ns.ts", "import * as api from \"./api\";\nexport const data = api.old();\nexport type ShapeNs = api.Old;\n"),
+        ("sub/consumer_rel.ts", "import * as api from \"../api\";\nexport const v = api.old();\n"),
+        ("clean_neg.ts", "import * as api from \"./api\";\nconst other = { api: { old: () => 1 } };\nexport const ok = [api.keep, other.api.old(), \"api.old()\"];\nexport { keep as old } from \"./api\";\n"),
+    ])?
+    let _ = commit_fixture(root)?
+
+    let patch = "--- a/api/index.ts\n+++ b/api/index.ts\n@@ -1,3 +1,1 @@\n-export type Old = number;\n-export function old() { return 1; }\n export const keep = 2;\n"
+
+    // 1. Unapplied detached patch (`--diff -`) before modifying working tree.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer_index.ts") ||
+           !raw.contains("consumer_reexport.ts") || !raw.contains("consumer_ns.ts") ||
+           !raw.contains("sub/consumer_rel.ts") || raw.contains("clean_neg.ts") {
+            return false
+        }
+    }
+
+    // 2. Working-tree modification (`--base HEAD`).
+    std.sys.Fs.write_atomic(tmp.join("api/index.ts")?, api_idx_new)?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--base", "HEAD", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer_index.ts") ||
+           !raw.contains("consumer_reexport.ts") || !raw.contains("consumer_ns.ts") ||
+           !raw.contains("sub/consumer_rel.ts") || raw.contains("clean_neg.ts") {
+            return false
+        }
+    }
+
+    // 3. Applied detached patch (`--diff -`).
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(patch)
+        if run(["review", "--repo", root.clone(), "--diff", "-", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer_index.ts") ||
+           !raw.contains("consumer_reexport.ts") || !raw.contains("consumer_ns.ts") ||
+           !raw.contains("sub/consumer_rel.ts") || raw.contains("clean_neg.ts") {
+            return false
+        }
+    }
+
+    // 4. Staged change (`git add api/index.ts` + `--base HEAD`).
+    let _ = git(root, ["add", "api/index.ts"])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--base", "HEAD", "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer_index.ts") ||
+           !raw.contains("consumer_reexport.ts") || !raw.contains("consumer_ns.ts") ||
+           raw.contains("clean_neg.ts") {
+            return false
+        }
+    }
+
+    // 5. Automatic Git review on a feature branch (no `--base` flag).
+    let _ = git(root, ["checkout", "-q", "-b", "feat/drop-old"])?
+    let _ = git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "drop old"])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["review", "--repo", root.clone(), "--no-compiler-lint", "--json"])? != 1 { return false }
+        let raw = std.sys.Stdio.Capture.stdout_text() ?? ""
+        if !raw.contains("PR_DANGLING_EXPORT_REF") || !raw.contains("consumer_index.ts") ||
+           !raw.contains("consumer_reexport.ts") || !raw.contains("consumer_ns.ts") ||
+           !raw.contains("sub/consumer_rel.ts") || raw.contains("clean_neg.ts") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn stress9_type_import_param_shadow_unit() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // P2: Value-position parameter declarations and value expressions must NOT count as type refs.
+    for unused_src in [
+        "import type { Amount } from \"./lib.js\";\nexport const x = (Amount: number) => Amount + 1;\n",
+        "import { type Amount } from \"./lib.js\";\nexport const x = (Amount: number) => Amount + 1;\n",
+        "import { type Amount, keep } from \"./lib.js\";\nexport const x = (Amount: number) => Amount + keep;\n",
+        r#"import type { Amount } from "./lib.js";
+export const x = (Amount: number) => `${Amount}`;
+"#,
+        "import type { Amount } from \"./lib.js\";\nexport const x = ({ a: Amount }: { a: number }) => Amount + 1;\n",
+        "import type { Amount } from \"./lib.js\";\nconst Amount = 1;\nexport const x = Amount + 1;\n",
+        "import type { Amount } from \"./lib.js\";\nexport class Box { readonly Amount = 1; }\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/shadow_type.ts", unused_src, mut r)
+        let saw_amount = for h in r.findings {
+            if h.rule == "TS_UNUSED_IMPORT" && h.symbol == "Amount" { break true }
+        } else { false }
+        if !saw_amount { return false }
+    }
+    let fixed_top = fix_ts(ts_cfg, "src/shadow_type.ts",
+        "import type { Amount } from \"./lib.js\";\nexport const x = (Amount: number) => Amount + 1;\n")
+    if fixed_top != "export const x = (Amount: number) => Amount + 1;\n" { return false }
+    let fixed_mixed = fix_ts(ts_cfg, "src/shadow_type.ts",
+        "import { type Amount, keep } from \"./lib.js\";\nexport const x = (Amount: number) => Amount + keep;\n")
+    if fixed_mixed != "import { keep } from \"./lib.js\";\nexport const x = (Amount: number) => Amount + keep;\n" { return false }
+
+    // Genuine type-position uses must remain 100% clean (0 FPs).
+    for used_src in [
+        "import type { Amount } from \"./lib.js\";\nexport const x = (v: Amount) => v;\n",
+        "import type { Amount } from \"./lib.js\";\nexport const x = (Amount: Amount) => Amount;\n",
+        "import type { Amount } from \"./lib.js\";\nexport const x = (Amount: number): Amount => Amount;\n",
+        "import type { Amount } from \"./lib.js\";\nexport const x = (v: unknown) => v as Amount;\n",
+        "import type { Amount } from \"./lib.js\";\nexport const x = (v: number) => v satisfies Amount;\n",
+        "import type { Amount } from \"./lib.js\";\nexport const x = new Map<string, Amount>();\n",
+        "import type { Amount } from \"./lib.js\";\nexport interface I extends Amount { id: string; }\n",
+        "import type { Amount } from \"./lib.js\";\nexport class C implements Amount { v = 0; }\n",
+        "import type { Amount } from \"./lib.js\";\nexport type Total = Amount;\n",
+        "import type { Amount } from \"./lib.js\";\nexport const x = (v: unknown) => <Amount>v;\n",
+        "import type { Amount } from \"./lib.js\";\nexport type { Amount };\n",
+        "import type { Amount } from \"./lib.js\";\nexport { type Amount };\n",
+        "import type { Amount } from \"./lib.js\";\nexport default Amount;\n",
+        "import type { Amount } from \"./lib.js\";\n/** @type {Amount} */\nexport const x = 1;\n",
+        r#"import type { Amount } from "./lib.js";
+export const x = (v: unknown) => `${v as Amount}`;
+"#,
+        "import type * as Lib from \"./lib.js\";\nexport const x = (v: Lib.Amount) => v;\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/used_type.ts", used_src, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/used_type.ts", used_src) != used_src { return false }
+    }
+    true
+}
+
+priv fn stress9_cold_stress9_regressions() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    if !stress9_ts_wrapped_eval_unit() || !stress9_console_mutation_autofix_unit() ||
+       !stress9_type_import_param_shadow_unit() {
+        return false
+    }
+    if !stress9_cross_file_index_reexport_ns()? { return false }
+
+    // Live blint fix + tsc + node parity on all 4 Cold Stress #9 Astra repros.
+    let tmp = std.r#test.TempDir.with_prefix("blint-s9-live")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let eval1 = "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info(eval!(key), tax);\n"
+    let eval2 = "import { rate, tax } from \"./lib.js\";\nconst key = \"ra\" + \"te\";\nconsole.info((eval as typeof eval)(\"typeof \" + key), tax);\n"
+    let cmut = "let count = 0;\nconsole.log = () => { count++ };\nconsole.log(\"event\");\nconsole.info(count);\n"
+    let pshadow = "import type { Amount } from \"./lib.js\";\nexport const x = (Amount: number) => Amount + 1;\n"
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("lib.ts", "export type Amount = number;\nexport const rate = 7;\nexport const tax = 4;\n"),
+        ("eval1.ts", eval1.clone()),
+        ("eval2.ts", eval2.clone()),
+        ("console_mut.ts", cmut.clone()),
+        ("param_shadow.ts", move pshadow),
+    ])?
+    // Run `blint fix --pack ts`: eval1, eval2, console_mut stay unchanged; param_shadow drops unused `import type`.
+    provide { std.sys.Stdio.Capture } {
+        let _ = run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])?
+    }
+    if (pinned(root, "eval1.ts", 4096) ?? "") != eval1 { return false }
+    if (pinned(root, "eval2.ts", 4096) ?? "") != eval2 { return false }
+    if (pinned(root, "console_mut.ts", 4096) ?? "") != cmut { return false }
+    if (pinned(root, "param_shadow.ts", 4096) ?? "") != "export const x = (Amount: number) => Amount + 1;\n" { return false }
+
+    if has_tsc_on_path() {
+        // Under `--verbatimModuleSyntax true`, tsc preserves value imports for direct `eval!(...)`
+        // and `(eval as typeof eval)(...)`, so Node must observe `7 4`, `number 4`, and `1`.
+        let .Some(_) = run_cmd_stdout(root, "tsc", [
+            "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+            "--target", "ES2022", "--verbatimModuleSyntax", "true",
+            "--outDir", "dist_true", "lib.ts", "eval1.ts", "eval2.ts", "console_mut.ts", "param_shadow.ts",
+        ]) else { return false }
+        let .Some(o1) = run_cmd_stdout(root, "node", ["./dist_true/eval1.js"]) else { return false }
+        let .Some(o2) = run_cmd_stdout(root, "node", ["./dist_true/eval2.js"]) else { return false }
+        let .Some(o3) = run_cmd_stdout(root, "node", ["./dist_true/console_mut.js"]) else { return false }
+        if o1.trim() != "7 4" || o2.trim() != "number 4" || o3.trim() != "1" { return false }
+
+        // Under `--verbatimModuleSyntax false`, `console_mut.ts` still preserves its side effect
+        // and `param_shadow.ts` compiles cleanly with `--noUnusedLocals` under both modes.
+        let .Some(_) = run_cmd_stdout(root, "tsc", [
+            "--strict", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+            "--target", "ES2022", "--verbatimModuleSyntax", "false",
+            "--outDir", "dist_false", "lib.ts", "console_mut.ts", "param_shadow.ts",
+        ]) else { return false }
+        let .Some(o3_f) = run_cmd_stdout(root, "node", ["./dist_false/console_mut.js"]) else { return false }
+        if o3_f.trim() != "1" { return false }
+        for mode in ["true", "false"] {
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--strict", "--noEmit", "--noUnusedLocals", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+                "--target", "ES2022", "--verbatimModuleSyntax", mode.clone(),
+                "lib.ts", "param_shadow.ts",
+            ]) else { return false }
+        }
+    }
+    true
+}
+
 priv fn sota_cold_stress6_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
@@ -3528,7 +3810,8 @@ priv fn sota_cold_stress6_regressions() -> bool
         stress6_import_defer_and_py_tuple_defaults() &&
         stress7_jsx_eval_directive_autofix()? && stress7_binding_aware_unused_imports() &&
         stress7_py_comp_utf8_and_lexer_edges()? && stress7_astra_autofix_guard_regressions()? &&
-        stress7_astra_recheck12_regressions()? && stress8_cold_stress8_regressions()?
+        stress7_astra_recheck12_regressions()? && stress8_cold_stress8_regressions()? &&
+        stress9_cold_stress9_regressions()?
 }
 
 priv fn sota_cold_stress5_regressions() -> bool
@@ -3855,6 +4138,21 @@ test "Astra QA P1: detached deletion-only hunks resolve forward on unapplied che
 test "Astra QA P1: deleted modules (+++ /dev/null) flag PR_DANGLING_EXPORT_REF in Git and detached reviews" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress8_detached_deletion_and_module_remove()? }
 }
-test "Cold Stress Test #6, #7 & #8: combined regression suite" {
+test "Cold Stress Test #9 P0: TS-wrapped direct eval (eval!, as, satisfies, angle cast) triggers bailout" {
+    assert stress9_ts_wrapped_eval_unit()
+}
+test "Cold Stress Test #9 P0: mutated or reassigned console/console.log prevents unsafe autofix deletion" {
+    assert stress9_console_mutation_autofix_unit()
+}
+test "Cold Stress Test #9 P1: PR_DANGLING_EXPORT_REF covers directory-index imports, re-exports, and namespace member access" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress9_cross_file_index_reexport_ns()? }
+}
+test "Cold Stress Test #9 P2: value parameter shadowing does not count as type-position use for import type" {
+    assert stress9_type_import_param_shadow_unit()
+}
+test "Cold Stress Test #9: combined live blint fix, tsc, node, and cross-file regressions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress9_cold_stress9_regressions()? }
+}
+test "Cold Stress Test #6, #7, #8 & #9: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }
 }

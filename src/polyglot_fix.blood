@@ -135,13 +135,233 @@ priv fn is_pure_log_args(src: str, ts: [JsTok], ends: [u64], start: u64, end: u6
     true
 }
 
+priv fn ts_is_console_assign_op(t: JsTok) -> bool {
+    t.kind == JTK_OP && is_one(t.text, ["=", "??=", "||=", "&&=", "+=", "-=", "*=", "/=", "%="])
+}
+
+priv fn ts_is_global_obj_ident(t: JsTok) -> bool {
+    t.kind == JTK_IDENT && is_one(t.text, ["globalThis", "window", "global", "self"])
+}
+
+priv fn ts_is_console_ref(ts: [JsTok], idx: u64) -> bool {
+    if !tok_ident(ts[idx], "console") { return false }
+    if idx == 0 { return true }
+    if !tok_non_str_one(ts[idx - 1], [".", "?."]) { return true }
+    idx >= 2 && tok_punct(ts[idx - 1], ".") && ts_is_global_obj_ident(ts[idx - 2])
+}
+
+priv fn ts_is_explicit_global_console(ts: [JsTok], idx: u64) -> bool {
+    idx >= 2 && tok_punct(ts[idx - 1], ".") && ts_is_global_obj_ident(ts[idx - 2])
+}
+
+priv fn ts_console_expr_end(ts: [JsTok], ends: [u64], idx: u64) -> u64 {
+    let lo = if ts_is_explicit_global_console(ts, idx) { idx - 2 } else { idx }
+    let hi = idx
+    let progressed = true
+    while progressed {
+        progressed = false
+        while hi + 1 < ts.len() && tok_op(ts[hi + 1], "!") {
+            hi += 1
+            progressed = true
+        }
+        if lo > 0 && tok_punct(ts[lo - 1], "(") && lo - 1 < ends.len() && ends[lo - 1] < ts.len() {
+            let close_p = ends[lo - 1]
+            if close_p == hi + 1 {
+                lo -= 1
+                hi = close_p
+                progressed = true
+            } else if hi + 1 < close_p && (tok_kw(ts[hi + 1], "as") || tok_kw(ts[hi + 1], "satisfies")) &&
+                      ts_eval_is_type_tail(ts, ends, hi + 1, close_p) {
+                lo -= 1
+                hi = close_p
+                progressed = true
+            }
+        }
+    }
+    hi
+}
+
+priv fn ts_console_mutated_in_tokens(ts: [JsTok], mut mut_log: bool, mut mut_debug: bool) {
+    if mut_log && mut_debug { return }
+    let has_console_tok = for t in ts {
+        if tok_ident(t, "console") || (t.kind == JTK_STR && t.text == "console") {
+            break true
+        }
+    } else { false }
+    if !has_console_tok { return }
+    let f = Facts {}
+    let ends = js_delimiters(ts, mut f)
+    let (shadowed_console, _) = ts_scope_masks(ts, true, false)
+    for i in 0..ts.len() {
+        if mut_log && mut_debug { return }
+        if ts_is_console_ref(ts, i) {
+            let explicit_global = ts_is_explicit_global_console(ts, i)
+            if !explicit_global && i < shadowed_console.len() && shadowed_console[i] { continue }
+            let hi = ts_console_expr_end(ts, ends, i)
+            let nxt = hi + 1
+            let is_del = (i > 0 && tok_kw(ts[i - 1], "delete")) ||
+                (explicit_global && i >= 3 && tok_kw(ts[i - 3], "delete"))
+            let is_decl_head = !explicit_global && i > 0 && tok_non_str_one(ts[i - 1], [
+                "type", "const", "let", "var", "import", "static", "public", "private",
+                "protected", "readonly", "override", "declare", "abstract",
+            ])
+            if !is_decl_head && nxt < ts.len() && ts_is_console_assign_op(ts[nxt]) {
+                mut_log = true
+                mut_debug = true
+                return
+            }
+            if nxt + 1 < ts.len() && tok_punct(ts[nxt], ".") && ts[nxt + 1].kind == JTK_IDENT {
+                let prop = ts[nxt + 1].text
+                let after = nxt + 2
+                while after < ts.len() && tok_op(ts[after], "!") { after += 1 }
+                if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) {
+                    if prop == "log" { mut_log = true }
+                    else if prop == "debug" { mut_debug = true }
+                }
+            } else if nxt < ts.len() && tok_punct(ts[nxt], "[") && ends[nxt] < ts.len() {
+                let bclose = ends[nxt]
+                let after = bclose + 1
+                while after < ts.len() && tok_op(ts[after], "!") { after += 1 }
+                if is_del || (after < ts.len() && ts_is_console_assign_op(ts[after])) {
+                    if bclose == nxt + 2 && ts[nxt + 1].kind == JTK_STR {
+                        if ts[nxt + 1].text == "log" { mut_log = true }
+                        else if ts[nxt + 1].text == "debug" { mut_debug = true }
+                    } else {
+                        mut_log = true
+                        mut_debug = true
+                        return
+                    }
+                }
+            }
+            continue
+        }
+        if ts_is_global_obj_ident(ts[i]) && i + 3 < ts.len() && tok_punct(ts[i + 1], "[") &&
+           ts[i + 2].kind == JTK_STR && ts[i + 2].text == "console" && tok_punct(ts[i + 3], "]") {
+            let is_del = i > 0 && tok_kw(ts[i - 1], "delete")
+            if is_del || (i + 4 < ts.len() && ts_is_console_assign_op(ts[i + 4])) {
+                mut_log = true
+                mut_debug = true
+                return
+            }
+            if i + 5 < ts.len() && tok_punct(ts[i + 4], ".") && ts[i + 5].kind == JTK_IDENT {
+                if i + 6 < ts.len() && ts_is_console_assign_op(ts[i + 6]) {
+                    if ts[i + 5].text == "log" { mut_log = true }
+                    else if ts[i + 5].text == "debug" { mut_debug = true }
+                }
+            } else if i + 4 < ts.len() && tok_punct(ts[i + 4], "[") && ends[i + 4] < ts.len() {
+                let bc = ends[i + 4]
+                if bc + 1 < ts.len() && ts_is_console_assign_op(ts[bc + 1]) {
+                    mut_log = true
+                    mut_debug = true
+                    return
+                }
+            }
+            continue
+        }
+        if i + 3 < ts.len() && ts[i].kind == JTK_IDENT && tok_punct(ts[i + 1], ".") &&
+           ts[i + 2].kind == JTK_IDENT && tok_punct(ts[i + 3], "(") && ends[i + 3] < ts.len() {
+            let is_obj_mut = ts[i].text == "Object" && is_one(ts[i + 2].text, ["assign", "defineProperty", "defineProperties", "setPrototypeOf"])
+            let is_ref_mut = ts[i].text == "Reflect" && is_one(ts[i + 2].text, ["set", "defineProperty", "deleteProperty", "setPrototypeOf"])
+            if is_obj_mut || is_ref_mut {
+                let close = ends[i + 3]
+                let arg1_end = close
+                let k = i + 4
+                while k < close {
+                    if tok_punct(ts[k], ",") { arg1_end = k; break }
+                    if ends[k] < close { k = ends[k] + 1; continue }
+                    k += 1
+                }
+                for m in (i + 4)..arg1_end {
+                    if ts_is_console_ref(ts, m) {
+                        let explicit_global = ts_is_explicit_global_console(ts, m)
+                        if explicit_global || !(m < shadowed_console.len() && shadowed_console[m]) {
+                            mut_log = true
+                            mut_debug = true
+                            return
+                        }
+                    }
+                }
+                if arg1_end == i + 5 && ts_is_global_obj_ident(ts[i + 4]) {
+                    for m in (arg1_end + 1)..close {
+                        if tok_ident(ts[m], "console") || (ts[m].kind == JTK_STR && ts[m].text == "console") {
+                            mut_log = true
+                            mut_debug = true
+                            return
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if (tok_punct(ts[i], "[") || tok_punct(ts[i], "{")) && ends[i] < ts.len() {
+            let close = ends[i]
+            if close + 1 < ts.len() && tok_op(ts[close + 1], "=") {
+                let is_decl = i > 0 && ts[i - 1].kind == JTK_IDENT && is_one(ts[i - 1].text, ["const", "let", "var"])
+                if !is_decl {
+                    for m in (i + 1)..close {
+                        if ts_is_console_ref(ts, m) {
+                            let explicit_global = ts_is_explicit_global_console(ts, m)
+                            if explicit_global || !(m < shadowed_console.len() && shadowed_console[m]) {
+                                mut_log = true
+                                mut_debug = true
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn vue_console_mutated_methods(text: str) -> (bool, bool) {
+    let mut_log = false
+    let mut_debug = false
+    let raw: [u8] = text
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        if tag.self_closing || tag.name != "script" { continue }
+        let body_start = c.pos
+        let end = body_start
+        while end < raw.len() {
+            end = std.bytes.find_byte(raw, end, raw.len(), '<')
+            if end == raw.len() { break }
+            let next = end + 8
+            if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+            end += 1
+        }
+        let (ts, _, _, ok) = lex_js(raw[body_start..end], 1, MAX_TOKENS)
+        if ok { ts_console_mutated_in_tokens(ts, mut mut_log, mut mut_debug) }
+        vue_advance(raw, mut c, end)
+    }
+    (mut_log, mut_debug)
+}
+
 // Check if a single trimmed line is strictly a standalone `debugger;` or
 // pure `console.log(...)` / `console.debug(...)` statement with balanced delimiters.
-priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
+priv fn is_safe_removable_debug_line_scoped(raw_line: str, skip_log: bool, skip_debug: bool) -> bool {
     if raw_line.contains("blint-ok:") { return false }
     let t = raw_line.trim()
     if t == "debugger" || t == "debugger;" { return true }
-    if skip_log { return false }
+    if skip_log && skip_debug { return false }
     if !t.starts_with("console.log(") && !t.starts_with("console.debug(") { return false }
     let open = std.bytes.find_byte(t, 0, t.len(), '(')
     let (ts, _, _, ok) = lex_js(t, 1, 256)
@@ -151,10 +371,16 @@ priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
     if !f.parsed { return false }
     if !tok_ident(ts[0], "console") || !tok_punct(ts[1], ".") || ts[2].kind != JTK_IDENT ||
        !is_one(ts[2].text, ["log", "debug"]) || !tok_punct(ts[3], "(") { return false }
+    if ts[2].text == "log" && skip_log { return false }
+    if ts[2].text == "debug" && skip_debug { return false }
     let close = ends[3]
     if close >= ts.len() || open >= t.len() { return false }
     if !(close + 1 == ts.len() || (close + 2 == ts.len() && tok_punct(ts[close + 1], ";"))) { return false }
     is_pure_log_args(t, ts, ends, 4, close)
+}
+
+priv fn is_safe_removable_debug_line(raw_line: str, skip_log: bool) -> bool {
+    is_safe_removable_debug_line_scoped(raw_line, skip_log, skip_log)
 }
 
 priv fn is_safe_prev_delete_tok(ts: [JsTok], open_of: [u64], p: u64) -> bool {
@@ -696,7 +922,14 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
     let is_ts_file = ts_source_path(path)
     let vue_ts_ranges: Vec<(u64, u64)> = if is_vue && !unused_by_line.is_empty() { vue_ts_script_ranges(text) } else { [] }
     let module_markers: u64 = 0
+    let mut_log = false
+    let mut_debug = false
     let skip_log = if is_vue {
+        if !debug_lines.is_empty() {
+            let (ml, md) = vue_console_mutated_methods(text)
+            mut_log = ml
+            mut_debug = md
+        }
         ts_test_or_script_path(path)
     } else {
         let (fts, _, _, fok) = lex_js(text, 1, MAX_TOKENS)
@@ -704,11 +937,16 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
             if is_ts_file && !unused_by_line.is_empty() {
                 module_markers = ts_count_top_level_module_markers(fts)
             }
+            if !debug_lines.is_empty() {
+                ts_console_mutated_in_tokens(fts, mut mut_log, mut mut_debug)
+            }
             ts_skip_console_log(path, text, fts)
         } else {
             ts_test_or_script_path(path) || ts_has_shebang(text)
         }
     }
+    let skip_console_log = skip_log || mut_log
+    let skip_console_debug = skip_log || mut_debug
     let has_removable_debug = false
     if lex_ok && !debug_lines.is_empty() {
         let scan_at: u64 = 0
@@ -719,7 +957,7 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
             scan_line += 1
             let ok_line = if only_lines is .Some(allowed) { allowed.contains(scan_line) } else { true }
             if ok_line && debug_lines.contains(scan_line) && !unsafe_delete.contains(scan_line) &&
-               is_safe_removable_debug_line(text[s..e], skip_log) {
+               is_safe_removable_debug_line_scoped(text[s..e], skip_console_log, skip_console_debug) {
                 has_removable_debug = true
                 break
             }
@@ -750,7 +988,7 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
                 }
             }
             if !deleted && lex_ok && debug_lines.contains(line) && !unsafe_delete.contains(line) &&
-               is_safe_removable_debug_line(cur, skip_log) {
+               is_safe_removable_debug_line_scoped(cur, skip_console_log, skip_console_debug) {
                 deleted = true
             }
             if deleted { continue }
