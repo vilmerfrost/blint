@@ -1960,13 +1960,71 @@ priv fn qa_recheck3_regressions() -> bool
     t_res.stdout.trim() == "1"
 }
 
+// QA Re-Check #4: redundant outer grouping parentheses in Python tuple/sequence unpacking and assignments.
+priv fn qa_recheck4_regressions() -> bool {
+    let py_cfg = Config { packs: ["python"] }
+    for bad_py in [
+        // Exact Astra QA Re-Check #4 repro: double parens around RHS tuple
+        "def test_sizes():\n    sizes = [1]\n    _, b = (([], sizes))\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // Triple parens around RHS tuple
+        "def test_triple():\n    sizes = [1]\n    _, b = ((([], sizes)))\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // Single target with redundant double parens
+        "def test_single_double_parens():\n    sizes = [1]\n    b = ((sizes))\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // Per-element parens on both LHS and RHS
+        "def test_elem_parens():\n    sizes = [1]\n    _, (b) = (([], (sizes)))\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // Deeply parenthesized LHS/RHS elements
+        "def test_deep_elem_parens():\n    sizes = [1]\n    ((a), ((b))) = (([], ((sizes))))\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // Nested tuple unpacking with extra parens
+        "def test_nested_tuple():\n    sizes = [1]\n    (a, (b, c)) = (1, ((2, (sizes))))\n    c.clear()\n    for size in sizes:\n        assert size\n",
+        // Parenthesized list sequence LHS/RHS
+        "def test_paren_list_unpack():\n    sizes = [1]\n    ([a, b]) = ([[], sizes])\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // Nested list-of-list unpacking wrapped in parens
+        "def test_nested_list_unpack():\n    sizes = [1]\n    [[a]] = (([[sizes]]))\n    a.clear()\n    for size in sizes:\n        assert size\n",
+        // 1-tuple and 1-list unpacking with extra parens
+        "def test_one_tuple():\n    sizes = [1]\n    (b,) = ((sizes,))\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        "def test_one_list():\n    sizes = [1]\n    b, = ([sizes])\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // Imported module constant and module alias with redundant parens
+        "import body_rules as br\n_, b = (([], br.SIZES))\nb.clear()\ndef test_mod_paren_unpack():\n    for size in br.SIZES:\n        assert size\n",
+        "import body_rules as br\ndef test_local_mod_paren_unpack():\n    _, (b) = (([], (br.SIZES)))\n    b.clear()\n    for size in br.SIZES:\n        assert size\n",
+        "import body_rules as br\n_, m = ((object(), br))\nm.SIZES.clear()\ndef test_mod_alias_paren_unpack():\n    for size in br.SIZES:\n        assert size\n",
+        // Branch unpacking and branch rebind with redundant parens
+        "def test_branch_paren_unpack(flag):\n    sizes = [1]\n    if flag:\n        _, b = (([], sizes))\n        b.clear()\n    for size in sizes:\n        assert size\n",
+        "def test_branch_paren_rebind(flag):\n    sizes = [1]\n    if flag:\n        _, (sizes) = (([], []))\n    for size in sizes:\n        assert size\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "tests/test_py_paren_bad.py", bad_py, mut r)
+        if !contains_rule(r, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+    for clean_py in [
+        // Negative control: `a = ([sizes])` is a new list wrapping `sizes`; `a.clear()` does NOT clear `sizes`.
+        "def test_wrapped_list_clean():\n    sizes = [1]\n    a = ([sizes])\n    a.clear()\n    for size in sizes:\n        assert size\n",
+        // Double parens around list literal still creates a wrapper list, NOT an alias.
+        "def test_double_wrapped_list_clean():\n    sizes = [1]\n    a = (([sizes]))\n    a.clear()\n    for size in sizes:\n        assert size\n",
+        // Nested list unpacked once gives `[sizes]`, NOT `sizes`.
+        "def test_nested_list_elem_clean():\n    sizes = [1]\n    [a] = ([[sizes]])\n    a.clear()\n    for size in sizes:\n        assert size\n",
+        // Tuple element `[sizes]` is a wrapper list, NOT `sizes`.
+        "def test_tuple_wrapped_list_clean():\n    sizes = [1]\n    _, b = (([], [sizes]))\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // Non-matching outer parens `(a) + (b)` MUST NOT be stripped; `+` builds a fresh list.
+        "def test_add_parens_clean():\n    sizes = [1]\n    a = (sizes) + ([2])\n    a.clear()\n    for size in sizes:\n        assert size\n",
+        "def test_outer_add_parens_clean():\n    sizes = [1]\n    a = ((sizes) + ([2]))\n    a.clear()\n    for size in sizes:\n        assert size\n",
+        "def test_unpack_add_parens_clean():\n    sizes = [1]\n    _, b = ([]) + ([sizes])\n    b.clear()\n    for size in sizes:\n        assert size\n",
+        // 1-tuple assigned without unpacking is a tuple containing `sizes`, NOT `sizes`.
+        "def test_one_tuple_no_unpack_clean():\n    sizes = [1]\n    b = ((sizes,))\n    b.clear()\n    for size in sizes:\n        assert size\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "tests/test_py_paren_clean.py", clean_py, mut r)
+        if contains_rule(r, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+    true
+}
+
 priv fn sota_cold_stress4_blockers_and_precision() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
     cold_stress4_runtime_fixers()? && cold_stress4_precision_cases() &&
         astra_fn_regression_cases()? && qa_audit6_regressions()? && qa_recheck2_regressions()? &&
-        qa_recheck3_regressions()?
+        qa_recheck3_regressions()? && qa_recheck4_regressions()
 }
 
 // Torture #51: Independent QA audit regression suite (all items).
@@ -2022,6 +2080,9 @@ test "QA re-check #2 fixes (keyword object methods, legacy TS module, ES2022 quo
 }
 test "QA re-check #3 fixes (quoted punctuation imports, TS type modifier grammar, Python simultaneous tuple assignment)" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert qa_recheck3_regressions()? }
+}
+test "QA re-check #4 fixes (Python redundant outer grouping parentheses in tuple/sequence unpacking)" {
+    assert qa_recheck4_regressions()
 }
 test "Cold Stress Test #4 runtime fixer blockers and secrets/Python precision" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress4_blockers_and_precision()? }
