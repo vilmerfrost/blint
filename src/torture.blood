@@ -293,7 +293,8 @@ priv fn torture() -> u8 needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, std
         "QA regressions (auto-fix, shifts, contracts, privacy, polish)",
         "real-repo regressions (TS/Vue imports, fix --pack vue, CLI logs, Fetch credentials, diff-only secrets, Python precision)",
         "side-effect-safe unused imports, .key property access precision, and Python error/clock polish",
-        "lockfile SRI hashes, benign UI/storage keys, TS literal array loops, and Python clock/assertion precision"]
+        "lockfile SRI hashes, benign UI/storage keys, TS literal array loops, and Python clock/assertion precision",
+        "verbatimModuleSyntax side effects, shadowed console protection, secrets prose/placeholder/echo precision, and Python imported-const/or/except/walrus polish"]
     let passed: u64 = 0
     for i in 0..names.len() {
         let ok = match i {
@@ -313,7 +314,8 @@ priv fn torture() -> u8 needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, std
             47 => sota_polyglot_packs()?, 48 => sota_cross_file_contracts()?,
             49 => sota_explain_followups_and_fix()?, 50 => sota_qa_regressions()?,
             51 => sota_real_repo_regressions()?, 52 => sota_side_effect_and_key_precision()?,
-            _ => sota_secrets_loop_clock_precision()?,
+            53 => sota_secrets_loop_clock_precision()?,
+            _ => sota_cold_stress4_blockers_and_precision()?,
         }
         if ok { passed += 1 }
         let status = if ok { "PASS" } else { "FAIL" }

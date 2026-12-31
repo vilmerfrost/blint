@@ -233,8 +233,8 @@ priv fn py_is_elapsed_monotonic(d: [u8], t: Ast, parent: [u32], call_id: u32, sc
     if p.kind == N_BINARY && p.key == O_MINUS && p.first == call_id && !py_in_compare_or_test(t, parent, pid) {
         return true
     }
-    // `start = time.monotonic()` when `start` is used in a non-comparison elapsed subtraction.
-    if p.kind == N_STMT && (p.op == S_ASSIGN || p.op == S_ANNASSIGN) && p.first != NIL {
+    // `start = time.monotonic()` or `(start := time.monotonic())` when `start` is used in a non-comparison elapsed subtraction.
+    if ((p.kind == N_STMT && (p.op == S_ASSIGN || p.op == S_ANNASSIGN)) || p.kind == N_NAMED) && p.first != NIL {
         let lhs = t.nodes[p.first.to_u64()]
         if lhs.kind == N_NAME {
             let vname = lossy(text_of(d, lhs))

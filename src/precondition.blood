@@ -292,6 +292,26 @@ priv fn has_lower_prec_than_add(ts: [JsTok], ends: [u64], start: u64, limit: u64
     false
 }
 
+priv fn is_upper_snake_const(s: str) -> bool {
+    if s.len() < 2 { return false }
+    let first_alpha = false
+    let uppers: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            first_alpha = true
+            uppers += 1
+        } else if c == '_' {
+            continue
+        } else if is_digit(c) && first_alpha {
+            continue
+        } else {
+            return false
+        }
+    }
+    uppers >= 2
+}
+
 priv fn nonempty_iterable(ts: [JsTok], ends: [u64], start: u64, raw_limit: u64, known: Set<str>) -> bool {
     if start >= raw_limit { return false }
     // Unparenthesized tuple: e.g. `for x in "a", "b":`
@@ -304,6 +324,21 @@ priv fn nonempty_iterable(ts: [JsTok], ends: [u64], start: u64, raw_limit: u64, 
     if nonempty_conditional(ts, ends, start, raw_limit, known) is .Some(ok) { return ok }
     let limit = strip_ts_type_tail(ts, ends, start, raw_limit)
     if start >= limit { return false }
+    // Python `a or b`: non-empty if at least one top-level `or` operand is provably non-empty.
+    if has_top_level_tok(ts, ends, start, limit, "or") {
+        let seg = start
+        let k = start
+        while k <= limit {
+            if k == limit || (k > seg && token_at(ts, k, "or")) {
+                if seg < k && (seg > start || k < limit) && nonempty_iterable(ts, ends, seg, k, known) { return true }
+                seg = k + 1
+            } else if k < limit && ends[k] < limit {
+                k = ends[k]
+            }
+            k += 1
+        }
+        return false
+    }
     // Sequence concatenation with `+`: non-empty if no lower-precedence operator is at top level
     // and at least one top-level operand is provably non-empty.
     if !has_lower_prec_than_add(ts, ends, start, limit) && has_top_level_tok(ts, ends, start, limit, "+") {
@@ -378,6 +413,18 @@ priv fn nonempty_iterable(ts: [JsTok], ends: [u64], start: u64, raw_limit: u64, 
        start + 2 < limit && token_at(ts, start + 1, ".") && ts[start + 2].kind == JTK_IDENT {
         let sk = "self.${ts[start + 2].text}"
         if known.contains(sk) && (start + 3 == limit || is_view_method_tail(ts, ends, start + 3, limit)) {
+            return true
+        }
+    }
+    // Imported Python module UPPER_SNAKE_CASE constant (e.g. `pbc.SIZES`, `grp.STABLE`, `pbc.MUST_PARTS.items()`),
+    // provided the module alias is imported at module scope and the attribute is not mutated/reassigned.
+    if ts[start].kind == JTK_IDENT && !is_one(ts[start].text, ["self", "cls"]) &&
+       start + 2 < limit && token_at(ts, start + 1, ".") && ts[start + 2].kind == JTK_IDENT {
+        let mname = ts[start].text
+        let aname = ts[start + 2].text
+        if known.contains("@mod:$mname") && is_upper_snake_const(aname) &&
+           !known.contains("@badattr:$mname.$aname") &&
+           (start + 3 == limit || is_view_method_tail(ts, ends, start + 3, limit)) {
             return true
         }
     }
@@ -548,9 +595,13 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
                             if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, attr, mut class_vars) }
                         } else {
                             drop_named_class_var(owner, attr, spans, mut class_vars)
+                            if module_vars.contains("@mod:$owner") {
+                                let _ = module_vars.insert("@badattr:$owner.$attr")
+                            }
                         }
                     } else {
                         invalidate_known_group(ts[p].text, mut module_vars, module_group)
+                        let _ = module_vars.remove("@mod:${ts[p].text}")
                         if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, ts[p].text, mut class_vars) }
                     }
                 }
@@ -562,7 +613,7 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
         if k > 0 && (token_at(ts, k - 1, ".") || token_at(ts, k - 1, "?.")) { continue }
         let at_stmt = k == 0 || token_at(ts, k - 1, ";") || token_at(ts, k - 1, "{") ||
             token_at(ts, k - 1, "}") || (!py && ts[k - 1].line < ts[k].line)
-        // Shape A: Python `self.ATTR` / `cls.ATTR` / `ClassName.ATTR` mutation or reassignment.
+        // Shape A: Python `self.ATTR` / `cls.ATTR` / `ClassName.ATTR` / `imported_mod.CONST` mutation or reassignment.
         if py && k + 2 < ts.len() && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT {
             let attr = ts[k + 2].text
             if target_is_mutated_or_reassigned(ts, ends, k, k + 3, true, pdepth, at_stmt, false) {
@@ -570,6 +621,9 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
                     if inner_cls is .Some(sp) { drop_class_var(sp.open_idx, attr, mut class_vars) }
                 } else {
                     drop_named_class_var(w, attr, spans, mut class_vars)
+                    if module_vars.contains("@mod:$w") {
+                        let _ = module_vars.insert("@badattr:$w.$attr")
+                    }
                 }
             }
         }
@@ -582,7 +636,7 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
             .Ok(idx) => idx == k,
             .Err(_) => false,
         }
-        if (module_vars.contains(w) || module_group.contains(w)) &&
+        if (module_vars.contains(w) || module_group.contains(w) || module_vars.contains("@mod:$w")) &&
            target_is_mutated_or_reassigned(ts, ends, k, k + 1, py, pdepth, at_stmt, is_mod_def) {
             // A Python class-body attribute assignment (`CASES = []` directly inside `class C:`)
             // defines C.CASES rather than reassigning module-level CASES, unless it's a method mutation.
@@ -590,6 +644,7 @@ priv fn invalidate_file_nonempty(ts: [JsTok], ends: [u64], py: bool,
                 pdepth == 0 && is_plain_assign_after(ts, ends, k + 1, at_stmt)
             if !is_only_class_assign {
                 invalidate_known_group(w, mut module_vars, module_group)
+                let _ = module_vars.remove("@mod:$w")
             }
         }
         if inner_cls is .Some(sp) {
@@ -637,12 +692,73 @@ priv fn collect_file_nonempty(ts: [JsTok], ends: [u64], py: bool) -> FileNonempt
         if py && t.text == "class" && at_class_parent {
             if py_suite(ts, ends, i + 1) is .Some(pair) {
                 let cname = if i + 1 < ts.len() && ts[i + 1].kind == JTK_IDENT { ts[i + 1].text.clone() } else { "" }
+                if depth == 0 && !cname.is_empty() { let _ = module_vars.remove("@mod:$cname") }
                 if pair.0 >= 2 && token_at(ts, pair.0 - 1, "{") {
                     let open_idx = pair.0 - 1
                     let body_depth = depth + 1
                     class_spans.push(ClassSpan { open_idx, close_idx: pair.1, body_depth, name: move cname })
                     class_stack.push((open_idx, body_depth))
                     i = open_idx
+                    continue
+                }
+            }
+        }
+        // Track Python module-level imports so `for x in imported_mod.CONST:` and
+        // `from mod import CONST; for x in CONST:` are recognized when unmutated.
+        if py && depth == 0 && (i == 0 || token_at(ts, i - 1, ";") || token_at(ts, i - 1, "{") || token_at(ts, i - 1, "}")) {
+            if t.text == "import" {
+                let k = i + 1
+                while k < ts.len() && !token_at(ts, k, ";") {
+                    if ts[k].kind == JTK_IDENT {
+                        let first = ts[k].text.clone()
+                        k += 1
+                        while k + 1 < ts.len() && token_at(ts, k, ".") && ts[k + 1].kind == JTK_IDENT { k += 2 }
+                        let local = first
+                        if k + 1 < ts.len() && token_at(ts, k, "as") && ts[k + 1].kind == JTK_IDENT {
+                            local = ts[k + 1].text.clone()
+                            k += 2
+                        }
+                        if !module_bad.contains(local) { let _ = module_vars.insert("@mod:$local") }
+                    } else { k += 1 }
+                }
+                i = k
+                continue
+            }
+            if t.text == "from" {
+                let k = i + 1
+                while k < ts.len() && !token_at(ts, k, ";") && !token_at(ts, k, "import") { k += 1 }
+                if k < ts.len() && token_at(ts, k, "import") {
+                    k += 1
+                    let stop = ts.len()
+                    if k < ts.len() && token_at(ts, k, "(") && ends[k] < ts.len() {
+                        stop = ends[k]
+                        k += 1
+                    } else {
+                        let s = k
+                        while s < ts.len() && !token_at(ts, s, ";") { s += 1 }
+                        stop = s
+                    }
+                    while k < stop {
+                        if ts[k].kind == JTK_IDENT {
+                            let local = ts[k].text.clone()
+                            let loc_idx = k
+                            k += 1
+                            if k + 1 < stop && token_at(ts, k, "as") && ts[k + 1].kind == JTK_IDENT {
+                                local = ts[k + 1].text.clone()
+                                loc_idx = k + 1
+                                k += 2
+                            }
+                            if is_upper_snake_const(local) {
+                                if !module_bad.contains(local) && !module_def_idx.contains(local) {
+                                    module_def_idx.insert(local.clone(), loc_idx)
+                                    let _ = module_vars.insert(move local)
+                                }
+                            } else if !module_bad.contains(local) {
+                                let _ = module_vars.insert("@mod:$local")
+                            }
+                        } else { k += 1 }
+                    }
+                    i = if stop < ts.len() && token_at(ts, stop, ")") { stop + 1 } else { stop }
                     continue
                 }
             }
@@ -708,8 +824,10 @@ priv fn collect_file_nonempty(ts: [JsTok], ends: [u64], py: bool) -> FileNonempt
                 }
             } else if module_def_idx.contains(lhs) || module_bad.contains(lhs) {
                 let _ = module_bad.insert(lhs.clone())
+                let _ = module_vars.remove("@mod:$lhs")
                 invalidate_known_group(lhs, mut module_vars, module_group)
             } else {
+                let _ = module_vars.remove("@mod:$lhs")
                 let ok = nonempty_iterable(ts, ends, eq + 1, rhs_end, module_vars)
                 if ok {
                     module_def_idx.insert(lhs.clone(), lhs_idx)
@@ -893,14 +1011,26 @@ priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool
     if (py && w == "del") || (!py && w == "delete") {
         let p = k + 1
         while p < limit && !token_at(ts, p, ";") && (py || ts[p].line == ts[k].line) {
-            if ts[p].kind == JTK_IDENT && (known.contains(ts[p].text) || group.contains(ts[p].text)) &&
-               (p == k + 1 || is_one(ts[p - 1].text, [",", "("])) {
-                invalidate_known_group(ts[p].text, mut known, group)
+            if ts[p].kind == JTK_IDENT && (p == k + 1 || is_one(ts[p - 1].text, [",", "("])) {
+                if py && p + 2 < limit && token_at(ts, p + 1, ".") && ts[p + 2].kind == JTK_IDENT {
+                    let owner = ts[p].text
+                    let attr = ts[p + 2].text
+                    if known.contains("@mod:$owner") { let _ = known.insert("@badattr:$owner.$attr") }
+                } else if known.contains(ts[p].text) || group.contains(ts[p].text) || known.contains("@mod:${ts[p].text}") {
+                    invalidate_known_group(ts[p].text, mut known, group)
+                    let _ = known.remove("@mod:${ts[p].text}")
+                }
             }
             if is_one(ts[p].text, ["[", "{"]) && ends[p] < limit { p = ends[p] }
             p += 1
         }
         return
+    }
+    if py && known.contains("@mod:$w") && k + 2 < limit && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT {
+        let attr = ts[k + 2].text
+        if target_is_mutated_or_reassigned(ts, ends, k, k + 3, true, 0, true, false) {
+            let _ = known.insert("@badattr:$w.$attr")
+        }
     }
     if !known.contains(w) && !group.contains(w) { return }
     if k + 3 < limit && token_at(ts, k + 1, ".") && ts[k + 2].kind == JTK_IDENT && token_at(ts, k + 3, "(") {
@@ -954,6 +1084,32 @@ priv fn invalidate_mutated_known(ts: [JsTok], ends: [u64], a: u64, b: u64, py: b
     }
 }
 
+priv fn drop_py_def_params(ts: [JsTok], ends: [u64], body_start: u64, mut known: Set<str>) {
+    let p = body_start
+    let steps: u64 = 0
+    while p > 0 && steps < 64 {
+        p -= 1
+        steps += 1
+        if token_at(ts, p, "def") {
+            if p + 2 < body_start && token_at(ts, p + 2, "(") && ends[p + 2] < body_start {
+                let close = ends[p + 2]
+                let k = p + 3
+                while k < close {
+                    if ts[k].kind == JTK_IDENT &&
+                       (k == p + 3 || is_one(ts[k - 1].text, [",", "*", "**", "/"])) {
+                        let _ = known.remove(ts[k].text)
+                        let _ = known.remove("@mod:${ts[k].text}")
+                    } else if ends[k] < close {
+                        k = ends[k]
+                    }
+                    k += 1
+                }
+            }
+            break
+        }
+    }
+}
+
 // A conditional-only test can finish without checking anything. Restrict
 // this diagnosis to tests with no independent, unconditional assertion.
 priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u64], start: u64, end: u64, file_known: Set<str>, mut out: Report) {
@@ -961,6 +1117,7 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
     let checked = false
     let condition = end
     let known = file_known.clone()
+    if py { drop_py_def_params(ts, ends, start, mut known) }
     let group = Map.new<str, u64>()
     let next_gid: u64 = 0
     let pdepth: u64 = 0
@@ -1016,6 +1173,7 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
                     rhs_end += 1
                 }
                 bind_assigned_var(word, ts, ends, eq + 1, rhs_end, mut known, mut group, mut next_gid)
+                let _ = known.remove("@mod:$word")
             }
         }
         // Invalidate known non-empty variables (and aliases) on in-place mutation (`items.clear()`, `items *= 0`, `del items[0]`, etc.)
@@ -1026,6 +1184,24 @@ priv fn test_contract(cfg: Config, path: str, symbol: str, ts: [JsTok], ends: [u
             } else {
                 let last = js_helper_end(ts, ends, i, end)
                 if last > i { i = last; continue }
+            }
+        }
+        // Python `except` handlers only run on exception; `pytest.skip`/`return` inside them is conditional.
+        if py && stmt_start && word == "except" {
+            if conditional_body(ts, ends, i, end, true) is .Some(pair) {
+                let (a, b) = pair
+                if b > end { return }
+                invalidate_mutated_known(ts, ends, a, b, true, mut known, group, mut next_gid)
+                let asserted = false
+                for j in a..b {
+                    if !assertion_start(ts, j) { continue }
+                    asserted = true
+                    if tautology(ts, ends, j, b) { vacuous(cfg, path, symbol, ts[j], "Assertion compares a value with itself or checks a constant", mut out) }
+                }
+                if asserted && condition == end { condition = i }
+                i = std.num.max(i + 1, b)
+                if i < end && (token_at(ts, i, ";") || ends[a - 1] == i) { i += 1 }
+                continue
             }
         }
         if stmt_start && is_one(word, ["if","for","while"]) {

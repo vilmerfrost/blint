@@ -382,7 +382,7 @@ priv fn qa_autofix_safety() -> bool {
     if fix_ts(cfg, "app.ts", "import type { Unused } from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.ts", "import type deadDef from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.ts", "import type * as deadNs from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
-    if fix_ts(cfg, "app.ts", "import { type Unused } from './types'; export const live = 7;\n") != "export const live = 7;\n" { return false }
+    if fix_ts(cfg, "app.ts", "import { type Unused } from './types'; export const live = 7;\n") != "import './types'; export const live = 7;\n" { return false }
     if fix_ts(cfg, "app.js", "import { used, unused } from './lib.js'; export const live = used;\n") !=
        "import { used } from './lib.js'; export const live = used;\n" { return false }
     let md_crlf = "# Title   \r\n```sh\r\nkeep   \r\nline2\r\n```\r\ntail  "
@@ -823,7 +823,10 @@ priv fn side_effect_import_fix_cases() -> bool
     if fix_ts(cfg, "app.ts", "import type { Unused } from './types'\nexport const v = 1\n") != "export const v = 1\n" { return false }
     if fix_ts(cfg, "app.ts", "import type Unused from './types';\nexport const v = 1\n") != "export const v = 1\n" { return false }
     if fix_ts(cfg, "app.ts", "import type * as Unused from './types'\nexport const v = 1\n") != "export const v = 1\n" { return false }
-    if fix_ts(cfg, "app.ts", "import { type Unused, type Other as Alias } from './types';\nexport const v = 1\n") != "export const v = 1\n" { return false }
+    // Inline-type imports (`import { type T } from '...'`) emit a runtime side-effect import under
+    // TypeScript `--verbatimModuleSyntax`, so dropping all bindings rewrites to a bare side-effect import.
+    if fix_ts(cfg, "app.ts", "import { type Unused, type Other as Alias } from './types';\nexport const v = 1\n") !=
+       "import './types';\nexport const v = 1\n" { return false }
 
     // Bare side-effect imports must remain valid & unflagged by `blint check --pack ts`.
     let bare_r = Report {}
@@ -1338,6 +1341,211 @@ priv fn sota_secrets_loop_clock_precision() -> bool
     lockfile_and_ui_key_secret_cases()? && ts_loop_and_python_clock_precision_cases() && astra_fn_regression_cases()?
 }
 
+// Torture #55: Cold Stress Test #4 runtime fixer blockers & precision polish:
+// 1. `--verbatimModuleSyntax` side-effect preservation for `import { type Spare } from './side.js'`
+// 2. Shadowed `console` parameter/local/destructuring protection in TS_DEBUG_LEFTOVER & `blint fix`
+// 3. Secrets prose/URL/placeholder/echo/timestamp/cursor precision (keeping real secrets CRITICAL)
+// 4. Python imported-module constant loops (`mod.CONST`), `a or b`, conditional `except` skips, and walrus stopwatches.
+priv fn cold_stress4_runtime_fixers() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let ts_cfg = Config { packs: ["ts"] }
+    // 1. `import { type Spare } from './side.js'` rewrites to `import './side.js'` (preserving quotes/semicolon/tail),
+    //    while top-level `import type ...` deletes cleanly.
+    if fix_ts(ts_cfg, "app.ts", "import { type Spare } from './side.js'\nexport const ok = 1\n") !=
+       "import './side.js'\nexport const ok = 1\n" { return false }
+    if fix_ts(ts_cfg, "app.ts", "import { type Spare } from \"./side.js\";\nexport const ok = 1\n") !=
+       "import \"./side.js\";\nexport const ok = 1\n" { return false }
+    if fix_ts(ts_cfg, "app.ts", "import { type Spare } from './side.js'; run()\n") !=
+       "import './side.js'; run()\n" { return false }
+    if fix_ts(ts_cfg, "app.ts", "import type { Spare } from './side.js'\nexport const ok = 1\n") !=
+       "export const ok = 1\n" { return false }
+    if fix_ts(ts_cfg, "app.ts", "import type Spare from './side.js';\nexport const ok = 1\n") !=
+       "export const ok = 1\n" { return false }
+    if fix_ts(ts_cfg, "app.ts", "import type * as NS from './side.js'\nexport const ok = 1\n") !=
+       "export const ok = 1\n" { return false }
+
+    // 2. Shadowed `console` in params, arrows, destructuring, const/let/var, class methods, catch, and value imports
+    //    must produce 0 TS_DEBUG_LEFTOVER findings and stay 100% untouched by `blint fix`.
+    let shadowed_cases: Vec<str> = [
+        "export function record(console) {\n  console.log('saved');\n}\n",
+        "export function typed(console: { log(v: string): void }) {\n  console.log('saved');\n}\n",
+        "export const a1 = (console) => console.log('saved');\n",
+        "export const a2 = (console) => {\n  console.log('saved');\n};\n",
+        "export const a3 = console => console.log('saved');\n",
+        "export const a4 = ({ console }) => {\n  console.log('saved');\n};\n",
+        "export const a5 = ({ logger: console }) => {\n  console.log('saved');\n};\n",
+        "export const a6 = ([console]) => {\n  console.log('saved');\n};\n",
+        "export function locConst(mk) {\n  const console = mk();\n  console.log('saved');\n}\n",
+        "export function locLet(mk) {\n  let console = mk();\n  console.debug('saved');\n}\n",
+        "export function locVar(mk) {\n  if (mk) { var console = mk(); }\n  console.log('saved');\n}\n",
+        "export function nested(console) {\n  function inner() {\n    console.log('saved');\n  }\n  inner();\n}\n",
+        "export class Writer {\n  record(console) {\n    console.log('saved');\n  }\n}\n",
+        "export function catcher(fn) {\n  try { fn(); } catch (console) {\n    console.log('saved');\n  }\n}\n",
+        "export function loop(loggers) {\n  for (const console of loggers) {\n    console.log('saved');\n  }\n}\n",
+        "import { console } from './logger.js';\nexport function run() {\n  console.log('saved');\n}\n",
+    ]
+    for src in shadowed_cases {
+        let r = Report {}
+        check_source(ts_cfg, "src/rec.ts", src, mut r)
+        if contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/rec.ts", src) != src { return false }
+    }
+
+    // Genuine global `console.log` MUST still fire TS_DEBUG_LEFTOVER and be removed by `blint fix`,
+    // including in sibling functions, after expression arrows, object literal keys, renamed destructuring, and default args!
+    let mixed = "export function record(console) {\n  console.log('keep');\n}\nexport function other() {\n  console.log('drop');\n}\n"
+    let mr = Report {}
+    check_source(ts_cfg, "src/mixed.ts", mixed, mut mr)
+    if mr.findings.len() != 1 || mr.findings[0].rule != "TS_DEBUG_LEFTOVER" || mr.findings[0].line != 5 { return false }
+    let fixed_mixed = fix_ts(ts_cfg, "src/mixed.ts", mixed)
+    if !fixed_mixed.contains("console.log('keep');") || fixed_mixed.contains("console.log('drop');") { return false }
+
+    for unshadowed in [
+        "const obj = { console: custom };\nconsole.log('drop');\n",
+        "export function f({ console: logger }) {\n  console.log('drop');\n}\n",
+        "export function f(x = console) {\n  console.log('drop');\n}\n",
+        "const fn = (console) => console.log('keep');\nconsole.log('drop');\n",
+    ] {
+        let ur = Report {}
+        check_source(ts_cfg, "src/unshadowed.ts", unshadowed, mut ur)
+        if !contains_rule(ur, "TS_DEBUG_LEFTOVER") { return false }
+        let fixed_u = fix_ts(ts_cfg, "src/unshadowed.ts", unshadowed)
+        if fixed_u.contains("console.log('drop');") { return false }
+    }
+
+    // End-to-end `blint fix --pack ts` on both blockers together.
+    let tmp = std.r#test.TempDir.with_prefix("blint-sota-55")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let side_ts = "import { type Spare } from './side.js'\nimport type { Erased } from './types.js'\nexport function record(console) {\n  console.log('saved');\n}\nexport function noisy() {\n  console.log('debug');\n}\n"
+    bsafe.fixture.write_fixture_tree(root, [("src/entry.ts", side_ts)])?
+    provide { std.sys.Stdio.Capture } {
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    let after = pinned(root, "src/entry.ts", 65536) ?? ""
+    if !after.starts_with("import './side.js'\nexport function record(console) {\n") { return false }
+    if after.contains("Erased") || !after.contains("console.log('saved');") || after.contains("console.log('debug');") { return false }
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
+    }
+    true
+}
+
+priv fn cold_stress4_precision_cases() -> bool {
+    // 3. Secrets precision: preview prose/URLs, ellipsis placeholders, Markdown `or`, name-echo constants,
+    //    locked-account sentinels, timestamped run IDs, and pagination cursors must produce 0 FPs.
+    let sec_cfg = Config { packs: ["secrets"] }
+    let b64_cursor = "WyI3N2NiYzE4YzNlZWM0ODdkNzEzZjgzMzYyNDdiNzc4ZWUyMjI5MWY2YWQyMWM4NTFkMDdjYjI0MjYzY2M0MGE2IiwyLCIyMDI2LTExLTEzVDE1OjU4OjE4WiIsIjkxMDI5MDAxNjUiXQ=="
+    for (path, line) in [
+        ("src/Preview.vue", "const longToken = 'Reason cites https://example.com/outdoor/climate/freshwell-adg-outlet-grill-3-part-kit as its source.';"),
+        ("src/Preview.vue", "const apiTokenHelp = 'Paste your personal access token into settings.';"),
+        ("src/Preview.vue", "const tokenUrl = 'https://docs.example.com/auth/tokens/overview';"),
+        ("local.settings.json.example", "  \"ANTHROPIC_API_KEY\": \"sk-ant-...\","),
+        ("local.settings.json.example", "  \"OPENAI_API_KEY\": \"sk-...\","),
+        ("local.settings.json.example", "  \"SERVICE_API_KEY\": \"sk_live_...\","),
+        ("docs/API.md", "- Base URL `https://api.example.com/v1`, `Authorization: Bearer sk_live_...`."),
+        ("docs/README.md", "Read access (`PGHOST`, `PGUSER`, `PGPASSWORD` or `--pg-dsn`) is required."),
+        ("src/cli.py", "APP_API_KEY_VARIABLE = \"APP_API_KEY\""),
+        ("src/http.py", "INVALID_CREDENTIALS = (\"invalid_credentials\", \"Email or password is wrong.\")"),
+        ("scripts/rotate.sh", "SERVICE_API_KEY_SECRET=\"service-api-key\""),
+        ("src/users.py", "NO_PASSWORD = \"!no-password:synthetic-test-user\""),
+        ("src/invites.py", "NO_PASSWORD_MARKER = \"!invited-no-password\""),
+        ("runs/summary.json", "  \"run\": \"model_eval-20261127T215750Z\","),
+        ("src/contract.json", "  \"next_cursor\": \"$b64_cursor\","),
+    ] {
+        let r = Report {}
+        check_source(sec_cfg, path, line, mut r)
+        if !r.findings.is_empty() { return false }
+    }
+
+    // Genuine planted credentials MUST still fire CRITICAL!
+    let sk_pfx = "sk_live_"
+    let gh_pfx = "ghp_"
+    let tok_part = "Demo0123Sample4567"
+    let tok_body = "$tok_part$tok_part"
+    let cred_u = "https://user"
+    let cred_p = ":realPass99@example.invalid/api"
+    for (path, line) in [
+        ("src/Preview.vue", "const longToken = '$sk_pfx$tok_body';"),
+        ("src/Preview.vue", "const longToken = 'Reason cites $cred_u$cred_p as its source.';"),
+        ("src/cfg.ts", "const password = 'my super secret passphrase';"),
+        ("src/cfg.ts", "const apiKey = '$gh_pfx$tok_body...';"),
+        ("src/cfg.py", "pwd = os.getenv('PGPASSWORD') or 'real-fallback-secret-99'"),
+        ("src/contract.json", "  \"next_cursor\": \"$gh_pfx$tok_body\","),
+        ("src/cli.py", "APP_API_KEY_VARIABLE = 'actual-secret-value-42'"),
+    ] {
+        let r = Report {}
+        check_source(sec_cfg, path, line, mut r)
+        if !contains_rule(r, "HARDCODED_SECRET") || r.findings[0].severity != "CRITICAL" { return false }
+    }
+
+    // 4. Python imported-module constant loops (`br.SIZES`, `from ... import SIZES`, `sorted(grp.STABLE)`),
+    //    `[1] + [2] or []`, conditional `except` skips, and walrus stopwatch `time.monotonic()`.
+    let py_cfg = Config { packs: ["python"] }
+    let py_clean = r#"import body_rules as br
+import retry_policy as grp
+from body_rules import HEADINGS
+
+class Skeletons:
+    def test_each_size_skeleton(self):
+        for size in br.SIZES:
+            with self.subTest(size=size):
+                assert size
+
+    def test_sorted_imported_const(self):
+        for cat in sorted(grp.STABLE):
+            assert cat
+
+    def test_from_imported_const(self):
+        for h in HEADINGS:
+            assert h
+
+    def test_or_nonempty(self, rows):
+        for x in [1] + [2] or []:
+            assert x
+        for y in rows or ['fallback']:
+            assert y
+
+def test_except_skip(parent):
+    try:
+        make_bad_name(parent)
+    except OSError:
+        pytest.skip("unsupported filename encoding")
+    assert check(parent) == []
+"#
+    let pvr = Report {}
+    check_source(py_cfg, "tests/test_pr_body.py", py_clean, mut pvr)
+    if contains_rule(pvr, "VACUOUS_PRECONDITION_ASSERT") { return false }
+
+    // Mutated imported constants, lowercase attrs, param shadowing, `flag and [1] or []`, and unconditional skips MUST still fire!
+    for bad_py in [
+        "import body_rules as br\nbr.SIZES.clear()\ndef test_mut():\n    for s in br.SIZES:\n        assert s\n",
+        "import body_rules as br\ndef test_lower():\n    for s in br.rows:\n        assert s\n",
+        "import body_rules as br\ndef test_shadow(br):\n    for s in br.SIZES:\n        assert s\n",
+        "def test_and_or(flag):\n    for x in flag and [1] or []:\n        assert x\n",
+        "def test_uncond_skip():\n    pytest.skip('always')\n    assert True\n",
+    ] {
+        let br = Report {}
+        check_source(py_cfg, "tests/test_bad_const.py", bad_py, mut br)
+        if !contains_rule(br, "VACUOUS_PRECONDITION_ASSERT") { return false }
+    }
+
+    // Walrus stopwatch `(t0 := time.monotonic())` paired with non-comparison elapsed subtraction is clean.
+    let walrus_clock = "import time\ndef run_step(work):\n    until = (t0 := time.monotonic())\n    work()\n    elapsed = time.monotonic() - t0\n    return until, elapsed\n"
+    let wr = Report {}
+    check_source(py_cfg, "lib/runner.py", walrus_clock, mut wr)
+    !contains_rule(wr, "PY_DIRECT_CLOCK")
+}
+
+priv fn sota_cold_stress4_blockers_and_precision() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    cold_stress4_runtime_fixers()? && cold_stress4_precision_cases() && astra_fn_regression_cases()?
+}
+
 // Torture #51: Independent QA audit regression suite (all items).
 priv fn sota_qa_regressions() -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
@@ -1382,4 +1590,7 @@ test "Lockfile SRI hashes, benign UI/storage keys, TS literal array loops, and P
 }
 test "Astra QA audit false-negative regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert astra_fn_regression_cases()? }
+}
+test "Cold Stress Test #4 runtime fixer blockers and secrets/Python precision" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress4_blockers_and_precision()? }
 }

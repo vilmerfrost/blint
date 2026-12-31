@@ -263,9 +263,10 @@ priv fn bare_side_effect_import(raw_line: str, indent: str, ts: [JsTok], from_id
 }
 
 // Rewrite a single-line ES import by dropping unused bindings while preserving module side effects.
-// Purely type-only imports (`import type ...` or `import { type T } from ...`) are deleted cleanly
-// when all bindings are unused; value imports whose bindings are all unused are rewritten to a
-// bare side-effect import (`import './mod'`, preserving quotes, semicolon, and trailing statements).
+// Only top-level `import type ...` statements are deleted when all bindings are unused;
+// value imports and inline-type imports (`import { type Spare } from './side.js'`, which emit
+// a runtime side-effect import under TypeScript `--verbatimModuleSyntax`) rewrite to a bare
+// side-effect import (`import './side.js'`, preserving quotes, semicolon, and trailing statements).
 // Returns .Some("") to delete the entire line, .Some(rewritten) to replace, or .None to keep unchanged.
 priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     if raw_line.contains("blint-ok:") { return .None }
@@ -311,7 +312,6 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
         let close = ends[j]
         let kept: Vec<str> = []
         let dropped = false
-        let spec_count: u64 = 0
         let has_value_spec = false
         let kept_value_spec = false
         let k = j + 1
@@ -322,7 +322,6 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
                 k += 1
             }
             if ts[k].kind == JTK_IDENT {
-                spec_count += 1
                 let is_val = !is_type && !item_type
                 if is_val { has_value_spec = true }
                 let imported = ts[k].text.clone()
@@ -342,7 +341,7 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
         }
         if !dropped { return .None }
         if kept.is_empty() {
-            if is_type || (spec_count > 0 && !has_value_spec) {
+            if is_type {
                 return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing)
             }
             return bare_side_effect_import(raw_line, indent, ts, from_idx)

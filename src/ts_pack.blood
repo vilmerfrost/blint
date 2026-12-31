@@ -306,8 +306,340 @@ priv fn ts_is_debugger_stmt(ts: [JsTok], i: u64) -> bool {
     true
 }
 
+priv fn ts_obj_pattern_binds(ts: [JsTok], ends: [u64], start: u64, end: u64, target: str) -> bool {
+    let a = start
+    let k = start
+    while k <= end {
+        if k == end || ts[k].text == "," {
+            if a < k {
+                let p = a
+                if ts[p].text == "..." {
+                    if ts_pattern_binds(ts, ends, p + 1, k, target) { return true }
+                } else {
+                    let scan = if ts[p].text == "[" && ends[p] < k { ends[p] + 1 } else { p }
+                    let colon = k
+                    let q = scan
+                    while q < k {
+                        if ts[q].text == ":" { colon = q; break }
+                        if ts[q].text == "=" { break }
+                        if ends[q] < k { q = ends[q] }
+                        q += 1
+                    }
+                    if colon < k {
+                        if ts_pattern_binds(ts, ends, colon + 1, k, target) { return true }
+                    } else if ts[p].kind == JTK_IDENT && ts[p].text == target {
+                        return true
+                    }
+                }
+            }
+            a = k + 1
+        } else if ends[k] < end {
+            k = ends[k]
+        }
+        k += 1
+    }
+    false
+}
+
+priv fn ts_pattern_binds(ts: [JsTok], ends: [u64], start: u64, end: u64, target: str) -> bool {
+    let a = start
+    let k = start
+    while k <= end {
+        if k == end || ts[k].text == "," {
+            let p = a
+            while p < k && is_one(ts[p].text, ["...", "public", "private", "protected", "readonly", "override"]) {
+                p += 1
+            }
+            if p < k {
+                if ts[p].text == "{" && ends[p] < k {
+                    if ts_obj_pattern_binds(ts, ends, p + 1, ends[p], target) { return true }
+                } else if ts[p].text == "[" && ends[p] < k {
+                    if ts_pattern_binds(ts, ends, p + 1, ends[p], target) { return true }
+                } else if ts[p].kind == JTK_IDENT && ts[p].text == target {
+                    return true
+                }
+            }
+            a = k + 1
+        } else if ends[k] < end {
+            k = ends[k]
+        }
+        k += 1
+    }
+    false
+}
+
+priv fn ts_arrow_expr_end(ts: [JsTok], ends: [u64], start: u64) -> u64 {
+    let k = start
+    while k < ts.len() {
+        if ends[k] < ts.len() {
+            k = ends[k] + 1
+            continue
+        }
+        if is_one(ts[k].text, [";", ",", ")", "]", "}"]) { break }
+        if k > start && ts[k].line > ts[k - 1].line {
+            let prev_cont = is_one(ts[k - 1].text, [
+                "=", "+", "-", "*", "/", "%", "**", "&&", "||", "??", "?", ":", ".", "?.", "=>", "("
+            ])
+            if !prev_cont && !is_next_continuation_tok(ts[k]) { break }
+        }
+        k += 1
+    }
+    k
+}
+
+priv fn ts_mark_shadow(mut shadowed: Vec<bool>, a: u64, b: u64) {
+    let stop = if b < shadowed.len() { b } else { shadowed.len() }
+    for idx in a..stop { shadowed[idx] = true }
+}
+
+priv fn ts_is_param_list_before_brace(ts: [JsTok], open: u64, body_open: u64, in_class: bool) -> bool {
+    if open == 0 { return false }
+    let prev = open - 1
+    if ts[prev].text == "catch" || ts[prev].text == "function" { return true }
+    if ts[prev].text == "*" && prev > 0 && ts[prev - 1].text == "function" { return true }
+    // Skip optional generic `<T>` parameter list before `(`
+    let head = prev
+    if ts[head].text == ">" {
+        let depth: u64 = 1
+        while head > 0 && depth > 0 {
+            head -= 1
+            if ts[head].text == ">" { depth += 1 }
+            else if ts[head].text == "<" { depth -= 1 }
+        }
+        if head > 0 { head -= 1 }
+    }
+    if ts[head].text == "function" { return true }
+    if head > 0 && ts[head - 1].text == "function" { return true }
+    if head > 1 && ts[head - 1].text == "*" && ts[head - 2].text == "function" { return true }
+    if is_one(ts[head].text, ["if", "for", "while", "with", "switch", "return", "throw", "yield", "await", "new", "typeof", "void", "delete", "case"]) {
+        return false
+    }
+    if ts[head].kind != JTK_IDENT && ts[head].text != "]" { return false }
+    // A call cannot be followed by `{` on the same line; inside a class body, methods may wrap `{` onto the next line.
+    if in_class || ts[body_open].line == ts[body_open - 1].line { return true }
+    head > 0 && is_one(ts[head - 1].text, ["async", "static", "get", "set", "public", "private", "protected", "override", "*"])
+}
+
+priv fn ts_param_body_span(ts: [JsTok], ends: [u64], open: u64, in_class: bool) -> Option<(u64, u64, bool)> {
+    let close = ends[open]
+    if close >= ts.len() { return .None }
+    let after = close + 1
+    if after < ts.len() && ts[after].text == ":" {
+        after = skip_ts_return_type(ts, ends, after, ts.len())
+    }
+    if after >= ts.len() { return .None }
+    if ts[after].text == "=>" && after + 1 < ts.len() {
+        let bs = after + 1
+        if ts[bs].text == "{" && ends[bs] < ts.len() {
+            return .Some((bs, ends[bs] + 1, true))
+        }
+        return .Some((bs, ts_arrow_expr_end(ts, ends, bs), false))
+    }
+    if ts[after].text == "{" && ends[after] < ts.len() && ts_is_param_list_before_brace(ts, open, after, in_class) {
+        let is_fn = open == 0 || ts[open - 1].text != "catch"
+        return .Some((after, ends[after] + 1, is_fn))
+    }
+    .None
+}
+
+priv fn ts_for_stmt_end(ts: [JsTok], ends: [u64], close_paren: u64) -> u64 {
+    let body = close_paren + 1
+    if body >= ts.len() { return close_paren + 1 }
+    if ts[body].text == "{" && ends[body] < ts.len() { return ends[body] + 1 }
+    let k = body
+    while k < ts.len() {
+        if ends[k] < ts.len() { k = ends[k] + 1; continue }
+        if ts[k].text == ";" { return k + 1 }
+        if k > body && ts[k].line > ts[k - 1].line && !is_next_continuation_tok(ts[k]) { break }
+        k += 1
+    }
+    k
+}
+
+// Compute per-token mask of positions where identifier `console` is shadowed by a local
+// parameter, destructuring binding, `const`/`let`/`var`, function/class declaration, or value import.
+priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
+    let has_console = for t in ts {
+        if t.kind == JTK_IDENT && t.text == "console" { break true }
+    } else { false }
+    if !has_console { return [] }
+    let f = Facts {}
+    let ends = js_delimiters(ts, mut f)
+    let shadowed = Vec.filled<bool>(ts.len(), false)
+    let block_stack: Vec<(u64, u64, bool)> = [(0, ts.len(), false)]
+    let fn_stack: Vec<(u64, u64)> = [(0, ts.len())]
+    let for_stack: Vec<(u64, u64)> = []
+    let fn_braces = Set.new<u64>()
+    let class_braces = Set.new<u64>()
+    let i: u64 = 0
+    while i < ts.len() {
+        while block_stack.len() > 1 && i > block_stack[block_stack.len() - 1].1 {
+            let _ = block_stack.pop() catch { std.NotFound { .. } => { break } }
+        }
+        while fn_stack.len() > 1 && i >= fn_stack[fn_stack.len() - 1].1 {
+            let _ = fn_stack.pop() catch { std.NotFound { .. } => { break } }
+        }
+        while !for_stack.is_empty() && i >= for_stack[for_stack.len() - 1].1 {
+            let _ = for_stack.pop() catch { std.NotFound { .. } => { break } }
+        }
+        let cur_blk = block_stack[block_stack.len() - 1]
+        let cur_fn = fn_stack[fn_stack.len() - 1]
+        let t = ts[i]
+        if t.text == "{" && ends[i] < ts.len() {
+            let close = ends[i]
+            block_stack.push((i, close, class_braces.contains(i)))
+            if fn_braces.contains(i) { fn_stack.push((i, close + 1)) }
+            i += 1
+            continue
+        }
+        if t.text == "(" && ends[i] < ts.len() {
+            let close = ends[i]
+            let is_for = i > 0 && ts[i - 1].text == "for" ||
+                (i > 1 && ts[i - 1].text == "await" && ts[i - 2].text == "for")
+            if is_for {
+                for_stack.push((i, ts_for_stmt_end(ts, ends, close)))
+                i += 1
+                continue
+            }
+            if ts_param_body_span(ts, ends, i, cur_blk.2) is .Some((bstart, bend, is_fn)) {
+                if is_fn && bstart < ts.len() && ts[bstart].text == "{" {
+                    let _ = fn_braces.insert(bstart)
+                }
+                if ts_pattern_binds(ts, ends, i + 1, close, "console") {
+                    ts_mark_shadow(mut shadowed, bstart, bend)
+                }
+            }
+            i += 1
+            continue
+        }
+        if t.kind != JTK_IDENT { i += 1; continue }
+        let after_dot = i > 0 && is_one(ts[i - 1].text, [".", "?."])
+        if after_dot { i += 1; continue }
+        // Single unparenthesized arrow parameter: `console => ...`
+        if t.text == "console" && i + 2 < ts.len() && ts[i + 1].text == "=>" {
+            let bs = i + 2
+            if ts[bs].text == "{" && ends[bs] < ts.len() {
+                let _ = fn_braces.insert(bs)
+                ts_mark_shadow(mut shadowed, bs, ends[bs] + 1)
+            } else {
+                ts_mark_shadow(mut shadowed, bs, ts_arrow_expr_end(ts, ends, bs))
+            }
+            i += 1
+            continue
+        }
+        // Class declaration/expression: track body brace & optional `class console`
+        if t.text == "class" {
+            let k = i + 1
+            if k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "console" {
+                ts_mark_shadow(mut shadowed, cur_blk.0, cur_blk.1)
+            }
+            while k < ts.len() && ts[k].text != "{" && ts[k].text != ";" {
+                if ends[k] < ts.len() { k = ends[k] }
+                k += 1
+            }
+            if k < ts.len() && ts[k].text == "{" && ends[k] < ts.len() { let _ = class_braces.insert(k) }
+            i += 1
+            continue
+        }
+        // Function declaration: `function console(...)` or `function* console(...)`
+        if t.text == "function" {
+            let k = i + 1
+            if k < ts.len() && ts[k].text == "*" { k += 1 }
+            if k < ts.len() && ts[k].kind == JTK_IDENT && ts[k].text == "console" {
+                ts_mark_shadow(mut shadowed, cur_blk.0, cur_blk.1)
+            }
+            i += 1
+            continue
+        }
+        // Value `import` bindings (`import console from ...`, `import { console }`, `import { x as console }`, `import * as console`)
+        if t.text == "import" && (i + 1 >= ts.len() || !is_one(ts[i + 1].text, ["(", ".", ":", "=", ",", ")", "]", "}"])) {
+            let j = i + 1
+            let is_type = false
+            if j < ts.len() && ts[j].text == "type" && j + 1 < ts.len() && !is_one(ts[j + 1].text, ["from", ","]) {
+                is_type = true
+                j += 1
+            }
+            let from_idx = ts.len()
+            let k = j
+            while k < ts.len() && ts[k].text != ";" {
+                if ts[k].kind == JTK_IDENT && ts[k].text == "from" { from_idx = k; break }
+                k += 1
+            }
+            if !is_type && from_idx < ts.len() {
+                let p = j
+                let binds = false
+                while p < from_idx {
+                    if ts[p].text == "{" {
+                        p += 1
+                        while p < from_idx && ts[p].text != "}" {
+                            let item_type = false
+                            if ts[p].text == "type" && p + 1 < from_idx && ts[p + 1].kind == JTK_IDENT && ts[p + 1].text != "as" {
+                                item_type = true
+                                p += 1
+                            }
+                            if ts[p].kind == JTK_IDENT {
+                                let local = ts[p].text
+                                if p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                                    local = ts[p + 2].text
+                                    p += 3
+                                } else { p += 1 }
+                                if !item_type && local == "console" { binds = true }
+                            } else { p += 1 }
+                        }
+                    } else if ts[p].text == "*" && p + 2 < from_idx && ts[p + 1].text == "as" && ts[p + 2].kind == JTK_IDENT {
+                        if ts[p + 2].text == "console" { binds = true }
+                        p += 3
+                    } else if ts[p].kind == JTK_IDENT {
+                        if ts[p].text == "console" { binds = true }
+                        p += 1
+                    } else { p += 1 }
+                }
+                if binds { ts_mark_shadow(mut shadowed, 0, ts.len()) }
+            }
+            i += 1
+            continue
+        }
+        // Variable declarations: `const`, `let`, `var`
+        if is_one(t.text, ["const", "let", "var"]) {
+            let is_var = t.text == "var"
+            let in_for = !for_stack.is_empty() && i > for_stack[for_stack.len() - 1].0 &&
+                ends[for_stack[for_stack.len() - 1].0] < ts.len() &&
+                i < ends[for_stack[for_stack.len() - 1].0]
+            let p = i + 1
+            while p < ts.len() {
+                let pat_start = p
+                while p < ts.len() && !is_one(ts[p].text, ["=", ":", ",", ";", ")", "in", "of"]) {
+                    if ends[p] < ts.len() { p = ends[p] }
+                    p += 1
+                }
+                if pat_start < p && ts_pattern_binds(ts, ends, pat_start, p, "console") {
+                    if is_var { ts_mark_shadow(mut shadowed, cur_fn.0, cur_fn.1) }
+                    else if in_for {
+                        let fs = for_stack[for_stack.len() - 1]
+                        ts_mark_shadow(mut shadowed, fs.0, fs.1)
+                    } else { ts_mark_shadow(mut shadowed, cur_blk.0, cur_blk.1) }
+                }
+                // Skip optional `: Type` and `= Initializer`
+                while p < ts.len() && !is_one(ts[p].text, [",", ";", ")", "in", "of"]) {
+                    if ends[p] < ts.len() { p = ends[p] + 1; continue }
+                    if p > pat_start && ts[p].line > ts[p - 1].line && !is_next_continuation_tok(ts[p]) &&
+                       !is_one(ts[p - 1].text, ["=", ":", "+", "-", "*", "/", "&&", "||", "??", "?", "=>", "("]) {
+                        break
+                    }
+                    p += 1
+                }
+                if p < ts.len() && ts[p].text == "," { p += 1; continue }
+                break
+            }
+        }
+        i += 1
+    }
+    shadowed
+}
+
 priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], ts: [JsTok], comments: [JsComment], mut out: Report) {
     let skip_log = ts_skip_console_log(path, src, ts)
+    let shadowed_console = if skip_log { [] } else { ts_shadowed_console_tokens(ts) }
     let ternary_line: u32 = 0
     for i in 0..ts.len() {
         let t = ts[i]
@@ -324,8 +656,9 @@ priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], t
                 ("MEDIUM", "Leftover 'debugger' statement."), "debugger:$sym:$snip", reason)
             continue
         }
-        // Check `console.log(` / `console.debug(`
-        if !skip_log && t.text == "console" && i + 3 < ts.len() && ts[i + 1].text == "." &&
+        // Check `console.log(` / `console.debug(` (skip when `console` is shadowed in scope)
+        if !skip_log && !(i < shadowed_console.len() && shadowed_console[i]) &&
+           t.text == "console" && i + 3 < ts.len() && ts[i + 1].text == "." &&
            is_one(ts[i + 2].text, ["log", "debug"]) && ts[i + 3].text == "(" &&
            (i == 0 || !is_one(ts[i - 1].text, [".", "?."])) {
             let call = "console.${ts[i + 2].text}"
