@@ -267,8 +267,16 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
     // Preserve original bytes for line ending diagnostics and cache identity.
     let blood = path.ends_with(".blood") && enabled(cfg, "blood")
     let fixable = can_fix_path(cfg, path)
+    let has_nul = std.bytes.find_byte(f.bytes, 0, f.bytes.len(), 0) < f.bytes.len()
+    let is_source = fixable || path.ends_with(".blood") || js_path(path) || path.ends_with(".vue") ||
+        python_path(path) || shell_path(path) || markdown(path)
+    if is_source && !has_nul && !std.bytes.is_valid_utf8(f.bytes) {
+        emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", "Invalid UTF-8 in source input"), path, "")
+        out.coverage.omitted = 1
+        return out
+    }
     if fixable && opt.fix {
-        if f.rel != path || !std.bytes.is_valid_utf8(f.bytes) || std.bytes.find_byte(f.bytes, 0, f.bytes.len(), 0) < f.bytes.len() {
+        if f.rel != path || !std.bytes.is_valid_utf8(f.bytes) || has_nul {
             emit(mut out, cfg, path, 1, "UNSAFE_INPUT", ("HIGH", "Refused linked or non-text input for --fix"), path, "")
             return out
         }

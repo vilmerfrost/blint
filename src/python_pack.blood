@@ -126,9 +126,9 @@ priv fn py_is_generic_error_msg(msg: str) -> bool {
 priv fn py_mutable_default_kind_at(d: [u8], t: Ast, node_id: u32, depth: u64) -> str {
     if node_id == NIL || depth >= 16 { return "" }
     let n = t.nodes[node_id.to_u64()]
-    if n.kind == N_LIST { return "[]" }
-    if n.kind == N_DICT { return "{}" }
-    if n.kind == N_SET { return "{...}" }
+    if n.kind == N_LIST || n.kind == N_LISTCOMP { return "[]" }
+    if n.kind == N_DICT || n.kind == N_DICTCOMP { return "{}" }
+    if n.kind == N_SET || n.kind == N_SETCOMP { return "{...}" }
     if n.kind == N_CALL && n.first != NIL {
         let func = t.nodes[n.first.to_u64()]
         if func.kind == N_NAME {

@@ -324,12 +324,9 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
     let pos: u64 = 0
     let line: u32 = line_offset
     if line_offset == 1 && starts_at(raw, 0, "#!") {
-        while pos < n && raw[pos] != '\n' { pos += 1 }
+        while pos < n && raw[pos] != '\n' && raw[pos] != '\r' && !js_unicode_lt(raw, pos) { pos += 1 }
     }
     while pos < n {
-        if tokens.len() >= limit {
-            return JsLex { tokens, comments, line, ok: false, truncated: true }
-        }
         let b = raw[pos]
         if b == ' ' || b == '\t' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 {
             pos = pos + 1u64
@@ -345,6 +342,9 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
             if ws_len > 0 {
                 pos = pos + ws_len
                 continue
+            }
+            if tokens.len() >= limit {
+                return JsLex { tokens, comments, line, ok: false, truncated: true }
             }
             let u_len = js_unicode_ident_char_len(raw, pos)
             if u_len == 0 {
@@ -405,9 +405,14 @@ priv fn lex_js_full(raw: [u8], line_offset: u32, limit: u64) -> JsLex {
             }
             if cend == n { return JsLex { tokens, comments, line, ok: false, truncated: false } }
             let standalone = js_line_prefix_blank(raw, open_pos) && js_line_suffix_blank(raw, pos)
-            let cap_end = if cend - cstart > 160u64 { cstart + 160u64 } else { cend }
+            let max_comment: u64 = if cend - cstart > 160u64 && has(raw[cstart..cend], "@jsx") { 4096u64 } else { 160u64 }
+            let cap_end = if cend - cstart > max_comment { cstart + max_comment } else { cend }
             comments.push(JsComment { line: cline, text: slice_to_str(raw, cstart, cap_end).trim(), standalone })
             continue
+        }
+
+        if tokens.len() >= limit {
+            return JsLex { tokens, comments, line, ok: false, truncated: true }
         }
 
         // Regex literal /.../flags (only when syntactically allowed; never crosses unescaped newline!)

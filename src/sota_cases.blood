@@ -2660,13 +2660,231 @@ priv fn stress6_import_defer_and_py_tuple_defaults() -> bool {
     clean_py.findings.is_empty()
 }
 
+priv fn stress7_jsx_eval_directive_autofix() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let ts_cfg = Config { packs: ["ts"] }
+    // 1. Custom JSX factory pragmas (`@jsx`, `@jsxFrag`, dotted roots, single-line comments, non-.tsx with JSX)
+    let jsx_repro = "/** @jsx createElement */\nimport { createElement, Card } from \"./lib.js\";\nconsole.info(<Card />);\n"
+    let jsx_frag = "/**\n * @jsx h\n * @jsxFrag Frag\n */\nimport { h, Frag, Card } from \"./lib.js\";\nexport const view = <>\n  <Card />\n</>;\n"
+    let jsx_dotted = "/** @jsx React.createElement */\n/** @jsxFrag React.Fragment */\nimport * as React from \"./lib.js\";\nexport const el = <><div /></>;\n"
+    let jsx_in_js = "// @jsx createElement\nimport { createElement, Card } from \"./lib.js\";\nexport const el = <Card />;\n"
+    for (p, keep) in [
+        ("src/app.tsx", jsx_repro.clone()),
+        ("src/frag.tsx", jsx_frag),
+        ("src/dot.jsx", jsx_dotted),
+        ("src/plain.js", jsx_in_js),
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, p, keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, p, keep) != keep { return false }
+    }
+    // Sibling unused import alongside `@jsx createElement` is still pruned cleanly; `@jsxRuntime` is ignored.
+    let jsx_prune = "/** @jsx createElement */\nimport { createElement, dead, Card } from \"./lib.js\";\nconsole.info(<Card />);\n"
+    if fix_ts(ts_cfg, "src/app.tsx", jsx_prune) != jsx_repro { return false }
+    let jsx_runtime = "/** @jsxRuntime classic */\nimport { classic } from \"./lib.js\";\nexport const n = 1;\n"
+    let rr = Report {}
+    check_source(ts_cfg, "src/rt.tsx", jsx_runtime, mut rr)
+    if rr.findings.len() != 1 || rr.findings[0].symbol != "classic" { return false }
+
+    // 2. Direct `eval(...)` preserves ALL value imports while indirect `.eval(...)` / `(0, eval)(...)` still flag!
+    let eval_repro = "import { dead } from \"./dep.mjs\";\nconsole.info(eval(\"dead\"));\n"
+    let eval_tpl = r#"import { dead } from "./dep.mjs";
+console.info(`${eval("dead")}`);
+"#
+    for keep in [eval_repro.clone(), eval_tpl] {
+        let r = Report {}
+        check_source(ts_cfg, "src/eval.mjs", keep, mut r)
+        if !r.findings.is_empty() || fix_ts(ts_cfg, "src/eval.mjs", keep) != keep { return false }
+    }
+    // Type-only imports remain flagged even with direct eval, and indirect `.eval(` / `(0, eval)(` still flag value imports.
+    for bad in [
+        "import { dead } from \"./dep.mjs\";\nconsole.info(obj.eval(\"dead\"));\n",
+        "import { dead } from \"./dep.mjs\";\nconsole.info(obj?.eval(\"dead\"));\n",
+        "import { dead } from \"./dep.mjs\";\nconsole.info((0, eval)(\"dead\"));\n",
+        "import { dead } from \"./dep.mjs\";\nclass Runner { eval(s: string): string { return s; } }\nexport const r = new Runner();\n",
+        "import type { DeadType } from \"./types.js\";\nconsole.info(eval(\"1\"));\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/eval_bad.ts", bad, mut r)
+        if !contains_rule(r, "TS_UNUSED_IMPORT") { return false }
+    }
+
+    // 3. Removing `debugger;` / `console.log(...)` before a `"use strict";` directive prologue is refused (diagnostic kept, autofix skipped).
+    let strict_repro = "debugger;\n\"use strict\";\nconsole.info((function(){return this === undefined})());\n"
+    let strict_fn = "function check() {\n  debugger;\n  \"use strict\";\n  return this === undefined;\n}\nconsole.info(check());\n"
+    let strict_chain = "debugger;\nconsole.log(\"boot\");\n'use strict';\nconsole.info((function(){return this === undefined})());\n"
+    let strict_after_dir = "\"custom\";\ndebugger;\n\"use strict\";\nconsole.info((function(){return this === undefined})());\n"
+    for keep in [strict_repro.clone(), strict_fn.clone(), strict_chain, strict_after_dir] {
+        let r = Report {}
+        check_source(ts_cfg, "src/strict.js", keep, mut r)
+        if !contains_rule(r, "TS_DEBUG_LEFTOVER") { return false }
+        if fix_ts(ts_cfg, "src/strict.js", keep) != keep { return false }
+    }
+    // After a real statement (prologue already closed), `debugger;` still autofixes cleanly!
+    let safe_after_stmt = "const x = 1;\ndebugger;\n\"use strict\";\nconsole.info(x);\n"
+    if fix_ts(ts_cfg, "src/safe.js", safe_after_stmt) != "const x = 1;\n\"use strict\";\nconsole.info(x);\n" {
+        return false
+    }
+
+    // Live `tsc` + `node` verification of all 3 Q3 blockers!
+    let tmp = std.r#test.TempDir.with_prefix("blint-s7-q3")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("package.json", "{\"type\":\"module\"}\n"),
+        ("lib.ts", "export function createElement(tag: any) { return typeof tag === \"function\" ? tag() : String(tag); }\nexport function Card() { return \"card-ok\"; }\n"),
+        ("app.tsx", jsx_repro.clone()),
+        ("dep.mjs", "export const dead = \"eval-live\";\n"),
+        ("eval_ok.mjs", eval_repro.clone()),
+        ("strict.cjs", strict_repro.clone()),
+        ("strict_fn.cjs", strict_fn.clone()),
+    ])?
+    let .Some(before_strict) = run_cmd_stdout(root, "node", ["./strict.cjs"]) else { return false }
+    let .Some(before_fn) = run_cmd_stdout(root, "node", ["./strict_fn.cjs"]) else { return false }
+    provide { std.sys.Stdio.Capture } {
+        // Exits 1 because `strict.cjs` and `strict_fn.cjs` still report `TS_DEBUG_LEFTOVER` (diagnostic kept, autofix skipped).
+        if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 1 { return false }
+    }
+    if (pinned(root, "app.tsx", 65536) ?? "") != jsx_repro { return false }
+    if (pinned(root, "eval_ok.mjs", 65536) ?? "") != eval_repro { return false }
+    if (pinned(root, "strict.cjs", 65536) ?? "") != strict_repro { return false }
+    if (pinned(root, "strict_fn.cjs", 65536) ?? "") != strict_fn { return false }
+    let .Some(eval_out) = run_cmd_stdout(root, "node", ["./eval_ok.mjs"]) else { return false }
+    if eval_out.trim() != "eval-live" { return false }
+    let .Some(after_strict) = run_cmd_stdout(root, "node", ["./strict.cjs"]) else { return false }
+    let .Some(after_fn) = run_cmd_stdout(root, "node", ["./strict_fn.cjs"]) else { return false }
+    if before_strict.trim() != "false" || after_strict.trim() != "false" ||
+       before_fn.trim() != "false" || after_fn.trim() != "false" {
+        return false
+    }
+    if has_tsc_on_path() {
+        for (mode, out_dir) in [("true", "dist_true"), ("false", "dist_false")] {
+            let .Some(_) = run_cmd_stdout(root, "tsc", [
+                "--jsx", "react", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+                "--target", "ES2022", "--verbatimModuleSyntax", mode.clone(),
+                "--outDir", out_dir.clone(), "lib.ts", "app.tsx",
+            ]) else { return false }
+            let .Some(jsx_out) = run_cmd_stdout(root, "node", ["./$out_dir/app.js"]) else { return false }
+            if jsx_out.trim() != "card-ok" { return false }
+        }
+    }
+    true
+}
+
+priv fn stress7_binding_aware_unused_imports() -> bool {
+    let ts_cfg = Config { packs: ["ts"] }
+    // Exact 3 Q2 missed unused imports (+ optional chaining, arrow, catch, nested template)
+    for bad in [
+        "import { name } from \"pkg\";\nconsole.info(user.name);\n",
+        "import { name } from \"pkg\";\nconsole.info(user?.name);\n",
+        r#"import { name } from "pkg";
+console.info(`${user.name}`);
+"#,
+        "import { name } from \"pkg\";\nconst person = { name: \"Ann\" };\nexport { person };\n",
+        "import { name } from \"pkg\";\nconst person = { age: 1, name: \"Ann\" };\nexport { person };\n",
+        "import { name } from \"pkg\";\nfunction greet(name: string) { return name; }\nexport { greet };\n",
+        r#"import { name } from "pkg";
+function greet(name: string) { return `hi ${name}`; }
+export { greet };
+"#,
+        "import { name } from \"pkg\";\nconst greet = (name: string) => name;\nexport { greet };\n",
+        "import { name } from \"pkg\";\nconst greet = name => name;\nexport { greet };\n",
+        "import { name } from \"pkg\";\ntry { work(); } catch (name) { console.error(name); }\n",
+        "import { name } from \"pkg\";\nfunction greet({ name }: { name: string }) { return name; }\nexport { greet };\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/unused.ts", bad, mut r)
+        if r.findings.len() != 1 || r.findings[0].rule != "TS_UNUSED_IMPORT" || r.findings[0].symbol != "name" {
+            return false
+        }
+    }
+    // Critical zero-false-positive controls: shorthand `{ name }`, ternary, destructuring `{ prop: name }`,
+    // JSX `<Card />`, `@jsx`, type refs `x: Name`, return types `(a: number): Foo => ...`, param defaults, computed keys.
+    for clean in [
+        "import { name } from \"pkg\";\nexport const person = { name };\n",
+        "import { name } from \"pkg\";\nexport const person = { name, other: 1 };\n",
+        "import { name } from \"pkg\";\nexport const person = { name: name };\n",
+        "import { name } from \"pkg\";\nexport const x = ok ? name : \"fallback\";\n",
+        "import { name } from \"pkg\";\nexport const o = { a: ok ? name : \"fallback\" };\n",
+        "import { name } from \"pkg\";\nexport const { prop: name } = obj;\n",
+        "import { name } from \"pkg\";\nexport const o = { prop: name };\n",
+        "import { name } from \"pkg\";\nexport const o = { [name]: 1 };\n",
+        "import { Card } from \"./Card.js\";\nexport const el = <Card />;\n",
+        "import { Name } from \"./types.js\";\nexport const x: Name = val;\n",
+        "import { User, Result } from \"./types.js\";\nexport const fn = (user: User): Result => make(user);\n",
+        "import { fallback } from \"./defaults.js\";\nexport function greet(x = fallback) { return x; }\n",
+        "import { name } from \"pkg\";\nfunction greet(name: string) { return name; }\nexport const top = [greet(\"a\"), name];\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/clean.tsx", clean, mut r)
+        if !r.findings.is_empty() { return false }
+    }
+    true
+}
+
+priv fn stress7_py_comp_utf8_and_lexer_edges() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    // 1. Python list, dict, and set comprehensions as mutable defaults (top-level & nested in tuples)
+    let py_cfg = Config { packs: ["python"] }
+    for bad_py in [
+        "def f(xs=[x for x in range(3)]):\n    return xs\n",
+        "def f(d={k: k for k in range(3)}):\n    return d\n",
+        "def f(s={x for x in range(3)}):\n    return s\n",
+        "def f(pair=(1, [x for x in range(3)])):\n    return pair\n",
+        "def f(pair=({k: k for k in range(2)}, 0)):\n    return pair\n",
+        "def f(pair=(0, {x for x in range(2)})):\n    return pair\n",
+    ] {
+        let r = Report {}
+        check_source(py_cfg, "app.py", bad_py, mut r)
+        if !contains_rule(r, "PY_MUTABLE_DEFAULT") { return false }
+    }
+    // 2. `#!...` bare-CR shebang terminator & exact `limit`-token EOF without spurious `PARSE_ERROR`
+    let ts_cfg = Config { packs: ["ts"] }
+    let shebang_cr = Report {}
+    check_source(ts_cfg, "src/cli.js", "#!/usr/bin/env node\rdebugger;\n", mut shebang_cr)
+    if !contains_rule(shebang_cr, "TS_DEBUG_LEFTOVER") { return false }
+    let exact_eof = lex_js_full("a;b;c;d;e;\n// trailing comment\n  ", 1, 10)
+    if !exact_eof.ok || exact_eof.truncated || exact_eof.tokens.len() != 10 { return false }
+    let over_eof = lex_js_full("a;b;c;d;e;f", 1, 10)
+    if over_eof.ok || !over_eof.truncated || over_eof.tokens.len() != 10 { return false }
+
+    // 3. Invalid UTF-8 consistency between `check` and `check --fix`
+    let tmp = std.r#test.TempDir.with_prefix("blint-s7-utf8")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    std.sys.Fs.write(tmp.join("bad.js")?, b"//\xff\n")?
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--json"])? != 1 { return false }
+        let raw_check = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let .Ok(rc) = try std.json.decode<Report>(raw_check) else { return false }
+        if rc.coverage.omitted != 1 || rc.coverage.scanned != 0 || !contains_rule(rc, "UNSAFE_INPUT") {
+            return false
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        if run(["check", "--repo", root.clone(), "--pack", "ts", "--fix", "--json"])? != 1 { return false }
+        let raw_fix = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let .Ok(rf) = try std.json.decode<Report>(raw_fix) else { return false }
+        if rf.coverage.omitted != 1 || rf.coverage.scanned != 0 || !contains_rule(rf, "UNSAFE_INPUT") {
+            return false
+        }
+    }
+    true
+}
+
 priv fn sota_cold_stress6_regressions() -> bool
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, NoAnswer }
 {
     stress6_unicode_idents_and_bare_cr() && stress6_literal_only_console_log_autofix() &&
         stress6_large_token_truncation()? && stress6_blood_catch_suppression() &&
-        stress6_import_defer_and_py_tuple_defaults()
+        stress6_import_defer_and_py_tuple_defaults() &&
+        stress7_jsx_eval_directive_autofix()? && stress7_binding_aware_unused_imports() &&
+        stress7_py_comp_utf8_and_lexer_edges()?
 }
 
 priv fn sota_cold_stress5_regressions() -> bool
@@ -2870,6 +3088,15 @@ test "Cold Stress Test #6: Blood wildcard catch honors blint-ok suppression with
 test "Cold Stress Test #6: TS import defer/source and Python nested tuple mutable defaults" {
     assert stress6_import_defer_and_py_tuple_defaults()
 }
-test "Cold Stress Test #6: combined regression suite" {
+test "Cold Stress Test #7: custom @jsx pragmas, direct eval, and directive-prologue debugger autofix safety" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress7_jsx_eval_directive_autofix()? }
+}
+test "Cold Stress Test #7: binding-aware unused import precision (.prop, { key: val }, shadowed params)" {
+    assert stress7_binding_aware_unused_imports()
+}
+test "Cold Stress Test #7: Python comprehension mutable defaults, invalid UTF-8 check/--fix consistency, and JS lexer edges" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stress7_py_comp_utf8_and_lexer_edges()? }
+}
+test "Cold Stress Test #6 & #7: combined regression suite" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert sota_cold_stress6_regressions()? }
 }
