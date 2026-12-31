@@ -2202,9 +2202,11 @@ priv fn stress5_class_field_debugger() -> bool
     let ts_cfg = Config { packs: ["ts"] }
     let repro = "class Job {\n  debugger;\n}\nconsole.info(Object.hasOwn(new Job(), \"debugger\"));\n"
     let generic_repro = "class Generic<T extends {}> {\n  debugger;\n}\nconst Anon = class<T> {\n  debugger;\n};\nconsole.info(Object.hasOwn(new Generic(), \"debugger\"), Object.hasOwn(new Anon(), \"debugger\"));\n"
+    let unicode_repro = "export {};\nclass Δ { debugger; }\nclass \\u0041 { debugger; }\nclass \\u{42} { debugger; }\nconsole.info(Object.hasOwn(new Δ(), \"debugger\"), Object.hasOwn(new \\u0041(), \"debugger\"), Object.hasOwn(new \\u{42}(), \"debugger\"));\n"
     for keep_src in [
         repro.clone(),
         generic_repro.clone(),
+        unicode_repro.clone(),
         "class Job {\n  static debugger;\n  public readonly debugger!: number;\n}\n",
         "const Job = class {\n  debugger;\n};\n",
         "class Generic<T extends { a: number; b: () => { c: string } }> extends Base<T, { d: boolean }> implements Iface<{ e: number }> {\n  debugger;\n}\n",
@@ -2214,6 +2216,10 @@ priv fn stress5_class_field_debugger() -> bool
         "class DefaultGen<T extends Map<string, number>=Map<string, number>> {\n  debugger;\n}\n",
         "class console<T extends {}> {\n  debugger;\n  run() { console.log(\"shadowed\"); }\n}\n",
         "class Outer {\n  run() {\n    class Inner {\n      debugger;\n    }\n    return Inner;\n  }\n}\n",
+        "class FooΔ\\u0041Bar<T extends {}> extends Ω\\u{42}<T> implements Ι\\u0043 {\n  debugger;\n}\n",
+        "const AnonEsc = class extends \\u{42} {\n  debugger;\n};\n",
+        "class SubEsc extends (class \\u{41} {\n  debugger;\n}) {\n  debugger;\n}\n",
+        "class extendsΔ {\n  debugger;\n}\n",
     ] {
         let r = Report {}
         check_source(ts_cfg, "src/job.ts", keep_src, mut r)
@@ -2231,7 +2237,11 @@ priv fn stress5_class_field_debugger() -> bool
         "class Generic<T extends {}> {\n  static {\n    debugger;\n  }\n}\n",
         "const Anon = class<T> {\n  fn = () => {\n    debugger;\n  };\n};\n",
         "const obj = {\n  class<T>() {\n    debugger;\n  }\n};\n",
+        "const obj = {\n  classΔ() {\n    debugger;\n  }\n};\n",
         "class Generic<T extends {}> {\n  debugger;\n}\ndebugger;\n",
+        "class Δ {\n  debugger;\n  run() {\n    debugger;\n  }\n}\n",
+        "class \\u0041 {\n  debugger;\n  static {\n    debugger;\n  }\n}\n",
+        "class \\u{41} {\n  debugger;\n}\ndebugger;\n",
     ] {
         let r = Report {}
         check_source(ts_cfg, "src/job_bad.ts", drop_src, mut r)
@@ -2249,6 +2259,7 @@ priv fn stress5_class_field_debugger() -> bool
         ("package.json", "{\"type\":\"module\"}\n"),
         ("job.js", repro.clone()),
         ("generic.ts", generic_repro.clone()),
+        ("unicode_cls.ts", unicode_repro.clone()),
     ])?
     provide { std.sys.Stdio.Capture } {
         if run(["fix", "--repo", root.clone(), "--pack", "ts", "--json"])? != 0 { return false }
@@ -2256,19 +2267,24 @@ priv fn stress5_class_field_debugger() -> bool
     }
     if (pinned(root, "job.js", 65536) ?? "") != repro { return false }
     if (pinned(root, "generic.ts", 65536) ?? "") != generic_repro { return false }
+    if (pinned(root, "unicode_cls.ts", 65536) ?? "") != unicode_repro { return false }
     let .Some(job_out) = run_cmd_stdout(root, "node", ["./job.js"]) else { return false }
     if job_out.trim() != "true" { return false }
     let .Some(gen_out) = run_cmd_stdout(root, "node", ["./generic.ts"]) else { return false }
     if gen_out.trim() != "true true" { return false }
+    let .Some(uni_out) = run_cmd_stdout(root, "node", ["./unicode_cls.ts"]) else { return false }
+    if uni_out.trim() != "true true true" { return false }
     if has_tsc_on_path() {
         for (mode, out_dir) in [("true", "dist_true"), ("false", "dist_false")] {
             let .Some(_) = run_cmd_stdout(root, "tsc", [
                 "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022",
                 "--verbatimModuleSyntax", mode.clone(), "--outDir", out_dir.clone(),
-                "generic.ts",
+                "generic.ts", "unicode_cls.ts",
             ]) else { return false }
             let .Some(out) = run_cmd_stdout(root, "node", ["./$out_dir/generic.js"]) else { return false }
             if out.trim() != "true true" { return false }
+            let .Some(uout) = run_cmd_stdout(root, "node", ["./$out_dir/unicode_cls.js"]) else { return false }
+            if uout.trim() != "true true true" { return false }
         }
     }
     true
@@ -2530,4 +2546,29 @@ test "Astra QA P1: generic class headers protect class-field debugger declaratio
     check_source(ts_cfg, "src/gen_bad.ts", bad, mut r_bad)
     assert contains_rule(r_bad, "TS_DEBUG_LEFTOVER")
     assert fix_ts(ts_cfg, "src/gen_bad.ts", bad) == "class Generic<T extends {}> {\n  debugger;\n  run() {\n  }\n}\n"
+}
+test "Astra QA Re-Check #7: Unicode and \\uXXXX class names protect class-field debugger" {
+    let ts_cfg = Config { packs: ["ts"] }
+    let exact = "export {};\nclass Δ { debugger; }\nclass \\u0041 { debugger; }\n"
+    for keep in [
+        exact,
+        "export {};\nclass \\u{41} { debugger; }\n",
+        "class Δ<T extends {}> extends Ω\\u{42}<T> implements Ι\\u0043 {\n  debugger;\n}\n",
+        "const Anon = class extends \\u{42} {\n  debugger;\n};\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/unicode.ts", keep, mut r)
+        assert !contains_rule(r, "TS_DEBUG_LEFTOVER")
+        assert fix_ts(ts_cfg, "src/unicode.ts", keep) == keep
+    }
+    for bad in [
+        "class Δ {\n  debugger;\n  run() {\n    debugger;\n  }\n}\n",
+        "class \\u0041 {\n  debugger;\n}\ndebugger;\n",
+        "const obj = {\n  class<T>() {\n    debugger;\n  }\n};\n",
+    ] {
+        let r = Report {}
+        check_source(ts_cfg, "src/unicode_bad.ts", bad, mut r)
+        assert contains_rule(r, "TS_DEBUG_LEFTOVER")
+        assert fix_ts(ts_cfg, "src/unicode_bad.ts", bad) != bad
+    }
 }

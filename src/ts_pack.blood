@@ -771,17 +771,93 @@ priv fn ts_skip_angle_group(ts: [JsTok], ends: [u64], open_idx: u64) -> Option<u
     if adepth == 0 { .Some(k) } else { .None }
 }
 
+priv fn ts_is_non_ascii_tok(t: JsTok) -> bool {
+    t.kind == JTK_OP && !t.text.is_empty() && t.text.byte(0) >= 0x80u8
+}
+
+priv fn ts_is_all_hex(s: str) -> bool {
+    if s.is_empty() { return false }
+    for idx in 0..s.len() {
+        if !is_hex_digit(s.byte(idx)) { return false }
+    }
+    true
+}
+
+priv fn ts_is_ident_cont_text(s: str) -> bool {
+    if s.is_empty() { return false }
+    for idx in 0..s.len() {
+        if !is_ident_cont(s.byte(idx)) { return false }
+    }
+    true
+}
+
+// Skip a JS/TS Unicode identifier escape (`\uXXXX` or `\u{HEX+}`) starting at `k`.
+priv fn ts_skip_unicode_escape(ts: [JsTok], ends: [u64], k: u64) -> Option<u64> {
+    if k + 1 >= ts.len() || !tok_op(ts[k], "\\") { return .None }
+    let next = ts[k + 1]
+    if next.kind != JTK_IDENT || next.start != ts[k].end || next.text.is_empty() || next.text.byte(0) != 'u' {
+        return .None
+    }
+    if next.text == "u" && k + 2 < ts.len() && tok_punct(ts[k + 2], "{") &&
+       ts[k + 2].start == next.end && ends[k + 2] < ts.len() {
+        let close = ends[k + 2]
+        if close == k + 4 && ts_is_all_hex(ts[k + 3].text) &&
+           ts[k + 3].start == ts[k + 2].end && ts[close].start == ts[k + 3].end {
+            return .Some(close + 1)
+        }
+        return .None
+    }
+    if next.text.len() >= 5 && ts_is_all_hex(next.text[1..5]) {
+        return .Some(k + 2)
+    }
+    .None
+}
+
+// Skip a single JS/TS identifier (ASCII, non-ASCII UTF-8 bytes, `\uXXXX`, `\u{...}`, or a contiguous mix).
+priv fn ts_skip_js_ident(ts: [JsTok], ends: [u64], start: u64) -> Option<u64> {
+    if start >= ts.len() { return .None }
+    let k = if ts[start].kind == JTK_IDENT || ts_is_non_ascii_tok(ts[start]) {
+        start + 1
+    } else if ts_skip_unicode_escape(ts, ends, start) is .Some(after_esc) {
+        after_esc
+    } else {
+        return .None
+    }
+    while k < ts.len() && ts[k].start == ts[k - 1].end {
+        if ts[k].kind == JTK_IDENT || ts_is_non_ascii_tok(ts[k]) ||
+           (ts[k].kind == JTK_NUM && ts_is_ident_cont_text(ts[k].text)) {
+            k += 1
+        } else if ts_skip_unicode_escape(ts, ends, k) is .Some(after_esc) {
+            k = after_esc
+        } else {
+            break
+        }
+    }
+    .Some(k)
+}
+
 // Locate the opening `{` of a JS/TS `class` declaration or expression body starting at `class_idx`.
-// Tracks balanced `<...>` generic headers (`class Generic<T extends {}>`, `const Anon = class<T>`,
-// and generic `extends`/`implements` clauses) while rejecting generic methods like `{ class<T>() {} }`.
+// Tracks Unicode / `\uXXXX` / `\u{...}` class names and balanced `<...>` generic headers
+// (`class Generic<T extends {}>`, `const Anon = class<T>`, and generic/Unicode `extends`/`implements`
+// clauses) while rejecting methods like `{ class<T>() {} }`.
 priv fn ts_class_body_brace(ts: [JsTok], ends: [u64], class_idx: u64) -> Option<u64> {
+    if class_idx > 0 && ts[class_idx - 1].end == ts[class_idx].start && ts_is_non_ascii_tok(ts[class_idx - 1]) {
+        return .None
+    }
     let k = class_idx + 1
     if k >= ts.len() { return .None }
+    if ts[k].start == ts[class_idx].end && (ts_is_non_ascii_tok(ts[k]) || tok_op(ts[k], "\\")) {
+        return .None
+    }
     if tok_non_str_one(ts[k], ["(", ")", "[", "]", ":", ",", "}", "=", ";", "?", "!", ".", "?."]) {
         return .None
     }
-    if ts[k].kind == JTK_IDENT && !is_one(ts[k].text, ["extends", "implements"]) {
-        k += 1
+    let is_clause_kw = ts[k].kind == JTK_IDENT && is_one(ts[k].text, ["extends", "implements"]) &&
+        !(k + 1 < ts.len() && ts[k + 1].start == ts[k].end && (ts_is_non_ascii_tok(ts[k + 1]) || tok_op(ts[k + 1], "\\")))
+    if !is_clause_kw {
+        if ts_skip_js_ident(ts, ends, k) is .Some(after_name) {
+            k = after_name
+        }
     }
     if k < ts.len() && tok_op(ts[k], "<") {
         let .Some(after_gen) = ts_skip_angle_group(ts, ends, k) else { return .None }
@@ -796,6 +872,10 @@ priv fn ts_class_body_brace(ts: [JsTok], ends: [u64], class_idx: u64) -> Option<
     }
     let adepth: u64 = 0
     while k < ts.len() {
+        if ts_skip_unicode_escape(ts, ends, k) is .Some(after_esc) {
+            k = after_esc
+            continue
+        }
         let tk = ts[k]
         if adepth == 0 {
             if tok_punct(tk, "{") {
