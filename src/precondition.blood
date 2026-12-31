@@ -50,6 +50,15 @@ priv fn conditional_body(ts: [JsTok], ends: [u64], i: u64, end: u64, py: bool) -
     .Some((first,j))
 }
 
+priv fn strip_blood_int_suffix(raw: str) -> str {
+    for suf in ["u128", "i128", "usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"] {
+        if raw.len() > suf.len() && raw.ends_with(suf) {
+            return raw[0..raw.len() - suf.len()].clone()
+        }
+    }
+    raw.clone()
+}
+
 priv fn parse_signed_int(ts: [JsTok], idx: u64, limit: u64) -> Option<(i64, u64)> {
     let i = idx
     let neg = false
@@ -58,7 +67,7 @@ priv fn parse_signed_int(ts: [JsTok], idx: u64, limit: u64) -> Option<(i64, u64)
         i += 1
     }
     if i >= limit || ts[i].kind != JTK_NUM { return .None }
-    let raw = ts[i].text.replace("_", "")
+    let raw = strip_blood_int_suffix(ts[i].text.replace("_", ""))
     let parsed: Option<u64> = try std.num.parse_u64(raw)
     let .Some(mag) = parsed else { return .None }
     if mag > 9223372036854775807u64 { return .None }
@@ -354,13 +363,18 @@ priv fn nonempty_iterable(ts: [JsTok], ends: [u64], start: u64, raw_limit: u64, 
             k += 1
         }
     }
-    // Blood numeric range: 0..5 or 1..=5
+    // Blood numeric range: 0..5, 0u64..2, 1..=5, or 0..xs.len() / 0u64..xs.len() for known non-empty xs.
     if parse_signed_int(ts, start, limit) is .Some((lo, after_lo)) {
         if sequence(ts, after_lo, [".", "."]) {
             let inclusive = token_at(ts, after_lo + 2, "=")
             let rhs_start = after_lo + (if inclusive { 3u64 } else { 2u64 })
             if parse_signed_int(ts, rhs_start, limit) is .Some((hi, after_hi)) {
                 if after_hi == limit && (if inclusive { hi >= lo } else { hi > lo }) { return true }
+            }
+            if limit >= rhs_start + 5 && sequence(ts, limit - 4, [".", "len", "(", ")"]) &&
+               (if inclusive { lo <= 1 } else { lo <= 0 }) &&
+               nonempty_iterable(ts, ends, rhs_start, limit - 4, known) {
+                return true
             }
         }
     }
@@ -483,7 +497,7 @@ priv fn is_mutating_method(m: str, py: bool) -> bool {
         is_one(m, ["clear", "pop", "popitem", "remove", "discard",
                    "difference_update", "intersection_update", "symmetric_difference_update"])
     } else {
-        is_one(m, ["clear", "pop", "shift", "splice", "delete"])
+        is_one(m, ["clear", "pop", "shift", "splice", "delete", "remove", "truncate", "retain", "swap_remove", "drain"])
     }
 }
 
@@ -1634,7 +1648,7 @@ priv fn check_mutation_at(ts: [JsTok], ends: [u64], k: u64, limit: u64, py: bool
             is_one(m, ["clear", "pop", "popitem", "remove", "discard",
                        "difference_update", "intersection_update", "symmetric_difference_update"])
         } else {
-            is_one(m, ["clear", "pop", "shift", "splice", "delete"])
+            is_one(m, ["clear", "pop", "shift", "splice", "delete", "remove", "truncate", "retain", "swap_remove", "drain"])
         }
         if mutates { invalidate_known_group(w, mut known, group); return }
     }

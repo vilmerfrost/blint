@@ -239,7 +239,7 @@ priv fn collect_jsdoc_type_idents(comments: [JsComment], mut used: Set<str>) {
 priv fn ts_has_justification(comments: [JsComment], line: u64) -> bool {
     for c in comments {
         let cl = c.line.to_u64()
-        if cl != line && cl + 1 != line { continue }
+        if !(cl == line || (cl + 1 == line && c.standalone)) { continue }
         let t = c.text.trim()
         if t.starts_with("@ts-ignore") || t.starts_with("@ts-nocheck") { continue }
         if char_count(t) >= 8 { return true }
@@ -250,7 +250,7 @@ priv fn ts_has_justification(comments: [JsComment], line: u64) -> bool {
 priv fn ts_comment_reason(comments: [JsComment], line: u64) -> str {
     for c in comments {
         let cl = c.line.to_u64()
-        if cl == line || cl + 1 == line {
+        if cl == line || (cl + 1 == line && c.standalone) {
             let r = reason_of(c.text)
             if !r.is_empty() { return r }
         }
@@ -620,16 +620,149 @@ priv fn ts_is_named_item_type_modifier(ts: [JsTok], k: u64, close: u64) -> bool 
         ts_is_named_spec_end(ts, k + 4, close)
 }
 
-// Compute per-token mask of positions where identifier `console` is shadowed by a local
-// parameter, destructuring binding, `const`/`let`/`var`, function/class/namespace declaration, or value import.
-priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
-    let has_console = for t in ts {
-        if t.kind == JTK_IDENT && t.text == "console" { break true }
+priv fn ts_ns_has_console(ns_exports: Set<str>, qname: str) -> bool {
+    if ns_exports.contains(qname) { return true }
+    let i: u64 = 0
+    while i < qname.len() {
+        if qname.byte(i) == '.' && ns_exports.contains(qname[0..i]) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn ts_ns_export_decl_binds_console(ts: [JsTok], ends: [u64], export_idx: u64) -> bool {
+    let k = export_idx + 1
+    if k >= ts.len() || tok_ident(ts[k], "declare") { return false }
+    while k < ts.len() && ts[k].kind == JTK_IDENT && is_one(ts[k].text, ["async", "abstract"]) { k += 1 }
+    if k >= ts.len() || ts[k].kind != JTK_IDENT { return false }
+    let kw = ts[k].text
+    if is_one(kw, ["const", "let", "var"]) {
+        if kw == "const" && k + 1 < ts.len() && tok_ident(ts[k + 1], "enum") {
+            return k + 2 < ts.len() && tok_ident(ts[k + 2], "console")
+        }
+        let p = k + 1
+        while p < ts.len() {
+            let pat_start = p
+            while p < ts.len() && !tok_non_str_one(ts[p], ["=", ":", ",", ";", ")", "}"]) {
+                if ends[p] < ts.len() { p = ends[p] }
+                p += 1
+            }
+            if pat_start < p && ts_pattern_binds(ts, ends, pat_start, p, "console") { return true }
+            while p < ts.len() && !tok_non_str_one(ts[p], [",", ";", "}"]) {
+                if ends[p] < ts.len() { p = ends[p] + 1; continue }
+                if p > pat_start && ts[p].line > ts[p - 1].line && !is_next_continuation_tok(ts[p]) &&
+                   !tok_non_str_one(ts[p - 1], ["=", ":", "+", "-", "*", "/", "&&", "||", "??", "?", "=>", "("]) {
+                    break
+                }
+                p += 1
+            }
+            if p < ts.len() && tok_punct(ts[p], ",") { p += 1; continue }
+            break
+        }
+        return false
+    }
+    if kw == "function" {
+        let p = k + 1
+        if p < ts.len() && tok_op(ts[p], "*") { p += 1 }
+        return p < ts.len() && tok_ident(ts[p], "console")
+    }
+    if is_one(kw, ["class", "enum"]) {
+        return k + 1 < ts.len() && tok_ident(ts[k + 1], "console")
+    }
+    if is_one(kw, ["namespace", "module"]) {
+        return k + 2 < ts.len() && tok_ident(ts[k + 1], "console") &&
+            (tok_punct(ts[k + 2], "{") || tok_punct(ts[k + 2], "."))
+    }
+    if kw == "import" {
+        return k + 2 < ts.len() && tok_ident(ts[k + 1], "console") && tok_op(ts[k + 2], "=")
+    }
+    false
+}
+
+// Pre-scan non-ambient TypeScript `namespace`/`module` declarations so reopened namespaces
+// inherit any `export`ed runtime `console` binding across declaration-merged blocks in any order.
+priv fn ts_collect_ns_console_exports(ts: [JsTok], ends: [u64]) -> (Map<u64, str>, Set<str>) {
+    let ns_braces = Map.new<u64, str>()
+    let ns_exports = Set.new<str>()
+    let has_ns = for t in ts {
+        if t.kind == JTK_IDENT && is_one(t.text, ["namespace", "module"]) { break true }
     } else { false }
-    if !has_console { return [] }
+    if !has_ns { return (move ns_braces, move ns_exports) }
+    // Stack entries: (open, close, qualified_ns_name, is_direct_ns_body, base_pdepth)
+    let stack: Vec<(u64, u64, str, bool, u64)> = [(0, ts.len(), "", false, 0)]
+    let pdepth: u64 = 0
+    let i: u64 = 0
+    while i < ts.len() {
+        while stack.len() > 1 && i > stack[stack.len() - 1].1 {
+            let _ = stack.pop() catch { std.NotFound { .. } => { break } }
+        }
+        let cur = stack[stack.len() - 1]
+        let t = ts[i]
+        if tok_punct(t, "{") && ends[i] < ts.len() {
+            let close = ends[i]
+            if (try ns_braces.get(i)) is .Ok(qname) {
+                stack.push((i, close, move qname, true, pdepth))
+            } else {
+                stack.push((i, close, "", false, pdepth))
+            }
+            i += 1
+            continue
+        }
+        if tok_punct(t, "(") || tok_punct(t, "[") { pdepth += 1; i += 1; continue }
+        if tok_punct(t, ")") || tok_punct(t, "]") { if pdepth > 0 { pdepth -= 1 }; i += 1; continue }
+        if t.kind != JTK_IDENT { i += 1; continue }
+        let after_dot = i > 0 && tok_non_str_one(ts[i - 1], [".", "?."])
+        if after_dot { i += 1; continue }
+        let at_ns_scope = (stack.len() == 1 || cur.3) && pdepth == cur.4
+        if at_ns_scope && is_one(t.text, ["namespace", "module"]) &&
+           i + 2 < ts.len() && ts[i + 1].kind == JTK_IDENT && ts[i + 1].line == t.line &&
+           (i == 0 || !tok_ident(ts[i - 1], "declare")) &&
+           !(i > 1 && tok_ident(ts[i - 1], "export") && tok_ident(ts[i - 2], "declare")) {
+            let parts: Vec<str> = [ts[i + 1].text.clone()]
+            let k = i + 2
+            while k + 1 < ts.len() && tok_punct(ts[k], ".") && ts[k + 1].kind == JTK_IDENT {
+                parts.push(ts[k + 1].text.clone())
+                k += 2
+            }
+            if k < ts.len() && tok_punct(ts[k], "{") && ends[k] < ts.len() {
+                let raw_name = std.text.join(parts, ".")
+                let qname = if cur.3 && !cur.2.is_empty() { "${cur.2}.$raw_name" } else { move raw_name }
+                ns_braces.insert(k, move qname)
+            }
+        }
+        if cur.3 && pdepth == cur.4 && t.text == "export" {
+            if ts_ns_export_decl_binds_console(ts, ends, i) {
+                let _ = ns_exports.insert(cur.2.clone())
+            }
+        }
+        i += 1
+    }
+    (move ns_braces, move ns_exports)
+}
+
+// Compute per-token masks for:
+// 1. positions where identifier `console` is shadowed (params, destructuring, `const`/`let`/`var`,
+//    function/class/namespace declarations, reopened namespace `export`s, or value imports);
+// 2. positions where identifier `debugger` is a direct class-body field declaration (never a statement).
+priv fn ts_scope_masks(ts: [JsTok], need_console: bool, need_debugger: bool) -> (Vec<bool>, Vec<bool>) {
+    let has_console = false
+    let has_debugger = false
+    for t in ts {
+        if t.kind != JTK_IDENT { continue }
+        if need_console && t.text == "console" { has_console = true }
+        if need_debugger && t.text == "debugger" { has_debugger = true }
+        if (!need_console || has_console) && (!need_debugger || has_debugger) { break }
+    }
+    if !has_console && !has_debugger { return ([], []) }
     let f = Facts {}
     let ends = js_delimiters(ts, mut f)
-    let shadowed = Vec.filled<bool>(ts.len(), false)
+    let shadowed = if has_console { Vec.filled<bool>(ts.len(), false) } else { [] }
+    let class_field_dbg = if has_debugger { Vec.filled<bool>(ts.len(), false) } else { [] }
+    let (ns_braces, ns_exports) = if has_console {
+        ts_collect_ns_console_exports(ts, ends)
+    } else {
+        (Map.new<u64, str>(), Set.new<str>())
+    }
     let block_stack: Vec<TsBlock> = [TsBlock { open: 0, close: ts.len(), in_class: false, in_obj: false, base_pdepth: 0 }]
     let fn_stack: Vec<(u64, u64)> = [(0, ts.len())]
     let for_stack: Vec<(u64, u64)> = []
@@ -649,6 +782,11 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             let is_obj = ts_is_obj_literal_brace(ts, i, cur_blk.in_obj, is_cls, is_fn)
             block_stack.push(TsBlock { open: i, close, in_class: is_cls, in_obj: is_obj, base_pdepth: pdepth })
             if is_fn { fn_stack.push((i, close + 1)) }
+            if has_console && !ns_exports.is_empty() {
+                if ns_braces.get_view(i) is .Some(qname) && ts_ns_has_console(ns_exports, qname) {
+                    ts_mark_shadow(mut shadowed, i, close + 1)
+                }
+            }
             i += 1
             continue
         }
@@ -669,7 +807,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
                 if is_fn && bstart < ts.len() && tok_punct(ts[bstart], "{") {
                     let _ = fn_braces.insert(bstart)
                 }
-                if ts_pattern_binds(ts, ends, i + 1, close, "console") {
+                if has_console && ts_pattern_binds(ts, ends, i + 1, close, "console") {
                     ts_mark_shadow(mut shadowed, bstart, bend)
                 }
             }
@@ -679,13 +817,19 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
         if t.kind != JTK_IDENT { i += 1; continue }
         let after_dot = i > 0 && tok_non_str_one(ts[i - 1], [".", "?."])
         if after_dot { i += 1; continue }
+        // Direct class-body `debugger;` / `static debugger;` / `debugger!: T;` is a class field, not a statement.
+        if has_debugger && t.text == "debugger" && cur_blk.in_class && pdepth == cur_blk.base_pdepth {
+            class_field_dbg[i] = true
+            i += 1
+            continue
+        }
         // Single unparenthesized arrow parameter: `x => { ... }` or `console => ...`
         if i + 2 < ts.len() && tok_op(ts[i + 1], "=>") {
             let bs = i + 2
             if tok_punct(ts[bs], "{") && ends[bs] < ts.len() {
                 let _ = fn_braces.insert(bs)
-                if t.text == "console" { ts_mark_shadow(mut shadowed, bs, ends[bs] + 1) }
-            } else if t.text == "console" {
+                if has_console && t.text == "console" { ts_mark_shadow(mut shadowed, bs, ends[bs] + 1) }
+            } else if has_console && t.text == "console" {
                 ts_mark_shadow(mut shadowed, bs, ts_arrow_expr_end(ts, ends, bs))
             }
             i += 1
@@ -712,7 +856,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             while k + 1 < ts.len() && tok_punct(ts[k], ".") && ts[k + 1].kind == JTK_IDENT { k += 2 }
             if k < ts.len() && tok_punct(ts[k], "{") && ends[k] < ts.len() {
                 let _ = fn_braces.insert(k)
-                if binds_console { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
+                if has_console && binds_console { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
                 i += 1
                 continue
             }
@@ -729,18 +873,18 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             }
             if k < ts.len() && tok_punct(ts[k], "{") && ends[k] < ts.len() {
                 let _ = class_braces.insert(k)
-                if named_console {
+                if has_console && named_console {
                     if is_decl { ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close) }
                     else { ts_mark_shadow(mut shadowed, k, ends[k] + 1) }
                 }
-            } else if named_console && is_decl {
+            } else if has_console && named_console && is_decl {
                 ts_mark_shadow(mut shadowed, cur_blk.open, cur_blk.close)
             }
             i += 1
             continue
         }
         // Function declaration/expression: `function console(...)` or `function* console(...)`
-        if t.text == "function" {
+        if has_console && t.text == "function" {
             let is_decl = ts_is_decl_head(ts, i, cur_blk, pdepth)
             let k = i + 1
             if k < ts.len() && tok_op(ts[k], "*") { k += 1 }
@@ -755,7 +899,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             continue
         }
         // Value `import` bindings (`import console from ...`, `import { console }`, `import { "x-y" as console }`, `import * as console`)
-        if t.text == "import" && (i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"])) {
+        if has_console && t.text == "import" && (i + 1 >= ts.len() || !tok_non_str_one(ts[i + 1], ["(", ".", ":", "=", ",", ")", "]", "}"])) {
             let j = i + 1
             let from_idx = ts_find_import_from(ts, j)
             let is_type = false
@@ -803,7 +947,7 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
             continue
         }
         // Variable declarations: `const`, `let`, `var`
-        if is_one(t.text, ["const", "let", "var"]) &&
+        if has_console && is_one(t.text, ["const", "let", "var"]) &&
            !((cur_blk.in_obj || cur_blk.in_class) && pdepth == cur_blk.base_pdepth) {
             let is_var = t.text == "var"
             let in_for = !for_stack.is_empty() && i > for_stack[for_stack.len() - 1].0 &&
@@ -838,20 +982,20 @@ priv fn ts_shadowed_console_tokens(ts: [JsTok]) -> Vec<bool> {
         }
         i += 1
     }
-    shadowed
+    (move shadowed, move class_field_dbg)
 }
 
 priv fn ts_check_any_and_debug(cfg: Config, path: str, is_ts: bool, src: [u8], ts: [JsTok], comments: [JsComment], mut out: Report) {
     let skip_log = ts_skip_console_log(path, src, ts)
-    let shadowed_console = if skip_log { [] } else { ts_shadowed_console_tokens(ts) }
+    let (shadowed_console, class_field_dbg) = ts_scope_masks(ts, !skip_log, true)
     let ternary_line: u32 = 0
     for i in 0..ts.len() {
         let t = ts[i]
         if tok_punct(t, "?") { ternary_line = t.line }
         if t.kind != JTK_IDENT { continue }
         let line = t.line.to_u64()
-        // Check `debugger` statements only (never object keys, property accesses, strings, or comments).
-        if t.text == "debugger" && ts_is_debugger_stmt(ts, i) {
+        // Check `debugger` statements only (never class fields, object keys, property accesses, strings, or comments).
+        if t.text == "debugger" && !(i < class_field_dbg.len() && class_field_dbg[i]) && ts_is_debugger_stmt(ts, i) {
             let enc = ts_enclosing_symbol(ts, i)
             let sym = if enc.is_empty() { "debugger" } else { "debugger in $enc" }
             let reason = ts_comment_reason(comments, line)

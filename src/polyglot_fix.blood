@@ -323,13 +323,119 @@ priv fn parse_named_import_specs(raw_line: str, ts: [JsTok], open: u64, close: u
     (move kept, dropped, has_value_spec, kept_value_spec)
 }
 
-// Rewrite a single-line ES import by dropping unused bindings while preserving module side effects.
-// Only top-level `import type ...` statements are deleted when all bindings are unused;
-// value imports and inline-type imports (`import { type Spare } from './side.js'`, which emit
-// a runtime side-effect import under TypeScript `--verbatimModuleSyntax`) rewrite to a bare
-// side-effect import (`import './side.js'`, preserving quotes, semicolon, and trailing statements).
+// Count top-level (brace depth 0) ES/TS module declarations (`import` / `export`)
+// so autofixing imports never strips the last module marker from a TypeScript file
+// (which would turn a module into a global script and break `--verbatimModuleSyntax` with TS1280).
+priv fn ts_count_top_level_module_markers(ts: [JsTok]) -> u64 {
+    let count: u64 = 0
+    let depth: u64 = 0
+    let pdepth: u64 = 0
+    let i: u64 = 0
+    while i < ts.len() {
+        let t = ts[i]
+        if tok_punct(t, "{") { depth += 1; i += 1; continue }
+        if tok_punct(t, "}") { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if tok_punct(t, "(") || tok_punct(t, "[") { pdepth += 1; i += 1; continue }
+        if tok_punct(t, ")") || tok_punct(t, "]") { if pdepth > 0 { pdepth -= 1 }; i += 1; continue }
+        if depth == 0 && pdepth == 0 && t.kind == JTK_IDENT {
+            let after_dot = i > 0 && tok_non_str_one(ts[i - 1], [".", "?."])
+            if !after_dot && t.text == "export" {
+                if i + 1 < ts.len() && !tok_non_str_one(ts[i + 1], [":", ",", ")", "]", "}", ".", "?."]) {
+                    count += 1
+                }
+            } else if !after_dot && t.text == "import" && !(i > 0 && tok_ident(ts[i - 1], "export")) {
+                if i + 1 < ts.len() && !tok_non_str_one(ts[i + 1], ["(", ".", "?.", ":", ",", ")", "]", "}", "="]) {
+                    if i + 2 < ts.len() && ts[i + 1].kind == JTK_IDENT && tok_op(ts[i + 2], "=") {
+                        if i + 4 < ts.len() && tok_ident(ts[i + 3], "require") && tok_punct(ts[i + 4], "(") {
+                            count += 1
+                        }
+                    } else {
+                        count += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+// Collect 1-based inclusive line ranges of `<script lang="ts"|"tsx">` blocks in a Vue SFC.
+priv fn vue_ts_script_ranges(text: str) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    let raw: [u8] = text
+    let c = VueCursor {}
+    if starts_at(raw, 0, b"\xef\xbb\xbf") { c.pos = 3 }
+    while c.pos < raw.len() {
+        if starts_at(raw, c.pos, "<!--") {
+            let end = find(raw, c.pos + 4, "-->")
+            vue_advance(raw, mut c, if end == NOPOS { raw.len() } else { end + 3 })
+            continue
+        }
+        if raw[c.pos] != '<' {
+            if raw[c.pos] == '\n' { c.line += 1 }
+            c.pos += 1
+            continue
+        }
+        let tag_line = c.line.to_u64()
+        c.pos += 1
+        if c.pos >= raw.len() || raw[c.pos] == '/' || !is_alpha(raw[c.pos]) { continue }
+        let tstart = c.pos
+        c.pos = vue_tag_end(raw, tstart)
+        let name = slice_to_str(raw, tstart, c.pos)
+        let tag = parse_vue_open_tag(raw, mut c, move name, tag_line)
+        if tag.self_closing || tag.name != "script" { continue }
+        let body_start = c.pos
+        let start_line = c.line.to_u64()
+        let end = body_start
+        while end < raw.len() {
+            end = std.bytes.find_byte(raw, end, raw.len(), '<')
+            if end == raw.len() { break }
+            let next = end + 8
+            if starts_at(raw, end, "</script") && (next == raw.len() || raw[next] == '>' || std.bytes.is_space(raw[next])) { break }
+            end += 1
+        }
+        let lang_ts = if vue_attr_val(tag.attrs, "lang") is .Some(l) { is_one(l.lower().trim(), ["ts", "tsx"]) } else { false }
+        vue_advance(raw, mut c, end)
+        if lang_ts { ranges.push((start_line, c.line.to_u64())) }
+    }
+    ranges
+}
+
+priv fn line_in_ranges(line: u64, ranges: [(u64, u64)]) -> bool {
+    for (a, b) in ranges {
+        if line >= a && line <= b { return true }
+    }
+    false
+}
+
+// Delete a pure type-only import statement, or replace it with `export {};` when it is
+// the sole remaining top-level module marker in a TypeScript file (`preserve_module == true`).
+priv fn remove_or_preserve_module_import(raw_line: str, indent: str, ts: [JsTok], from_idx: u64, has_trailing: bool,
+                                         preserve_module: bool, mut module_markers: u64) -> Option<str> {
+    if preserve_module && module_markers <= 1 {
+        if !has_trailing { return .Some("${indent}export {};") }
+        let .Some(semi_end) = import_stmt_end_byte(ts, from_idx, raw_line.len()) else { return .None }
+        let rest_start = semi_end
+        while rest_start < raw_line.len() && is_one_byte(raw_line.byte(rest_start), " \t") { rest_start += 1 }
+        let rest = raw_line[rest_start..raw_line.len()]
+        if rest.is_empty() { return .Some("${indent}export {};") }
+        return .Some("${indent}export {}; $rest")
+    }
+    let .Some(stripped) = strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing) else { return .None }
+    if preserve_module && module_markers > 0 { module_markers -= 1 }
+    .Some(move stripped)
+}
+
+// Rewrite a single-line ES import by dropping unused bindings without altering runtime side effects:
+// - Pure type-only imports (`import type ...` OR all-inline-`type` like `import { type T } from './types.js'`)
+//   are deleted cleanly (or replaced with `export {};` if deleting the last module marker in a TS file);
+//   they NEVER rewrite to a runtime side-effect `import './types.js'`.
+// - Whole-statement unused value imports in TypeScript (`.ts`/`.tsx`/`.mts`/`.cts` or `<script lang="ts">`)
+//   are left untouched (diagnostic only) so both `--verbatimModuleSyntax true` and `false` preserve exact
+//   runtime behavior; in JavaScript (`.js`/`.jsx`/`.mjs`/`.cjs`) they rewrite to bare `import './side.js'`.
 // Returns .Some("") to delete the entire line, .Some(rewritten) to replace, or .None to keep unchanged.
-priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
+priv fn rewrite_import_line(raw_line: str, unused: Set<str>, is_ts: bool, preserve_module: bool, mut module_markers: u64) -> Option<str> {
     if raw_line.contains("blint-ok:") { return .None }
     let t = raw_line.trim()
     if !t.starts_with("import") || !t.contains("from") { return .None }
@@ -342,7 +448,7 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
         let prefix_end = ts[2].end.to_u64()
         let rest_start = ts[3].start.to_u64()
         if prefix_end <= raw_line.len() && rest_start < raw_line.len() {
-            if rewrite_import_line(raw_line[rest_start..raw_line.len()].clone(), unused) is .Some(rest) {
+            if rewrite_import_line(raw_line[rest_start..raw_line.len()].clone(), unused, is_ts, preserve_module, mut module_markers) is .Some(rest) {
                 let prefix = raw_line[0..prefix_end]
                 let trimmed = rest.trim()
                 let mod_start = ts[1].start.to_u64()
@@ -373,14 +479,20 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     if ts_is_import_type_modifier(ts, j, from_idx) { is_type = true; j += 1 }
     if j + 1 == from_idx && ts[j].kind == JTK_IDENT {
         if unused.contains(ts[j].text) {
-            if is_type { return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing) }
+            if is_type {
+                return remove_or_preserve_module_import(raw_line, indent, ts, from_idx, has_trailing, preserve_module, mut module_markers)
+            }
+            if is_ts { return .None }
             return bare_side_effect_import(raw_line, indent, ts, from_idx)
         }
         return .None
     }
     if j + 3 == from_idx && tok_op(ts[j], "*") && tok_ident(ts[j + 1], "as") && ts[j + 2].kind == JTK_IDENT {
         if unused.contains(ts[j + 2].text) {
-            if is_type { return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing) }
+            if is_type {
+                return remove_or_preserve_module_import(raw_line, indent, ts, from_idx, has_trailing, preserve_module, mut module_markers)
+            }
+            if is_ts { return .None }
             return bare_side_effect_import(raw_line, indent, ts, from_idx)
         }
         return .None
@@ -396,14 +508,20 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
             let ns_name = ts[j + 4].text
             let keep_ns = !unused.contains(ns_name)
             if keep_def && keep_ns { return .None }
-            if !keep_def && !keep_ns { return bare_side_effect_import(raw_line, indent, ts, from_idx) }
+            if !keep_def && !keep_ns {
+                if is_ts { return .None }
+                return bare_side_effect_import(raw_line, indent, ts, from_idx)
+            }
             if keep_def { return .Some("${indent}import $def_name $tail") }
             return .Some("${indent}import * as $ns_name $tail")
         }
         if tok_punct(ts[j + 2], "{") && ends[j + 2] + 1 == from_idx {
             let (kept, dropped_named, _, _) = parse_named_import_specs(raw_line, ts, j + 2, ends[j + 2], false, unused)
             if keep_def && !dropped_named { return .None }
-            if !keep_def && kept.is_empty() { return bare_side_effect_import(raw_line, indent, ts, from_idx) }
+            if !keep_def && kept.is_empty() {
+                if is_ts { return .None }
+                return bare_side_effect_import(raw_line, indent, ts, from_idx)
+            }
             if keep_def && kept.is_empty() { return .Some("${indent}import $def_name $tail") }
             if keep_def { return .Some("${indent}import $def_name, { ${std.text.join(kept, ", ")} } $tail") }
             return .Some("${indent}import { ${std.text.join(kept, ", ")} } $tail")
@@ -411,26 +529,19 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>) -> Option<str> {
     }
     // Handle `import [type] { A, B as C } from '...'` (pure named imports on one line)
     if j < from_idx && tok_punct(ts[j], "{") && ends[j] + 1 == from_idx {
-        let (kept, dropped, has_value_spec, kept_value_spec) = parse_named_import_specs(raw_line, ts, j, ends[j], is_type, unused)
+        let (kept, dropped, has_value_spec, _) = parse_named_import_specs(raw_line, ts, j, ends[j], is_type, unused)
         if !dropped { return .None }
         if kept.is_empty() {
-            if is_type {
-                return strip_import_prefix(raw_line, indent, ts, from_idx, has_trailing)
+            if is_type || !has_value_spec {
+                return remove_or_preserve_module_import(raw_line, indent, ts, from_idx, has_trailing, preserve_module, mut module_markers)
             }
+            if is_ts { return .None }
             return bare_side_effect_import(raw_line, indent, ts, from_idx)
         }
         let from_at = ts[from_idx].start.to_u64()
         if from_at >= raw_line.len() { return .None }
         let tail = raw_line[from_at..raw_line.len()]
         let type_kw = if is_type { "type " } else { "" }
-        if has_value_spec && !kept_value_spec {
-            let mod_start = ts[from_idx + 1].start.to_u64()
-            let mod_end = ts[from_idx + 1].end.to_u64()
-            if mod_start < mod_end && mod_end <= raw_line.len() {
-                let mod_str = raw_line[mod_start..mod_end]
-                return .Some("${indent}import $mod_str; import { ${std.text.join(kept, ", ")} } $tail")
-            }
-        }
         return .Some("${indent}import ${type_kw}{ ${std.text.join(kept, ", ")} } $tail")
     }
     .None
@@ -452,11 +563,38 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
     }
     if debug_lines.is_empty() && unused_by_line.is_empty() { return (text.clone(), only_lines.clone()) }
     let (unsafe_delete, lex_ok) = if debug_lines.is_empty() { (Set.new<u64>(), true) } else { unsafe_delete_lines_for_file(path, text) }
-    let skip_log = if path.ends_with(".vue") {
+    let is_vue = path.ends_with(".vue")
+    let is_ts_file = ts_source_path(path)
+    let vue_ts_ranges: Vec<(u64, u64)> = if is_vue && !unused_by_line.is_empty() { vue_ts_script_ranges(text) } else { [] }
+    let module_markers: u64 = 0
+    let skip_log = if is_vue {
         ts_test_or_script_path(path)
     } else {
         let (fts, _, _, fok) = lex_js(text, 1, MAX_TOKENS)
-        if fok { ts_skip_console_log(path, text, fts) } else { ts_test_or_script_path(path) || ts_has_shebang(text) }
+        if fok {
+            if is_ts_file && !unused_by_line.is_empty() {
+                module_markers = ts_count_top_level_module_markers(fts)
+            }
+            ts_skip_console_log(path, text, fts)
+        } else {
+            ts_test_or_script_path(path) || ts_has_shebang(text)
+        }
+    }
+    let has_removable_debug = false
+    if lex_ok && !debug_lines.is_empty() {
+        let scan_at: u64 = 0
+        let scan_line: u64 = 0
+        while scan_at < text.len() {
+            let s = scan_at
+            let e = std.bytes.next_line(text, mut scan_at)
+            scan_line += 1
+            let ok_line = if only_lines is .Some(allowed) { allowed.contains(scan_line) } else { true }
+            if ok_line && debug_lines.contains(scan_line) && !unsafe_delete.contains(scan_line) &&
+               is_safe_removable_debug_line(text[s..e], skip_log) {
+                has_removable_debug = true
+                break
+            }
+        }
     }
     let out = std.bytes.Bytes.with_capacity(text.len())
     let has_scope = only_lines.is_some()
@@ -474,9 +612,10 @@ priv fn fix_ts_once(cfg: Config, path: str, text: str, only_lines: Option<Set<u6
         if can_edit {
             let cur = raw_line.clone()
             let deleted = false
-            if unused_by_line.get_view(line) is .Some(unused) {
+            if !has_removable_debug && unused_by_line.get_view(line) is .Some(unused) {
+                let line_is_ts = if is_vue { line_in_ranges(line, vue_ts_ranges) } else { is_ts_file }
                 for _ in 0..8 {
-                    let .Some(rewritten) = rewrite_import_line(cur, unused) else { break }
+                    let .Some(rewritten) = rewrite_import_line(cur, unused, line_is_ts, is_ts_file, mut module_markers) else { break }
                     if rewritten.is_empty() { deleted = true; break }
                     cur = move rewritten
                 }

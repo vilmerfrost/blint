@@ -27,6 +27,31 @@ priv fn vue_has_attr(attrs: [VueAttr], names: [str]) -> bool {
     false
 }
 
+priv fn vue_extract_blint_ok(line: str) -> str {
+    let at = find(line, 0, "blint-ok:")
+    if at == NOPOS { return "" }
+    if find(line[0..at], 0, "<!--") == NOPOS { return "" }
+    let rest = line[at + 9..line.len()]
+    let stop = find(rest, 0, "-->")
+    let raw_reason = if stop != NOPOS { rest[0..stop] } else { rest }
+    raw_reason.trim()
+}
+
+priv fn vue_is_comment_only_line(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("<!--") || !t.ends_with("-->") || t.len() < 7 { return false }
+    let pos: u64 = 0
+    while pos < t.len() {
+        while pos < t.len() && is_one_byte(t.byte(pos), " \t\r") { pos += 1 }
+        if pos >= t.len() { break }
+        if !starts_at(t, pos, "<!--") { return false }
+        let close = find(t, pos + 4, "-->")
+        if close == NOPOS { return false }
+        pos = close + 3
+    }
+    true
+}
+
 priv fn vue_comment_reason(raw: [u8], tag_line: u64) -> str {
     let cur: u64 = 1
     let pos: u64 = 0
@@ -34,19 +59,22 @@ priv fn vue_comment_reason(raw: [u8], tag_line: u64) -> str {
         if raw[pos] == '\n' { cur += 1 }
         pos += 1
     }
-    let end = pos
-    while end < raw.len() && cur <= tag_line {
-        if raw[end] == '\n' { cur += 1 }
-        end += 1
+    let prev_line = ""
+    if tag_line > 1 && cur + 1 == tag_line {
+        let pstart = pos
+        while pos < raw.len() && raw[pos] != '\n' { pos += 1 }
+        prev_line = slice_to_str(raw, pstart, pos)
+        if pos < raw.len() && raw[pos] == '\n' { pos += 1; cur += 1 }
     }
-    let window = slice_to_str(raw, pos, end)
-    let at = find(window, 0, "blint-ok:")
-    if at == NOPOS { return "" }
-    let rest = window[at + 9..window.len()]
-    let stop = find(rest, 0, "-->")
-    let raw_reason = if stop != NOPOS { rest[0..stop] } else { rest }
-    let nl = std.bytes.find_byte(raw_reason, 0, raw_reason.len(), '\n')
-    raw_reason[0..nl].trim()
+    let cstart = pos
+    while pos < raw.len() && raw[pos] != '\n' { pos += 1 }
+    let cur_line = slice_to_str(raw, cstart, pos)
+    let on_cur = vue_extract_blint_ok(cur_line)
+    if !on_cur.is_empty() { return on_cur }
+    if !prev_line.is_empty() && vue_is_comment_only_line(prev_line) {
+        return vue_extract_blint_ok(prev_line)
+    }
+    ""
 }
 
 priv fn parse_vue_open_tag(raw: [u8], mut c: VueCursor, move name: str, tag_line: u64) -> VueTag {
@@ -310,11 +338,6 @@ priv fn vue_scan_template(cfg: Config, path: str, raw: [u8], start_pos: u64, end
 priv fn vue_scan_prop_mutations(cfg: Config, path: str, body: [u8], start_line: u32, mut out: Report) {
     let (ts, comments, _, ok) = lex_js(body, start_line, MAX_TOKENS)
     if !ok { return }
-    let reasons = Map.new<u64, str>()
-    for c in comments {
-        let r = reason_of(c.text)
-        if !r.is_empty() { reasons.insert(c.line.to_u64(), move r) }
-    }
     let props_vars = Set.new<str>()
     for i in 0..ts.len() {
         if ts[i].kind != JTK_IDENT || !is_one(ts[i].text, ["const", "let", "var"]) { continue }
@@ -334,7 +357,7 @@ priv fn vue_scan_prop_mutations(cfg: Config, path: str, body: [u8], start_line: 
         let prop_name = ts[i + 2].text
         let sym = "${ts[i].text}.$prop_name"
         let line = ts[i].line.to_u64()
-        let reason = reasons.get(line) ?? ""
+        let reason = ts_comment_reason(comments, line)
         let mutated = false
         if i > 0 && is_one(ts[i - 1].text, ["delete", "++", "--"]) { mutated = true }
         else if i + 3 < ts.len() && is_one(ts[i + 3].text, ["=", "+=", "-=", "*=", "/=", "%=", "??=", "||=", "&&=", "++", "--"]) {

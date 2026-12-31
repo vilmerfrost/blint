@@ -51,6 +51,31 @@ priv struct JsTok {
 priv struct JsComment {
     pub line: u32,
     pub text: str,
+    pub standalone: bool = true,
+}
+
+priv fn js_line_prefix_blank(raw: [u8], pos: u64) -> bool {
+    let i = pos
+    while i > 0 && raw[i - 1] != '\n' {
+        i -= 1
+        let b = raw[i]
+        if b != ' ' && b != '\t' {
+            if i == 2 && starts_at(raw, 0, b"\xef\xbb\xbf") { return true }
+            return false
+        }
+    }
+    true
+}
+
+priv fn js_line_suffix_blank(raw: [u8], pos: u64) -> bool {
+    let i = pos
+    while i < raw.len() && raw[i] != '\n' {
+        let b = raw[i]
+        if b == ' ' || b == '\t' || b == '\r' { i += 1; continue }
+        if b == '/' && i + 1 < raw.len() && raw[i + 1] == '/' { return true }
+        return false
+    }
+    true
 }
 priv fn prev_allows_regex(tokens: [JsTok]) -> bool {
     if tokens.len() == 0u64 { return true }
@@ -211,6 +236,7 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
 
         // Single-line comment // ...
         if b == '/' && pos + 1u64 < n && raw[pos + 1u64] == '/' {
+            let standalone = js_line_prefix_blank(raw, pos)
             let cstart = pos + 2u64
             pos = pos + 2u64
             while pos < n && raw[pos] != '\n' {
@@ -218,12 +244,13 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
             }
             let cend = pos
             if cend > cstart && raw[cend - 1u64] == '\r' { cend = cend - 1u64 }
-            comments.push(JsComment { line, text: slice_to_str(raw, cstart, cend).trim() })
+            comments.push(JsComment { line, text: slice_to_str(raw, cstart, cend).trim(), standalone })
             continue
         }
 
         // Block comment /* ... */
         if b == '/' && pos + 1u64 < n && raw[pos + 1u64] == '*' {
+            let open_pos = pos
             let cline = line
             let cstart = pos + 2u64
             pos = pos + 2u64
@@ -238,8 +265,9 @@ priv fn lex_js(raw: [u8], line_offset: u32, limit: u64) -> (Vec<JsTok>, Vec<JsCo
                 pos = pos + 1u64
             }
             if cend == n { return (tokens, comments, line, false) }
+            let standalone = js_line_prefix_blank(raw, open_pos) && js_line_suffix_blank(raw, pos)
             let cap_end = if cend - cstart > 160u64 { cstart + 160u64 } else { cend }
-            comments.push(JsComment { line: cline, text: slice_to_str(raw, cstart, cap_end).trim() })
+            comments.push(JsComment { line: cline, text: slice_to_str(raw, cstart, cap_end).trim(), standalone })
             continue
         }
 
