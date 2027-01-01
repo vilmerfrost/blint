@@ -1,6 +1,6 @@
 # blint 2.8.0
 
-Build with Blood 0.0.28. The lockfile pins bsafe and btelemetry 0.4.0
+Build with Blood 0.0.30. The lockfile pins bsafe and btelemetry 0.4.0
 and bgit 2.8.0.
 
 - Check and review share pack list syntax. Review preserves mandatory

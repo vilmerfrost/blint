@@ -11,12 +11,12 @@ Shell checks borrow each line and move words into the rule scanner. Quoted text,
 Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by severity (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`), showing `[RULE] file:line (symbol) — explanation. Fix: ...` followed by `Explore deeper:` follow-up commands (`follow_ups[]` in JSON and `--handle`). Cache keys use v14 to invalidate results from before the tests pack. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 Review a Git change before running CI, or lint a checkout with eleven polyglot
-rule packs (`vue`, `ts`, `python`, `blood`, `docs`, `contracts`, `tests`, `subprocess`, `secrets`, `shell-portable`, `fail-open`). The implementation and tests use Blood 0.0.28 throughout, with
+rule packs (`vue`, `ts`, `python`, `blood`, `docs`, `contracts`, `tests`, `subprocess`, `secrets`, `shell-portable`, `fail-open`). The implementation and tests use Blood 0.0.30 throughout, with
 0% Python. Source under review is treated as data.
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/550f76d80d85b262344aac10eccbf5ebeb0be5d8).
+The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/a799c5ae9b9c2e89adea758faba76786eba658ba).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -31,7 +31,7 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-Install Blood 0.0.28 and a C11 compiler. `package.lock` pins [`bsafe`](https://github.com/vilmerfrost/bsafe) and Blood supplies the `regex` and `toml` packages:
+Install Blood 0.0.30 and a C11 compiler. `package.lock` pins [`bsafe`](https://github.com/vilmerfrost/bsafe) and Blood supplies the `regex` and `toml` packages:
 
 ```sh
 blood check
@@ -39,7 +39,7 @@ blood build --release -o ./blint
 ```
 
 Git supplies working-tree diffs. The secrets pack reads regular Git indexes
-(versions 2–4) in process with [bgit 2.8.0](https://github.com/vilmerfrost/bgit/tree/5bd05a81d94407029a793f73423efec0121b298a).
+(versions 2–4) in process with [bgit 2.8.0](https://github.com/vilmerfrost/bgit/tree/590997d26fa874b716a2f7879d90575013c10e72).
 It falls back to Git for conflicts, missing or unsupported indexes, linked
 worktrees and Git directory, worktree or index overrides. The torture suite
 uses stock Git at `/usr/bin/git` and the POSIX `mkfifo` utility.

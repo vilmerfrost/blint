@@ -90,7 +90,7 @@ For Vue review, keep HTML quoting in `src/vue.blood`. Scan each binding and
 script separately. Count LF once in both LF and CRLF files. Keep ordinary
 JavaScript strings strict. Torture case 20 checks the exact finding lines.
 
-Build with Blood 0.0.28. Check `blint --version`, `blint check --help` and `blint check --repo . --pack all --format json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.30. Check `blint --version`, `blint check --help` and `blint check --repo . --pack all --format json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
@@ -101,7 +101,7 @@ Shell lint distinguishes pathname expansion from conditional regexes, case label
 Run `blood guide` first. Also run the std, packages, ffi and list guides,
 `blood show <symbol>` and `blood map --hotspots` before editing Blood code.
 
-Use Blood 0.0.28 throughout, including tests and the CLI. Keep 0% Python
+Use Blood 0.0.30 throughout, including tests and the CLI. Keep 0% Python
 implementation, scripts, wrappers or files. Represent source examples in
 Blood strings. Keep functions at 450 lines or less. Minimize effect rows.
 Provide std.sys.Host only in main.blood or test blocks. Use a watchdog of at
