@@ -29,12 +29,15 @@ priv fn python_tokens(text: str) -> Vec<JsTok> {
     ts
 }
 
-priv fn blood_test_tokens(text: str) -> Vec<JsTok> {
+priv fn blood_test_tokens(text: str) -> Vec<JsTok> { blood_tokens(text, true) }
+
+// Helper bodies outside test blocks are only needed to follow their assertions.
+priv fn blood_tokens(text: str, tests_only: bool) -> Vec<JsTok> {
     let ts: Vec<JsTok> = []
     let lex = BloodLex {}
     let at: u64 = 0
     let line: u32 = 0
-    let active = false
+    let active = !tests_only
     let depth: u64 = 0
     while at < text.len() {
         let start = at
@@ -68,7 +71,7 @@ priv fn blood_test_tokens(text: str) -> Vec<JsTok> {
                 ts.push(JsTok { kind: tk_kind, text: word.clone(), line })
             }
             if word == "{" { depth += 1 }
-            if word == "}" && depth > 0 { depth -= 1; if depth == 0 { active = false } }
+            if word == "}" && depth > 0 { depth -= 1; if depth == 0 { active = !tests_only } }
         }
     }
     ts

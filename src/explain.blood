@@ -91,7 +91,7 @@ priv fn explain_polyglot(rule: str) -> Option<RuleDoc> {
             why: "Hardcoded time.monotonic()/time.time()/datetime.now() calls force real sleeps or monkeypatching in tests.",
             bad_example: "def is_expired(expires_at: float) -> bool:\n    return time.monotonic() > expires_at",
             good_example: "def is_expired(expires_at: float, *, clock=time.monotonic) -> bool:\n    return clock() > expires_at",
-            guardrails: "Skips tests, CLI/hook entrypoints (main.py, cli.py, scripts/, hooks/), private/public clock helpers (_now, utc_now, _monotonic, _today), logging timestamps, pure elapsed-duration time.monotonic() stopwatches, and functions already accepting a clock/now/time parameter or **kwargs.", fix: "" }),
+            guardrails: "Follows `from time import time as now`, `import time as t` and datetime aliases in scope, but not rebound names. Skips tests, CLI/hook entrypoints (main.py, cli.py, scripts/, hooks/), private/public clock helpers (_now, utc_now, _monotonic, _today), logging timestamps, pure elapsed-duration time.monotonic() stopwatches, and functions already accepting a clock/now/time parameter or **kwargs.", fix: "" }),
         _ => .None,
     }
 }
@@ -176,6 +176,30 @@ priv fn explain_blood_docs_contracts(rule: str) -> Option<RuleDoc> {
             bad_example: "def test_rows():\n    for r in rows:\n        assert r.ok",
             good_example: "def test_rows():\n    assert rows\n    for r in rows:\n        assert r.ok",
             guardrails: "Never fires on non-empty literal tuples, lists (including TS `as const`/`satisfies`), sets, dicts, positive range(a, b), same-file non-empty constants, non-spread unpacks, `+` literal concats, or variables guarded by assert/if-not-raise.", fix: "" }),
+        _ => .None,
+    }
+}
+
+priv fn explain_tests(rule: str) -> Option<RuleDoc> {
+    match rule {
+        "tests/zero-assertion" => make_doc(RuleDoc { rule: rule.clone(), pack: "tests", severity: "MEDIUM",
+            summary: "Test runs code but performs no observable check.",
+            why: "The test only fails if the code crashes. A wrong result keeps it green, yet it still counts as coverage.",
+            bad_example: "def test_total():\n    total([1, 2])",
+            good_example: "def test_total():\n    assert total([1, 2]) == 3",
+            guardrails: "Scans test_*.py, *_test.py, *.test.*, *.spec.* and Blood test blocks. Skips skip/xfail/todo tests, empty stubs marked TODO, tests whose name or comment says 'does not raise', assert_/expect_/verify_/check_ calls, same-file, inherited or imported test helpers that can assert, doctests, warnings-as-errors, teardown checks, unknown decorators and returned promises.", fix: "" }),
+        "tests/tautological-assert" => make_doc(RuleDoc { rule: rule.clone(), pack: "tests", severity: "HIGH",
+            summary: "Assertion is true for every possible result.",
+            why: "assert True or expect(x).toBe(x) cannot fail, so it cannot catch a regression.",
+            bad_example: "it('saves', () => { save(user); expect(true).toBe(true) })",
+            good_example: "it('saves', () => { save(user); expect(load(user.id)).toEqual(user) })",
+            guardrails: "Compares one constant or one plain name with itself. Never matches repeated calls, attributes, negated checks or assert false. Allows x == x when another assertion checks x or the test is named for equality, identity, hash or NaN, and assert True beside assert False. Skips lines that VACUOUS_PRECONDITION_ASSERT already reports.", fix: "" }),
+        "tests/mock-mirror" => make_doc(RuleDoc { rule: rule.clone(), pack: "tests", severity: "MEDIUM",
+            summary: "Every assertion checks the mock's own canned value or call count.",
+            why: "The test proves that the mock library works. The real code can break and the test stays green.",
+            bad_example: "def test_user():\n    api = MagicMock()\n    api.get.return_value = 7\n    assert api.get(1) == 7\n    api.get.assert_called_once()",
+            good_example: "def test_user():\n    api = MagicMock()\n    api.get.return_value = 7\n    assert UserService(api).age(1) == 7",
+            guardrails: "One assertion on real output, state, an error or a value of unknown origin keeps the test clean. Argument checks, not-called checks, callbacks, counts other than one, loops, side_effect, fake timers and retry/cache tests stay clean when real code runs. So does a call count on a mock with no canned return value. Blood has no mock library, so this rule does not apply to it.", fix: "" }),
         _ => .None,
     }
 }
@@ -321,6 +345,7 @@ priv fn explain_core(rule: str) -> Option<RuleDoc> {
 priv fn explain_doc(rule: str) -> Option<RuleDoc> {
     if explain_polyglot(rule) is .Some(d) { return .Some(d) }
     if explain_blood_docs_contracts(rule) is .Some(d) { return .Some(d) }
+    if explain_tests(rule) is .Some(d) { return .Some(d) }
     explain_core(rule)
 }
 

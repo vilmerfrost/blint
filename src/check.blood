@@ -297,6 +297,8 @@ priv fn check_source(cfg: Config, path: str, text: str, mut out: Report) {
     let shell = shell_path(path) || text.starts_with("#!") && (text.starts_with("#!/bin/sh") || text.starts_with("#!/bin/bash") || text.starts_with("#!/usr/bin/env bash"))
     let python = python_path(path) || text.starts_with("#!/usr/bin/env python")
     if python && enabled(cfg, "python") { python_pack_scan(cfg, path, text, mut out) }
+    // Run after the contracts and python packs, which can report the same line.
+    if enabled(cfg, "tests") { weeding_scan(cfg, path, text, mut out) }
     let inspectValues = enabled(cfg, "secrets")
     if shell || inspectValues {
         let syntax = secret_syntax(path)

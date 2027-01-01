@@ -1,0 +1,666 @@
+namespace blint
+
+// The tests pack weeds out tests that cannot catch a regression. Every rule
+// needs positive proof. An unknown helper, decorator or hook keeps a test clean.
+priv const WEED_ZERO: str = "tests/zero-assertion"
+priv const WEED_TAUTOLOGY: str = "tests/tautological-assert"
+priv const WEED_MIRROR: str = "tests/mock-mirror"
+
+priv const WEED_PY: u8 = 0u8
+priv const WEED_JS: u8 = 1u8
+priv const WEED_BLOOD: u8 = 2u8
+
+priv struct WeedFile {
+    lang: u8,
+    ts: Vec<JsTok>,
+    ends: Vec<u64>,
+    open_of: Vec<u64>,
+    lines: Vec<str>,
+    defined: Set<str>,
+    checkers: Set<str>,
+    hooked: bool,
+}
+
+priv struct WeedCase {
+    symbol: str, title: str, at: u64, start: u64, end: u64,
+    params: Vec<str> = [], mocks: Vec<str> = [],
+    verdict: str = "", opaque: bool = false,
+}
+
+priv struct WeedFn { name: str, start: u64, end: u64 }
+
+@derive(Copy)
+priv struct WeedSpan { end: u64, suite: bool, tests: bool, skip: bool }
+
+@derive(Copy)
+priv struct WeedDeco { skip: bool = false, opaque: bool = false, injected: u64 = 0 }
+
+priv fn weeding_path(path: str) -> bool {
+    if path.ends_with(".blood") { return true }
+    let base = lossy(base_name(path.lower()))
+    if path.ends_with(".py") { return base.starts_with("test_") || base.ends_with("_test.py") }
+    js_path(path) && !path.ends_with(".vue") && (base.contains(".test.") || base.contains(".spec."))
+}
+
+// Lowercase words with single spaces at each side, so phrases match whole words.
+priv fn weed_words(title: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(title.len() + 2)
+    out.push_byte(' ')
+    for i in 0..title.len() {
+        let c = title.byte(i)
+        if c == '\'' { continue }
+        if is_alpha(c) || is_digit(c) || c >= 128 { out.push_byte(lower(c)) }
+        else if out.view_of()[out.len() - 1] != ' ' { out.push_byte(' ') }
+    }
+    if out.view_of()[out.len() - 1] != ' ' { out.push_byte(' ') }
+    lossy(out)
+}
+
+priv fn weed_has_phrase(words: str, phrases: [str]) -> bool {
+    for p in phrases { if words.contains(" $p ") { return true } }
+    false
+}
+
+// Completion is the stated verdict of a test named "does not raise".
+priv fn weed_completion_title(title: str) -> bool {
+    let words = weed_words(title)
+    for verb in ["raise", "raises", "throw", "throws", "crash", "crashes", "fail", "fails", "panic", "trap", "error", "errors", "hang", "explode", "segfault", "cause"] {
+        for lead in ["not", "no", "never", "doesnt", "dont", "without"] {
+            if words.contains(" $lead $verb ") { return true }
+        }
+    }
+    weed_has_phrase(words, ["no exception", "no exceptions", "no errors", "without errors", "without raising", "without throwing",
+        "without crashing", "without failing", "without exception", "without exceptions", "without an error", "no deadlock", "without deadlock", "should succeed", "should work", "it works"])
+}
+
+priv fn weed_boundary(w: str, n: u64) -> bool {
+    if n > w.len() { return false }
+    if n == w.len() { return true }
+    let c = w.byte(n)
+    c == '_' || is_digit(c) || (c >= 'A' && c <= 'Z')
+}
+
+// Names which can deliver a verdict. A false match only keeps a test clean.
+priv fn weed_checks(lang: u8, ts: [JsTok], i: u64) -> bool {
+    if ts[i].kind != JTK_IDENT { return false }
+    let raw = ts[i].text
+    if i > 0 && is_one(ts[i - 1].text, ["def", "function", "fn"]) && ts[i - 1].kind == JTK_IDENT { return false }
+    let k: u64 = 0
+    while k < raw.len() && (raw.byte(k) == '_' || raw.byte(k) == '$') { k += 1 }
+    let w = raw[k..raw.len()].clone()
+    let lo = w.lower()
+    if token_at(ts, i + 1, "=") { return lang == WEED_PY && lo == "check" && token_at(ts, i + 2, "True") }
+    if token_at(ts, i + 1, ":") { return false }
+    if lo.contains("assert") { return true }
+    if lang == WEED_JS && raw == "require" { return false }
+    for prefix in ["expect", "verify", "check", "ensure", "validate", "require", "must", "should", "fail", "raise", "throw"] {
+        if lo.starts_with(prefix) && weed_boundary(w, prefix.len()) { return true }
+    }
+    if lang == WEED_BLOOD { return is_one(raw, ["unreachable", "panic", "trap"]) }
+    if is_one(raw, ["skip", "xfail", "skipTest", "fixme", "yield"]) { return true }
+    if lang == WEED_PY {
+        return is_one(raw, ["raises", "warns", "deprecated_call", "fnmatch_lines", "no_fnmatch_line", "re_match_lines", "benchmark", "reveal_type",
+            "simplefilter", "filterwarnings"])
+    }
+    if is_one(raw, ["cy", "execFileSync", "execSync"]) { return true }
+    for prefix in ["waitFor", "getBy", "getAllBy", "findBy", "findAllBy", "toMatch"] {
+        if raw.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn weed_python_name(ts: [JsTok], i: u64) -> bool {
+    i + 1 < ts.len() && ts[i].kind == JTK_IDENT && ts[i + 1].kind == JTK_IDENT && (ts[i].text == "def" || ts[i].text == "class")
+}
+
+priv fn weed_functions(lang: u8, ts: [JsTok], ends: [u64]) -> Vec<WeedFn> {
+    let fns: Vec<WeedFn> = []
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT || i + 3 >= ts.len() { continue }
+        if lang == WEED_PY {
+            if ts[i].text != "def" || !weed_python_name(ts, i) { continue }
+            if py_suite(ts, ends, i + 2) is .Some((a, b)) { fns.push(WeedFn { name: ts[i + 1].text.clone(), start: a, end: b }) }
+        } else if lang == WEED_BLOOD {
+            if ts[i].text != "fn" || ts[i + 1].kind != JTK_IDENT { continue }
+            let j = i + 2
+            while j < ts.len() && !is_one(ts[j].text, ["(", "{", "}", ";"]) { j += 1 }
+            if !token_at(ts, j, "(") { continue }
+            j = ends[j] + 1
+            while j < ts.len() && !is_one(ts[j].text, ["fn", "}", ";"]) {
+                if token_at(ts, j, "{") {
+                    if !is_one(ts[j - 1].text, ["needs", "fails", "from"]) {
+                        fns.push(WeedFn { name: ts[i + 1].text.clone(), start: j + 1, end: ends[j] })
+                        break
+                    }
+                    j = ends[j]
+                }
+                j += 1
+            }
+        } else {
+            if is_one(ts[i].text, ["const", "let", "var"]) && ts[i + 1].kind == JTK_IDENT && token_at(ts, i + 2, "=") {
+                if js_body(ts, ends, i + 3, ts.len()) is .Some((a, b)) { fns.push(WeedFn { name: ts[i + 1].text.clone(), start: a, end: b }) }
+                continue
+            }
+            if !token_at(ts, i + 1, "(") || is_one(ts[i].text, ["if", "for", "while", "switch", "catch", "with", "function"]) { continue }
+            if i > 0 && is_one(ts[i - 1].text, [".", "?.", "new"]) { continue }
+            let j = skip_ts_return_type(ts, ends, ends[i + 1] + 1, ts.len())
+            if token_at(ts, j, "{") { fns.push(WeedFn { name: ts[i].text.clone(), start: j + 1, end: ends[j] }) }
+        }
+    }
+    fns
+}
+
+// A method from a base class or an attribute can assert in another file.
+priv fn weed_foreign_method(lang: u8, ts: [JsTok], i: u64, defined: Set<str>) -> bool {
+    if lang == WEED_BLOOD || !token_at(ts, i, if lang == WEED_PY { "self" } else { "this" }) { return false }
+    token_at(ts, i + 1, ".") && token_at(ts, i + 3, "(") && !defined.contains(ts[i + 2].text) &&
+        !is_one(ts[i + 2].text, ["subTest", "addCleanup", "doCleanups", "enterContext", "enterAsyncContext", "id", "shortDescription"])
+}
+
+// Follow same-file helpers until the set of names that can assert is stable.
+priv fn weed_checkers(lang: u8, ts: [JsTok], fns: [WeedFn], defined: Set<str>) -> Set<str> {
+    let names = Set.new<str>()
+    let found = Vec.filled<bool>(fns.len(), false)
+    for _ in 0..8 {
+        let changed = false
+        for k in 0..fns.len() {
+            if found[k] { continue }
+            for j in fns[k].start..fns[k].end {
+                if ts[j].kind == JTK_IDENT && (names.contains(ts[j].text) || weed_checks(lang, ts, j) || weed_foreign_method(lang, ts, j, defined)) {
+                    found[k] = true
+                    names.insert(fns[k].name.clone())
+                    changed = true
+                    break
+                }
+            }
+        }
+        if !changed { break }
+    }
+    names
+}
+
+priv fn weed_helper_module(spec: str) -> bool {
+    let lo = spec.lower()
+    for hint in ["helper", "test", "support", "fixture", "harness", "assert", "scenario", "shared"] {
+        if lo.contains(hint) { return true }
+    }
+    false
+}
+
+// Imported test helpers can assert in another file.
+priv fn weed_imports(lang: u8, ts: [JsTok], ends: [u64], mut names: Set<str>) -> bool {
+    let opaque = false
+    if lang == WEED_BLOOD { return false }
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT { continue }
+        if lang == WEED_JS {
+            if ts[i].text == "import" && !token_at(ts, i + 1, "(") {
+                let from = ts_find_import_from(ts, i + 1)
+                if from + 1 >= ts.len() || ts[from + 1].kind != JTK_STR { continue }
+                let spec = ts[from + 1].text
+                let local = is_one_byte(if spec.is_empty() { 0 } else { spec.byte(0) }, ".@~#") && !spec.starts_with("@testing-library/")
+                if !(local && weed_helper_module(spec)) && !is_one(spec, ["assert", "node:assert", "assert/strict", "node:assert/strict", "chai", "uvu/assert", "tap"]) { continue }
+                for j in i + 1..from { if ts[j].kind == JTK_IDENT && !is_one(ts[j].text, ["type", "as"]) { names.insert(ts[j].text.clone()) } }
+            }
+            continue
+        }
+        let start = i == 0 || is_one(ts[i - 1].text, [";", "{", "}"]) && ts[i - 1].kind == JTK_PUNCT
+        if !start || ts[i].text != "from" && ts[i].text != "import" { continue }
+        let from = ts[i].text == "from"
+        let spec = ""
+        let j = i + 1
+        while j < ts.len() && !token_at(ts, j, "import") && !token_at(ts, j, ";") && !token_at(ts, j, "as") { spec.push(ts[j].text); j += 1 }
+        let root = spec.split(".")[0]
+        if is_one(root, ["unittest", "pytest", "hypothesis", "django", "fastapi", "starlette", "rest_framework", "flask", "werkzeug", "click", "typer"]) { continue }
+        let relative = spec.starts_with(".")
+        let helper = weed_helper_module(spec)
+        while j < ts.len() && !token_at(ts, j, ";") {
+            if from && token_at(ts, j, "*") { opaque = true }
+            if ts[j].kind == JTK_IDENT && !is_one(ts[j].text, ["import", "as"]) {
+                let lowercase = !ts[j].text.is_empty() && lower(ts[j].text.byte(0)) == ts[j].text.byte(0)
+                if helper || relative && lowercase { names.insert(ts[j].text.clone()) }
+            }
+            if ends[j] < ts.len() && !token_at(ts, j, "(") { j = ends[j] }
+            j += 1
+        }
+        if !from && helper { names.insert(root.clone()) }
+    }
+    opaque
+}
+
+priv fn weed_range_checks(f: WeedFile, a: u64, b: u64) -> bool {
+    for j in a..std.num.min(b, f.ts.len()) {
+        if f.ts[j].kind == JTK_IDENT && (f.checkers.contains(f.ts[j].text) || weed_checks(f.lang, f.ts, j)) { return true }
+    }
+    false
+}
+
+// A teardown hook can assert for each test in the file.
+priv fn weed_hooked(lang: u8, ts: [JsTok], ends: [u64], checkers: Set<str>) -> bool {
+    for name in ["tearDown", "teardown", "teardown_method", "teardown_function", "teardown_class", "tearDownClass", "asyncTearDown"] {
+        if lang == WEED_PY && checkers.contains(name) { return true }
+    }
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT { continue }
+        if lang == WEED_PY {
+            if ts[i].text == "autouse" && token_at(ts, i + 1, "=") {
+                let j = i
+                while j + 1 < ts.len() && !token_at(ts, j, "def") { j += 1 }
+                if j + 1 < ts.len() && checkers.contains(ts[j + 1].text) { return true }
+            }
+            if ts[i].text == "pytestmark" {
+                let j = i
+                while j < ts.len() && !token_at(ts, j, ";") {
+                    if ts[j].kind == JTK_IDENT && (ts[j].text.starts_with("skip") || ts[j].text == "xfail") { return true }
+                    j += 1
+                }
+            }
+        } else if lang == WEED_JS && is_one(ts[i].text, ["afterEach", "afterAll"]) && token_at(ts, i + 1, "(") {
+            for j in i + 2..ends[i + 1] {
+                if ts[j].kind == JTK_IDENT && (checkers.contains(ts[j].text) || weed_checks(lang, ts, j)) { return true }
+            }
+        }
+    }
+    false
+}
+
+// A dotted name and the index after it: `client.orders.get` in `client.orders.get(1)`.
+priv fn weed_chain(ts: [JsTok], i: u64, limit: u64) -> (str, u64) {
+    let path = ts[i].text.clone()
+    let j = i + 1
+    while j + 1 < limit && (token_at(ts, j, ".") || token_at(ts, j, "?.")) && ts[j + 1].kind == JTK_IDENT {
+        path.push(".")
+        path.push(ts[j + 1].text)
+        j += 2
+    }
+    (move path, j)
+}
+
+priv fn weed_last(path: str) -> str {
+    let parts = path.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn weed_is_patch(path: str) -> bool {
+    is_one(path, ["patch", "mock.patch", "unittest.mock.patch", "mocker.patch"]) ||
+        path.ends_with(".object") && is_one(path[0..path.len() - 7], ["patch", "mock.patch", "unittest.mock.patch", "mocker.patch"])
+}
+
+// patch() supplies a mock only when the caller did not give a replacement.
+priv fn weed_patch_injects(ts: [JsTok], ends: [u64], path: str, open: u64) -> bool {
+    let positional: u64 = 0
+    for (a, _) in py_split_top_commas(ts, ends, open + 1, ends[open]) {
+        if token_at(ts, a + 1, "=") { if token_at(ts, a, "new") { return false } }
+        else { positional += 1 }
+    }
+    positional < (if path.ends_with(".object") { 3u64 } else { 2u64 })
+}
+
+priv fn weed_decorators(f: WeedFile, first: u64) -> WeedDeco {
+    let d = WeedDeco {}
+    let e = first
+    while e >= 2 && token_at(f.ts, e - 1, ";") {
+        let k = e - 1
+        while k > 0 {
+            let p = k - 1
+            if token_at(f.ts, p, ";") || token_at(f.ts, p, "{") { break }
+            if f.open_of[p] < f.ts.len() {
+                let o = f.open_of[p]
+                if token_at(f.ts, p, "}") && o > 0 && token_at(f.ts, o - 1, ";") { break }
+                k = o
+                continue
+            }
+            k = p
+        }
+        if !token_at(f.ts, k, "@") || k + 1 >= e { break }
+        let (path, next) = weed_chain(f.ts, k + 1, e)
+        for j in k + 1..e {
+            if f.ts[j].kind != JTK_IDENT { continue }
+            let w = f.ts[j].text
+            if w.starts_with("skip") || is_one(w, ["xfail", "expectedFailure", "fixture"]) { d.skip = true }
+        }
+        let root = path.split(".")[0]
+        if weed_is_patch(path) && token_at(f.ts, next, "(") {
+            if weed_patch_injects(f.ts, f.ends, path, next) { d.injected += 1 }
+        } else if !is_one(root, ["pytest", "patch", "mock", "unittest", "given", "settings", "example", "freeze_time", "responses",
+                                 "respx", "override_settings", "modify_settings", "asyncio", "tag", "staticmethod", "classmethod"]) {
+            d.opaque = true
+        }
+        e = k
+    }
+    d
+}
+
+priv fn weed_python_params(ts: [JsTok], ends: [u64], open: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    for (a, _) in py_split_top_commas(ts, ends, open + 1, ends[open]) {
+        if ts[a].kind == JTK_IDENT && !is_one(ts[a].text, ["self", "cls"]) { names.push(ts[a].text.clone()) }
+    }
+    names
+}
+
+// pytest collects module functions and methods of test classes. A method named
+// test_connection on a fake client is not a test. Neither is a function that
+// the file passes around as a value, such as `jit(test_kernel)`.
+priv fn weed_python_cases(f: WeedFile) -> Vec<WeedCase> {
+    let cases: Vec<WeedCase> = []
+    let values = Set.new<str>()
+    for i in 1..f.ts.len() {
+        if f.ts[i].kind == JTK_IDENT && f.ts[i].text.starts_with("test") && !is_one(f.ts[i - 1].text, ["def", "."]) &&
+           !token_at(f.ts, i + 1, "(") && !token_at(f.ts, i + 1, "=") { values.insert(f.ts[i].text.clone()) }
+    }
+    let stack: Vec<WeedSpan> = []
+    for i in 0..f.ts.len() {
+        while !stack.is_empty() && stack[stack.len() - 1].end <= i { stack.truncate(stack.len() - 1) }
+        if f.ts[i].kind != JTK_IDENT || !weed_python_name(f.ts, i) { continue }
+        let .Some((start, end)) = py_suite(f.ts, f.ends, i + 2) else { continue }
+        let deco = weed_decorators(f, if i > 0 && token_at(f.ts, i - 1, "async") { i - 1 } else { i })
+        let outer = if stack.is_empty() { WeedSpan { end: 0, suite: true, tests: true, skip: false } } else { stack[stack.len() - 1] }
+        let name = f.ts[i + 1].text
+        if f.ts[i].text == "class" {
+            let tests = name.starts_with("Test")
+            for j in i + 2..start { if f.ts[j].kind == JTK_IDENT && f.ts[j].text.contains("Test") { tests = true } }
+            stack.push(WeedSpan { end, suite: true, tests, skip: outer.skip || deco.skip })
+            continue
+        }
+        stack.push(WeedSpan { end, suite: false, tests: false, skip: true })
+        let named = name.starts_with("test_") || outer.end > 0 && name.len() > 4 && name.starts_with("test") && weed_boundary(name, 4)
+        if !named || !outer.suite || !outer.tests || outer.skip || deco.skip || start >= end || values.contains(name) { continue }
+        let params = if token_at(f.ts, i + 2, "(") { weed_python_params(f.ts, f.ends, i + 2) } else { [] }
+        let mocks: Vec<str> = []
+        for k in 0..std.num.min(deco.injected, params.len()) { mocks.push(params[k].clone()) }
+        cases.push(WeedCase { symbol: name.clone(), title: name.clone(), at: i, start, end, params: move params, mocks: move mocks,
+            opaque: deco.opaque })
+    }
+    cases
+}
+
+// Return the title, callback, each and skip state of it/test calls.
+priv fn weed_js_call(ts: [JsTok], ends: [u64], i: u64) -> Option<(u64, u64, u64, bool, bool)> {
+    if !is_one(ts[i].text, ["it", "test"]) || i > 0 && is_one(ts[i - 1].text, [".", "?.", "function"]) { return .None }
+    let j = i + 1
+    let each = false
+    while j + 1 < ts.len() && token_at(ts, j, ".") {
+        if is_one(ts[j + 1].text, ["each", "for"]) {
+            each = true
+            j += 2
+            if token_at(ts, j, "(") { j = ends[j] + 1 }
+            else if j < ts.len() && ts[j].kind == JTK_STR { j += 1 }
+            else { return .None }
+        } else if is_one(ts[j + 1].text, ["only", "concurrent", "sequential", "serial"]) { j += 2 }
+        else { return .None }
+    }
+    if j + 4 >= ts.len() || !token_at(ts, j, "(") || ts[j + 1].kind != JTK_STR || !token_at(ts, j + 2, ",") { return .None }
+    let callback = j + 3
+    let skip = false
+    if token_at(ts, callback, "{") && token_at(ts, ends[callback] + 1, ",") {
+        for k in callback + 1..ends[callback] { if is_one(ts[k].text, ["skip", "todo", "fails"]) { skip = true } }
+        callback = ends[callback] + 2
+    }
+    .Some((j + 1, callback, ends[j], each, skip))
+}
+
+priv fn weed_js_first_param(ts: [JsTok], callback: u64, limit: u64) -> str {
+    let j = callback
+    if token_at(ts, j, "async") { j += 1 }
+    if token_at(ts, j, "function") { j += 1; if j < limit && ts[j].kind == JTK_IDENT { j += 1 } }
+    if token_at(ts, j, "(") { j += 1 } else if !token_at(ts, j + 1, "=>") { return "" }
+    if j < limit && ts[j].kind == JTK_IDENT { ts[j].text.clone() } else { "" }
+}
+
+priv fn weed_js_cases(f: WeedFile) -> Vec<WeedCase> {
+    let cases: Vec<WeedCase> = []
+    let quiet: u64 = 0
+    for i in 0..f.ts.len() {
+        if f.ts[i].kind != JTK_IDENT { continue }
+        let word = f.ts[i].text
+        let skipped = is_one(word, ["describe", "suite", "context", "test", "it"]) && token_at(f.ts, i + 1, ".") && i + 2 < f.ts.len() &&
+            is_one(f.ts[i + 2].text, ["skip", "todo", "skipIf", "runIf", "fixme"])
+        if skipped || is_one(word, ["xdescribe", "xcontext"]) {
+            let j = i + 1
+            while j < f.ts.len() && !token_at(f.ts, j, "(") && !token_at(f.ts, j, ";") { j += 1 }
+            if token_at(f.ts, j, "(") {
+                let close = f.ends[j]
+                if token_at(f.ts, close + 1, "(") { close = f.ends[close + 1] }
+                quiet = std.num.max(quiet, close)
+            }
+            continue
+        }
+        if i < quiet { continue }
+        let .Some((title, callback, close, each, skip)) = weed_js_call(f.ts, f.ends, i) else { continue }
+        if skip { continue }
+        let .Some((start, end)) = js_body(f.ts, f.ends, callback, close) else { continue }
+        cases.push(WeedCase { symbol: "case#${short_hash(f.ts[title].text)}", title: f.ts[title].text.clone(), at: i, start, end,
+            verdict: if each { "" } else { weed_js_first_param(f.ts, callback, close) }, opaque: !token_at(f.ts, start - 1, "{") })
+    }
+    cases
+}
+
+priv fn weed_blood_cases(f: WeedFile) -> Vec<WeedCase> {
+    let cases: Vec<WeedCase> = []
+    for i in 0..f.ts.len() {
+        if !token_at(f.ts, i, "test") || i + 2 >= f.ts.len() || f.ts[i + 1].kind != JTK_STR || !token_at(f.ts, i + 2, "{") { continue }
+        let line = f.ts[i].line.to_u64()
+        let title = if line <= f.lines.len() { f.lines[line - 1].clone() } else { "" }
+        cases.push(WeedCase { symbol: "test@$line", title: move title, at: i, start: i + 3, end: f.ends[i + 2] })
+    }
+    cases
+}
+
+// Comments do not reach the token stream. Read placeholder notes from source.
+priv fn weed_source_note(f: WeedFile, c: WeedCase, notes: [str]) -> bool {
+    let first = f.ts[c.at].line.to_u64()
+    let last = if c.end < f.ts.len() { f.ts[c.end].line.to_u64() } else { f.lines.len() }
+    for n in std.num.max(1u64, first - 1)..std.num.min(last, f.lines.len()) + 1 {
+        let s = f.lines[n - 1].lower()
+        for note in notes { if s.contains(note) { return true } }
+    }
+    false
+}
+
+// A comment such as "should not raise" states the verdict like a title does.
+priv fn weed_completion_note(f: WeedFile, c: WeedCase) -> bool {
+    if c.end <= c.start { return false }
+    let last = std.num.min(f.ts[c.end - 1].line.to_u64(), f.lines.len())
+    for n in f.ts[c.at].line.to_u64()..last + 1 { if weed_completion_title(f.lines[n - 1]) { return true } }
+    false
+}
+
+priv fn weed_is_stub(f: WeedFile, c: WeedCase) -> bool {
+    for j in c.start..c.end {
+        if f.ts[j].kind != JTK_STR && !is_one(f.ts[j].text, [";", "pass", "..."]) { return false }
+    }
+    true
+}
+
+// A bare call to a function outside this file can hide an assertion.
+priv fn weed_blood_unknown_call(f: WeedFile, c: WeedCase, i: u64) -> bool {
+    let first = i == c.start || is_one(f.ts[i - 1].text, ["{", "}", ";"]) || f.ts[i - 1].line < f.ts[i].line
+    if !first { return false }
+    let (path, next) = weed_chain(f.ts, i, c.end)
+    if !token_at(f.ts, next, "(") || f.defined.contains(weed_last(path)) { return false }
+    let root = path.split(".")[0]
+    if is_one(root, ["std", "dbg"]) { return false }
+    for j in c.start..i { if token_at(f.ts, j, root) && j > 0 && is_one(f.ts[j - 1].text, ["let", "(", ","]) { return false } }
+    true
+}
+
+priv fn weed_zero(f: WeedFile, c: WeedCase) -> bool {
+    if f.hooked || c.opaque || weed_completion_title(c.title) { return false }
+    let nested: u64 = 0
+    for i in c.start..c.end {
+        let t = f.ts[i]
+        if f.lang == WEED_JS && token_at(f.ts, i, "=>") && token_at(f.ts, i + 1, "{") { nested = std.num.max(nested, f.ends[i + 1]) }
+        if t.kind != JTK_IDENT { continue }
+        if f.checkers.contains(t.text) || weed_checks(f.lang, f.ts, i) { return false }
+        if f.lang == WEED_PY && t.text == "def" && py_suite(f.ts, f.ends, i + 2) is .Some((_, b)) { nested = std.num.max(nested, b) }
+        if f.lang == WEED_JS && t.text == "function" {
+            let j = i
+            while j < c.end && !token_at(f.ts, j, "{") { j += 1 }
+            if j < c.end { nested = std.num.max(nested, f.ends[j]) }
+        }
+        if t.text == "return" && i >= nested && i + 1 < c.end && f.ts[i + 1].line == t.line && !is_one(f.ts[i + 1].text, [";", "}", "None"]) { return false }
+        if c.params.contains(t.text) && token_at(f.ts, i + 1, "(") && !(i > 0 && token_at(f.ts, i - 1, ".")) { return false }
+        if !c.verdict.is_empty() && t.text == c.verdict { return false }
+        if weed_foreign_method(f.lang, f.ts, i, f.defined) { return false }
+        if f.lang == WEED_BLOOD && weed_blood_unknown_call(f, c, i) { return false }
+    }
+    if weed_is_stub(f, c) && weed_source_note(f, c, ["todo", "fixme", "tbd", "wip", "placeholder", "not implemented", "skip", "stub", "bypass", "for now"]) { return false }
+    if weed_completion_note(f, c) || f.lang == WEED_PY && weed_source_note(f, c, [">>>"]) { return false }
+    !(f.lang == WEED_JS && weed_source_note(f, c, ["@ts-expect-error", "$$expecttype"]))
+}
+
+// Compare single tokens only. Two equal calls can have different results.
+priv fn weed_same_atom(lang: u8, ts: [JsTok], a: u64, b: u64) -> bool {
+    if b >= ts.len() || ts[a].kind != ts[b].kind || ts[a].text != ts[b].text { return false }
+    if ts[a].kind == JTK_STR { return lang != WEED_BLOOD && !ts[a].text.is_empty() && !ts[a].text.contains(r#"${"#) }
+    ts[a].kind == JTK_IDENT || ts[a].kind == JTK_NUM
+}
+
+priv fn weed_statement_end(lang: u8, ts: [JsTok], i: u64, end: u64) -> bool {
+    if i >= end || is_one(ts[i].text, [";", "}"]) && ts[i].kind == JTK_PUNCT { return true }
+    if lang == WEED_PY { return token_at(ts, i, ",") }
+    lang == WEED_BLOOD && ts[i].kind == JTK_IDENT && ts[i].line > ts[i - 1].line
+}
+
+priv fn weed_closed(lang: u8, ts: [JsTok], k: u64, stop: u64, end: u64) -> bool {
+    k >= stop || stop == end && weed_statement_end(lang, ts, k, stop)
+}
+
+priv fn weed_pair(lang: u8, ts: [JsTok], k: u64) -> bool {
+    token_at(ts, k, "(") && token_at(ts, k + 2, ",") && weed_same_atom(lang, ts, k + 1, k + 3) &&
+        (token_at(ts, k + 4, ")") || token_at(ts, k + 4, ","))
+}
+
+priv fn weed_single(ts: [JsTok], k: u64) -> bool {
+    token_at(ts, k, "(") && (token_at(ts, k + 2, ")") || token_at(ts, k + 2, ","))
+}
+
+// Report whether the assertion at i is constant, and whether it compares a name with itself.
+priv fn weed_tautology(lang: u8, ts: [JsTok], ends: [u64], i: u64, end: u64) -> (bool, bool) {
+    let w = ts[i].text
+    let named = i + 2 < end && ts[i + 2].kind == JTK_IDENT && !is_one(ts[i + 2].text, ["true", "false", "True", "False", "None", "null", "undefined"])
+    if w == "assert" && !(lang == WEED_JS) {
+        let a = i + 1
+        let stop = end
+        if token_at(ts, a, "(") && weed_statement_end(lang, ts, ends[a] + 1, end) { stop = ends[a]; a += 1 }
+        if a >= stop { return (false, false) }
+        // Lowercase `true` is an ordinary name in Python.
+        let yes = if lang == WEED_PY { "True" } else { "true" }
+        let no = if lang == WEED_PY { "False" } else { "false" }
+        if token_at(ts, a, yes) && weed_closed(lang, ts, a + 1, stop, end) { return (true, false) }
+        if lang == WEED_PY && ts[a].kind == JTK_NUM && ts[a].text == "1" && weed_closed(lang, ts, a + 1, stop, end) { return (true, false) }
+        if (token_at(ts, a, "not") || token_at(ts, a, "!")) && a + 1 < stop && token_at(ts, a + 1, no) && weed_closed(lang, ts, a + 2, stop, end) { return (true, false) }
+        let op = token_at(ts, a + 1, "==") || lang == WEED_PY && token_at(ts, a + 1, "is")
+        if op && a + 2 < stop && weed_same_atom(lang, ts, a, a + 2) && weed_closed(lang, ts, a + 3, stop, end) { return (true, ts[a].kind == JTK_IDENT) }
+        return (false, false)
+    }
+    if lang == WEED_BLOOD { return (w == "assert_eq" && weed_pair(lang, ts, i + 1), named) }
+    if lang == WEED_PY {
+        if is_one(w, ["assertEqual", "assertEquals", "assertIs"]) { return (weed_pair(lang, ts, i + 1), named) }
+        let constant = match w { "assertTrue" => "True", "assertFalse" => "False", "assertIsNone" => "None", _ => "" }
+        return (!constant.is_empty() && weed_single(ts, i + 1) && token_at(ts, i + 2, constant), false)
+    }
+    if i > 0 && is_one(ts[i - 1].text, [".", "?."]) { return (false, false) }
+    if w == "assert" {
+        if weed_single(ts, i + 1) { return (token_at(ts, i + 2, "true"), false) }
+        if !token_at(ts, i + 1, ".") || i + 4 >= end { return (false, false) }
+        if ts[i + 2].text == "ok" { return (weed_single(ts, i + 3) && token_at(ts, i + 4, "true"), false) }
+        let same = is_one(ts[i + 2].text, ["equal", "strictEqual", "deepEqual", "deepStrictEqual"]) && weed_pair(lang, ts, i + 3)
+        return (same, same && ts[i + 4].kind == JTK_IDENT && !is_one(ts[i + 4].text, ["true", "false", "null", "undefined"]))
+    }
+    if w != "expect" || !token_at(ts, i + 1, "(") || !token_at(ts, i + 3, ")") || !token_at(ts, i + 4, ".") || i + 5 >= end { return (false, false) }
+    let m = ts[i + 5].text
+    if sequence(ts, i + 5, ["to", ".", "be", ".", "true"]) { return (token_at(ts, i + 2, "true"), false) }
+    let constant = match m { "toBeTruthy" => "true", "toBeFalsy" => "false", "toBeNull" => "null", "toBeUndefined" => "undefined", _ => "" }
+    if !constant.is_empty() { return (token_at(ts, i + 2, constant), false) }
+    (is_one(m, ["toBe", "toEqual", "toStrictEqual"]) && token_at(ts, i + 6, "(") && token_at(ts, i + 8, ")") && weed_same_atom(lang, ts, i + 2, i + 7), named)
+}
+
+// `assert x == x` next to `assert x != y` tests equality itself. Only report a
+// self-comparison when no other assertion looks at the same name.
+priv fn weed_compared_elsewhere(f: WeedFile, c: WeedCase, i: u64) -> bool {
+    let at = i + (if token_at(f.ts, i + 1, "(") { 2u64 } else if token_at(f.ts, i + 1, ".") { 4u64 } else { 1u64 })
+    if at >= c.end { return false }
+    let name = f.ts[at].text
+    for p in c.start..c.end {
+        if p == i || f.ts[p].kind != JTK_IDENT { continue }
+        let lo = f.ts[p].text.lower()
+        if !lo.contains("assert") && lo != "expect" || weed_tautology(f.lang, f.ts, f.ends, p, c.end).0 { continue }
+        let stop = if f.lang == WEED_PY { mock_py_end(f.ts, f.ends, p, c.end) } else { mock_js_end(f.ts, f.ends, p, c.end) }
+        for k in p + 1..stop { if token_at(f.ts, k, name) && !token_at(f.ts, k - 1, ".") { return true } }
+    }
+    false
+}
+
+// `assert True` can mark the good path of a test that fails elsewhere.
+priv fn weed_has_counterpart(f: WeedFile, c: WeedCase) -> bool {
+    for i in c.start..c.end {
+        if is_one(f.ts[i].text, ["fail", "unreachable"]) && f.ts[i].kind == JTK_IDENT { return true }
+        if token_at(f.ts, i, "assert") {
+            let a = if token_at(f.ts, i + 1, "(") { i + 2 } else { i + 1 }
+            if token_at(f.ts, a, "False") || token_at(f.ts, a, "false") { return true }
+        }
+        if sequence(f.ts, i, ["expect", "(", "true", ")", ".", "toBe", "(", "false"]) || sequence(f.ts, i, ["expect", "(", "false", ")", ".", "toBe", "(", "true"]) { return true }
+    }
+    false
+}
+
+// The contracts pack reports the same defect with its own rule. Keep one finding.
+priv fn weed_reported(out: Report, path: str, first: u64, last: u64) -> bool {
+    let safe = redact_text(path)
+    for h in out.findings {
+        if h.rule == "VACUOUS_PRECONDITION_ASSERT" && h.line >= first && h.line <= last && h.path == safe { return true }
+    }
+    false
+}
+
+priv fn weed_emit(cfg: Config, path: str, f: WeedFile, c: WeedCase, line: u64, rule: str, level: str, text: str, mut out: Report) {
+    let raw = if line > 0 && line <= f.lines.len() { f.lines[line - 1].clone() } else { "" }
+    let reason = if !raw.contains("blint-ok:") { "" } else if f.lang == WEED_PY { code_words(raw, false).1.clone() } else { blood_line_reason(BloodLex {}, raw).0.clone() }
+    emit_sym(mut out, cfg, path, line, rule, c.symbol, (level.clone(), "In '${c.symbol}': $text"), "$rule:${c.symbol}", reason)
+}
+
+priv fn weeding_scan(cfg: Config, path: str, text: str, mut out: Report) {
+    if !weeding_path(path) { return }
+    mark_rules(mut out, "tests")
+    if !text.contains("test") && !text.contains("it") { return }
+    let lang = if python_path(path) { WEED_PY } else if path.ends_with(".blood") { WEED_BLOOD } else { WEED_JS }
+    let ts = if lang == WEED_PY { python_tokens(text) } else if lang == WEED_BLOOD { blood_tokens(text, false) } else {
+        let (tokens, _, _, ok) = lex_js(text, 1, MAX_TOKENS)
+        if !ok { return }
+        move tokens
+    }
+    let facts = Facts {}
+    let ends = js_delimiters(ts, mut facts)
+    if !facts.parsed || ts.is_empty() { return }
+    let open_of = Vec.filled<u64>(ts.len(), ts.len())
+    for i in 0..ts.len() { if ends[i] < ts.len() { open_of[ends[i]] = i } }
+    let fns = weed_functions(lang, ts, ends)
+    let defined = Set.new<str>()
+    for item in fns { defined.insert(item.name.clone()) }
+    let checkers = weed_checkers(lang, ts, fns, defined)
+    let hooked = weed_hooked(lang, ts, ends, checkers)
+    hooked = weed_imports(lang, ts, ends, mut checkers) || hooked
+    let f = WeedFile { lang, ts: move ts, ends: move ends, open_of: move open_of, lines: text.lines(), defined: move defined, checkers: move checkers, hooked }
+    let cases = if lang == WEED_PY { weed_python_cases(f) } else if lang == WEED_BLOOD { weed_blood_cases(f) } else { weed_js_cases(f) }
+    for c in cases {
+        let first = f.ts[c.at].line.to_u64()
+        let last = if c.end < f.ts.len() { f.ts[c.end].line.to_u64() } else { f.lines.len() }
+        let reflexive = weed_has_phrase(weed_words(c.title), ["reflexive", "reflexivity", "itself", "identity", "identical", "equality", "equal", "equals", "eq", "nan", "hash", "hashable", "same"])
+        for i in c.start..c.end {
+            if f.ts[i].kind != JTK_IDENT { continue }
+            let (constant, named) = weed_tautology(f.lang, f.ts, f.ends, i, c.end)
+            let line = f.ts[i].line.to_u64()
+            if !constant || named && reflexive || weed_reported(out, path, line, line) { continue }
+            if if named { weed_compared_elsewhere(f, c, i) } else { weed_has_counterpart(f, c) } { continue }
+            weed_emit(cfg, path, f, c, line, WEED_TAUTOLOGY, "HIGH", "Assertion is always true. It cannot catch a regression.", mut out)
+        }
+        if weed_reported(out, path, first, last) { continue }
+        if weed_zero(f, c) {
+            weed_emit(cfg, path, f, c, first, WEED_ZERO, "MEDIUM", "Test runs code but never checks a result.", mut out)
+        } else if f.lang != WEED_BLOOD && !c.opaque && mock_mirror(f, c) {
+            weed_emit(cfg, path, f, c, first, WEED_MIRROR, "MEDIUM", "Assertions only repeat what the test told its own mock.", mut out)
+        }
+    }
+}

@@ -1,6 +1,6 @@
 namespace blint
 
-const PACKS: [str; 10] = ["vue", "ts", "python", "contracts", "docs", "blood", "subprocess", "secrets", "shell-portable", "fail-open"]
+const PACKS: [str; 11] = ["vue", "ts", "python", "tests", "contracts", "docs", "blood", "subprocess", "secrets", "shell-portable", "fail-open"]
 struct Config {
     fence: bsafe.fence.CompiledFence = bsafe.fence.CompiledFence.new(bsafe.fence.FencePolicy {}),
     explicitReview: bool = false, reviewAll: bool = false,

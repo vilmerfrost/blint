@@ -1,0 +1,115 @@
+namespace blint
+
+// Resolve clock imports by scope. A name that is also assigned, passed or
+// defined in that scope can hold an injected clock, so it has no fixed origin.
+priv struct PyClocks { names: Map<str, str> = Map.new<str, str>(), bound: Set<str> = Set.new<str>() }
+
+priv fn py_clock_import(module: str, name: str) -> str {
+    if module == "time" && is_one(name, ["time", "monotonic", "perf_counter"]) { return "time.$name" }
+    if module == "datetime" && is_one(name, ["datetime", "date"]) { return name.clone() }
+    ""
+}
+
+priv fn py_bind_targets(d: [u8], t: Ast, id: u32, scope: u64, mut out: PyClocks) {
+    let n = t.nodes[id.to_u64()]
+    if n.kind == N_NAME { out.bound.insert("$scope:${lossy(text_of(d, n))}"); return }
+    if n.kind != N_TUPLE && n.kind != N_LIST && n.kind != N_STARRED { return }
+    let child = n.first
+    while child != NIL {
+        py_bind_targets(d, t, child, scope, mut out)
+        child = t.nodes[child.to_u64()].next
+    }
+}
+
+priv fn py_clocks(d: [u8], py: Python, scopes: [u64]) -> PyClocks {
+    let out = PyClocks {}
+    for id in py.order {
+        let n = py.t.nodes[id.to_u64()]
+        let scope = scopes[id.to_u64()]
+        if n.role == R_TARGET { py_bind_targets(d, py.t, id, scope, mut out) }
+        if n.kind == N_NAMED && n.first != NIL { py_bind_targets(d, py.t, n.first, scope, mut out) }
+        if n.kind == N_PARAM || n.kind == N_BLOCK && n.op == B_HANDLER ||
+           n.kind == N_STMT && (n.op == S_DEF || n.op == S_ASYNCDEF || n.op == S_CLASS) {
+            out.bound.insert("$scope:${lossy(text_of(d, n))}")
+        }
+        if n.kind != N_IMPORT && n.kind != N_IMPORTFROM { continue }
+        let module = if n.kind == N_IMPORTFROM && n.op == 0 { lossy(text_of(d, n)) } else { "" }
+        let child = n.first
+        while child != NIL {
+            let a = py.t.nodes[child.to_u64()]
+            let name = lossy(text_of(d, a))
+            let local = if a.xb > a.xa { lossy(d[a.xa.to_u64()..a.xb.to_u64()]) } else { name.clone() }
+            let origin = if n.kind == N_IMPORTFROM { py_clock_import(module, name) }
+                else if name == "time" || name == "datetime" { "module:$name" } else { "" }
+            let key = "$scope:$local"
+            // A different later import makes the name ambiguous.
+            if origin.is_empty() || (out.names.get(key) ?? origin.clone()) != origin { out.bound.insert(move key) }
+            else { out.names.insert(move key, move origin) }
+            child = a.next
+        }
+    }
+    out
+}
+
+priv fn py_clock_origin(c: PyClocks, name: str, scope: u64, parents: [u64], defs: [bool]) -> str {
+    let s = scope
+    for _ in 0..64 {
+        // A class body is not an enclosing scope of its methods.
+        if s == scope || s == 0 || defs[s] {
+            let key = "$s:$name"
+            if c.bound.contains(key) { return "" }
+            if c.names.get_view(key) is .Some(origin) { return origin.to_owned() }
+        }
+        if s == 0 { return "" }
+        s = parents[s]
+    }
+    ""
+}
+
+// Return ("time", "monotonic") for every spelling of the same clock call.
+priv fn py_clock_call(d: [u8], t: Ast, call_id: u32, c: PyClocks, scope: u64, parents: [u64], defs: [bool]) -> (str, str) {
+    if call_id == NIL { return ("", "") }
+    let call = t.nodes[call_id.to_u64()]
+    if call.kind != N_CALL || call.first == NIL { return ("", "") }
+    let func = t.nodes[call.first.to_u64()]
+    if func.kind == N_NAME {
+        let origin = py_clock_origin(c, lossy(text_of(d, func)), scope, parents, defs)
+        return if origin.starts_with("time.") { ("time", origin[5..origin.len()].clone()) } else { ("", "") }
+    }
+    if func.kind != N_ATTR || func.first == NIL { return ("", "") }
+    let attr = lossy(text_of(d, func))
+    let owner = t.nodes[func.first.to_u64()]
+    if owner.kind != N_NAME && owner.kind != N_ATTR { return ("", move attr) }
+    let name = lossy(text_of(d, owner))
+    if owner.kind == N_NAME {
+        let origin = py_clock_origin(c, name, scope, parents, defs)
+        if origin == "module:time" { name = "time" }
+        else if origin == "datetime" || origin == "date" { name = move origin }
+    }
+    (move name, move attr)
+}
+
+test "Python clock aliases follow import scope" {
+    let cases: Vec<(str, bool)> = [
+        ("from time import time as now\ndef stale(at):\n    return now() > at\n", true),
+        ("from time import monotonic\ndef stale(at):\n    return monotonic() > at\n", true),
+        ("import time as t\ndef stale(at):\n    return t.time() > at\n", true),
+        ("from datetime import datetime as dt\ndef stale(at):\n    return dt.now() > at\n", true),
+        ("import datetime as d\ndef stale(at):\n    return d.datetime.now() > at\n", true),
+        ("def stale(at):\n    from time import time as now\n    return now() > at\n", true),
+        ("import time\ndef stale(at):\n    return time.time() > at\n", true),
+        ("from app.clock import now\ndef stale(at):\n    return now() > at\n", false),
+        ("from .time import time as now\ndef stale(at):\n    return now() > at\n", false),
+        ("from time import time as now\ndef stale(at, now=now):\n    return now() > at\n", false),
+        ("from time import time as now\ndef stale(at, read):\n    now = read\n    return now() > at\n", false),
+        ("from time import time as tick\ndef tick():\n    return 1\ndef stale(at):\n    return tick() > at\n", false),
+        ("def other():\n    from time import time as now\ndef stale(at):\n    return now() > at\n", false),
+        ("from time import monotonic as m\ndef work():\n    start = m()\n    run()\n    return m() - start\n", false),
+        ("from time import sleep as now\ndef stale():\n    now(1)\n", false),
+    ]
+    for (src, expected) in cases {
+        let r = Report {}
+        check_source(Config { packs: ["python"] }, "app/service.py", src, mut r)
+        assert contains_rule(r, "PY_DIRECT_CLOCK") == expected
+    }
+}

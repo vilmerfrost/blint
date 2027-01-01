@@ -1,0 +1,264 @@
+namespace blint
+
+priv fn weed_hits(path: str, src: str) -> Report {
+    let r = Report {}
+    check_source(Config { packs: ["tests"] }, path, src, mut r)
+    r
+}
+
+// Return the first case whose findings differ from the one expected rule.
+priv fn weed_mismatch(rule: str, cases: [(str, str)]) -> str {
+    for (path, src) in cases {
+        let r = weed_hits(path, src)
+        let ok = if rule.is_empty() { r.findings.is_empty() } else { r.findings.len() == 1 && r.findings[0].rule == rule && !r.findings[0].symbol.is_empty() }
+        if !ok { return "$path: $src => ${render(r, "text")}" }
+    }
+    ""
+}
+
+test "zero-assertion finds tests without a check" {
+    let bad: Vec<(str, str)> = [
+        ("test_a.py", "def test_total():\n    total([1, 2])\n"),
+        ("a_test.py", "async def test_total():\n    expected = 3\n    result = await total([1, 2])\n    print(result)\n"),
+        ("test_a.py", "class TestTotal:\n    def test_total(self):\n        self.cart.add(1)\n"),
+        ("test_a.py", "class Cart(unittest.TestCase):\n    def testTotal(self):\n        self.cart.add(1)\n"),
+        ("test_a.py", "def test_empty():\n    pass\n"),
+        ("test_a.py", "@pytest.mark.parametrize('n', [1, 2])\ndef test_total(n):\n    total(n)\n"),
+        ("test_a.py", "def test_tls_off():\n    requests.get('http://x', verify=False)\n"),
+        ("a.test.ts", "it('adds', () => { const r = add(1, 2); });"),
+        ("a.spec.js", "test('adds', async () => { await add(1, 2); });"),
+        ("a.test.js", "it.each([[1, 2]])('adds', (a, b) => { add(a, b); });"),
+        ("a.test.js", "it.only('adds', () => { items.map((x) => { return x + 1; }); });"),
+        ("a.test.js", "it('later', () => {});"),
+        ("a.blood", "fn add(a: u64, b: u64) -> u64 { a + b }\ntest \"adds\" {\n    let total = add(1, 2)\n    let _ = total\n}\n"),
+        ("a.blood", "test \"empty\" {}\n"),
+    ]
+    let miss = weed_mismatch(WEED_ZERO, bad)
+    assert miss == ""
+}
+
+test "zero-assertion stays quiet when a verdict is possible" {
+    let good: Vec<(str, str)> = [
+        ("test_a.py", "def test_total():\n    assert total([1, 2]) == 3\n"),
+        ("test_a.py", "def test_bad():\n    with pytest.raises(ValueError):\n        total(None)\n"),
+        ("test_a.py", "class T(unittest.TestCase):\n    def test_bad(self):\n        self.assertRaises(ValueError, total, None)\n"),
+        ("test_a.py", "def test_total():\n    assert_total(3)\ndef test_b():\n    helpers.check_total(3)\ndef test_c():\n    verify_total(3)\ndef test_d():\n    expect_total(3)\n"),
+        ("test_a.py", "def run_case(n):\n    assert total(n)\ndef test_total():\n    run_case(1)\n"),
+        ("test_a.py", "def inner(n):\n    assert n\ndef outer(n):\n    inner(n)\ndef test_total():\n    outer(1)\n"),
+        ("test_a.py", "from tests.helpers import run_case\ndef test_total():\n    run_case(1)\n"),
+        ("test_a.py", "@pytest.mark.skip(reason='later')\ndef test_a():\n    total(1)\n@pytest.mark.xfail\ndef test_b():\n    total(1)\n"),
+        ("test_a.py", "@pytest.mark.skip\nclass TestA:\n    def test_a(self):\n        total(1)\n"),
+        ("test_a.py", "pytestmark = pytest.mark.skip('later')\ndef test_a():\n    total(1)\n"),
+        ("test_a.py", "def test_a():\n    # TODO: needs the new API\n    pass\n"),
+        ("test_a.py", "def test_a():\n    if total(1) != 1:\n        pytest.fail('bad')\n"),
+        ("test_a.py", "def test_a():\n    if total(1) != 1:\n        raise AssertionError\n"),
+        ("test_a.py", "def test_total_does_not_raise():\n    total(1)\n"),
+        ("test_a.py", "def test_speed(benchmark):\n    benchmark(total, 1)\n"),
+        ("test_a.py", "@pytest.fixture\ndef test_client():\n    client = make()\n    client.start()\n"),
+        ("test_a.py", "class FakeClient:\n    def test_connection(self):\n        self.calls.append(1)\n"),
+        ("test_a.py", "@check_figures\ndef test_plot(fig):\n    fig.plot(1)\n@compare_images()\ndef test_image():\n    draw()\n"),
+        ("test_a.py", "class TestA(BaseCase):\n    def test_a(self):\n        self.run_case(1)\n"),
+        ("test_a.py", "class TestA(unittest.TestCase):\n    def tearDown(self):\n        self.assertEqual(self.open, 0)\n    def test_a(self):\n        total(1)\n"),
+        ("test_a.py", "def test_a():\n    subprocess.run(['x'], check=True, timeout=5)\n"),
+        ("test_a.py", "def test_a():  # blint-ok: import smoke check only\n    total(1)\n"),
+        ("app.py", "def test_total():\n    total(1)\n"),
+        ("test_a.py", "def test_total():\n    xp_assert_close(total(1), 1)\n"),
+        ("test_a.py", "class TestA(unittest.TestCase):\n    def test_a(self):\n        eq = self.ndiffAssertEqual\n        eq(total(1), 1)\n"),
+        ("test_a.py", "class TestA(Base):\n    def upgrade(self, op):\n        self.convert(op)\n    def test_a(self):\n        self.upgrade('Abs')\n"),
+        ("test_a.py", "class TestA(unittest.TestCase):\n    decisions = prior.decisions\n    def test_a(self):\n        self.decisions([1])\n"),
+        ("test_a.py", "def test_a():\n    \"\"\"Add.\n\n    >>> total(1)\n    1\n    \"\"\"\n"),
+        ("test_a.py", "def test_a():\n    warnings.simplefilter('error')\n    total(1)\n"),
+        ("test_a.py", "def test_a():\n    # This should not raise an error.\n    total(1)\n"),
+        ("test_a.py", "def test_kernel(r, a):\n    r[0] = a\nkernel = jit(test_kernel)\n"),
+        ("a.test.ts", "it('checks the producer', () => { execFileSync('python3', ['check.py']); });"),
+        ("a.test.ts", "it('adds', () => { expect(add(1, 2)).toBe(3); });"),
+        ("a.test.ts", "it('adds', () => { add(1, 2); assert.equal(seen, 3); });"),
+        ("a.test.ts", "it('adds', () => { if (add(1, 2) !== 3) throw new Error('bad'); });"),
+        ("a.test.ts", "it('calls back', (done) => { add(1, 2, () => done()); });"),
+        ("a.test.ts", "test('adds', (t) => { t.is(add(1, 2), 3); });"),
+        ("a.test.ts", "it('loads', () => { return load(); });\nit('loads', () => load());"),
+        ("a.test.ts", "it('shows', async () => { render(App); await screen.findByText('Hi'); });"),
+        ("a.test.ts", "it('serves', async () => { await request(app).get('/').expect(200); });"),
+        ("a.test.ts", "function runCase(n) { expect(n).toBe(1); }\nit('runs', () => { runCase(1); });"),
+        ("a.test.ts", "import { runCase } from './test-helpers';\nit('runs', () => { runCase(1); });"),
+        ("a.test.ts", "it.skip('adds', () => { add(1, 2); });\nit.todo('later');\ndescribe.skip('x', () => { it('adds', () => { add(1, 2); }); });"),
+        ("a.test.ts", "it('adds', { skip: true }, () => { add(1, 2); });"),
+        ("a.test.ts", "it('later', () => {\n  // TODO: needs the new API\n});"),
+        ("a.test.ts", "it('renders without crashing', () => { render(App); });"),
+        ("a.test.ts", "it('types', () => {\n  // @ts-expect-error: must be a number\n  add('1');\n});"),
+        ("a.test.ts", "afterEach(() => { expect(errors).toEqual([]); });\nit('adds', () => { add(1, 2); });"),
+        ("a.ts", "it('adds', () => { add(1, 2); });"),
+        ("a.blood", "test \"adds\" { assert add(1, 2) == 3 }\n"),
+        ("a.blood", "fn same(a: u64) { assert a == 3 }\ntest \"adds\" { same(add(1, 2)) }\n"),
+        ("a.blood", "test \"elsewhere\" { run_case(1) }\n"),
+        ("a.blood", "test \"refuses\" { let .Err(_) = try add(1, 2) else { unreachable() } }\n"),
+        ("a.blood", "test \"refuses\" { if try_add() is .Ok(_) { fail Bad {} } }\n"),
+    ]
+    let miss = weed_mismatch("", good)
+    assert miss == ""
+}
+
+test "tautological-assert finds assertions that are always true" {
+    let bad: Vec<(str, str)> = [
+        ("test_a.py", "def test_a():\n    run()\n    assert True\n"),
+        ("test_a.py", "def test_a():\n    run()\n    assert 1 == 1, 'ok'\n"),
+        ("test_a.py", "def test_a():\n    x = run()\n    assert (x == x)\n"),
+        ("test_a.py", "def test_a():\n    x = run()\n    assert x is x\n"),
+        ("test_a.py", "def test_a():\n    assert not False\n"),
+        ("test_a.py", "class TestA(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(True)\n"),
+        ("test_a.py", "class TestA(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(x, x)\n"),
+        ("a.test.ts", "it('a', () => { run(); expect(true).toBe(true); });"),
+        ("a.test.ts", "it('a', () => { const x = run(); expect(x).toBe(x); });"),
+        ("a.test.ts", "it('a', () => { const x = run(); expect(x).toStrictEqual(x); });"),
+        ("a.test.ts", "it('a', () => { expect('a').toEqual('a'); });"),
+        ("a.test.ts", "it('a', () => { expect(true).toBeTruthy(); });"),
+        ("a.test.ts", "it('a', () => { assert.ok(true); });"),
+        ("a.test.ts", "it('a', () => { assert.strictEqual(1, 1); });"),
+        ("a.blood", "test \"a\" { assert true }\n"),
+        ("a.blood", "test \"a\" {\n    let x = run()\n    assert x == x\n    let _ = x\n}\n"),
+        ("a.blood", "test \"a\" { assert 1 == 1 }\n"),
+    ]
+    let miss = weed_mismatch(WEED_TAUTOLOGY, bad)
+    assert miss == ""
+}
+
+test "tautological-assert accepts assertions that can fail" {
+    let good: Vec<(str, str)> = [
+        ("test_a.py", "def test_a():\n    assert x == y\n    assert x == x.copy()\n    assert x == x[0]\n    assert x == x + y\n    assert True == ready()\n"),
+        ("test_a.py", "def test_a():\n    assert cache(1) is cache(1)\n    assert a.b == a.b\n    assert x != x\n    assert b'x' == f'{y}'\n"),
+        ("test_a.py", "def test_a():\n    if ready():\n        assert False, 'not ready'\n"),
+        ("test_a.py", "def test_equality_is_reflexive():\n    x = Point(1)\n    assert x == x\n"),
+        ("test_a.py", "def test_a():\n    text = 'assert True'\n    assert run(text)\n"),
+        ("test_a.py", "def test_expr():\n    assert x == x\n    assert x != y\n"),
+        ("test_a.py", "def test_expr(self):\n    self.assertEqual(x, x)\n    self.assertNotEqual(x, y)\n"),
+        ("test_a.py", "def test_symbols():\n    assert true\n    assert not false\n"),
+        ("test_a.py", "def test_refuses():\n    try:\n        run()\n        assert False\n    except ValueError:\n        assert True\n"),
+        ("a.test.ts", "it('a', () => { expect(x).toBe(y); expect(x).not.toBe(x); expect(get()).toBe(get()); expect(a.b).toBe(a.b); });"),
+        ("a.test.ts", "it('a', () => { expect(ready).toBe(true); expect(true).toBe(ready); });"),
+        ("a.test.ts", "it('a', () => { assert(ready); assert.equal(x, y); });"),
+        ("a.test.ts", "it('keeps identity', () => { expect(x).toBe(x); });"),
+        ("a.blood", "test \"a\" {\n    assert x == y\n    assert x == x.len()\n    assert x == x + y\n    assert true == ready()\n    assert !ready()\n}\n"),
+        ("a.blood", "test \"a\" { if ready() { assert false } }\n"),
+        ("a.blood", "test \"a\" {\n    let text = \"assert true\"\n    assert run(text)\n}\n"),
+    ]
+    let miss = weed_mismatch("", good)
+    assert miss == ""
+}
+
+test "mock-mirror finds tests that only check their own mock" {
+    let bad: Vec<(str, str)> = [
+        ("test_a.py", "def test_user():\n    api = MagicMock()\n    api.get.return_value = 7\n    assert api.get(1) == 7\n"),
+        ("test_a.py", "def test_user():\n    expected = {'id': 1}\n    api = mock.Mock(return_value=expected)\n    result = api(1)\n    assert result == expected\n    api.assert_called_once_with(1)\n"),
+        ("test_a.py", "def test_user():\n    api = MagicMock()\n    api.save(1)\n    api.save.assert_called_once_with(1)\n"),
+        ("test_a.py", "@patch('app.fetch')\ndef test_user(fetch):\n    fetch.return_value = 7\n    load_user(1)\n    fetch.assert_called_once()\n"),
+        ("test_a.py", "def test_user():\n    with patch('app.fetch', return_value=7) as fetch:\n        load_user(1)\n    assert fetch.called\n"),
+        ("test_a.py", "def test_user():\n    with mock.patch('app.fetch', return_value=7):\n        assert app.fetch() == 7\n"),
+        ("test_a.py", "class TestA(unittest.TestCase):\n    def test_user(self):\n        api = MagicMock(return_value=7)\n        self.assertEqual(api(), 7)\n"),
+        ("a.test.ts", "it('loads', async () => { const get = vi.fn().mockResolvedValue({ id: 1 }); const r = await get(1); expect(r).toEqual({ id: 1 }); });"),
+        ("a.test.ts", "it('loads', () => {\n  const api = { get: jest.fn().mockReturnValue(7) }\n  const r = api.get(1)\n  expect(r).toBe(7)\n  expect(api.get).toHaveBeenCalledWith(1)\n});"),
+        ("a.test.ts", "it('loads', () => { const get = vi.fn().mockReturnValue(7); loadUser(get); expect(get).toHaveBeenCalled(); });"),
+        ("a.test.ts", "it('loads', () => { api.get.mockReturnValue(7); loadUser(1); expect(api.get).toHaveBeenCalledTimes(1); });"),
+    ]
+    let miss = weed_mismatch(WEED_MIRROR, bad)
+    assert miss == ""
+}
+
+test "mock-mirror accepts tests that check real behavior" {
+    let good: Vec<(str, str)> = [
+        ("test_a.py", "def test_user():\n    api = MagicMock()\n    api.get.return_value = 7\n    assert UserService(api).age(1) == 7\n"),
+        ("test_a.py", "def test_user():\n    api = MagicMock()\n    api.get.return_value = 7\n    svc = UserService(api)\n    svc.load(1)\n    assert svc.age == 7\n    api.get.assert_called_once()\n"),
+        ("test_a.py", "def test_sends():\n    api = MagicMock()\n    notify(api, 'hi')\n    api.send.assert_called_once_with('hi')\n"),
+        ("test_a.py", "def test_disabled():\n    api = MagicMock()\n    notify(api, None)\n    api.send.assert_not_called()\n"),
+        ("test_a.py", "def test_status():\n    job = MagicMock()\n    finish(job)\n    assert job.status == 'done'\n"),
+        ("test_a.py", "def test_caches():\n    load = MagicMock(return_value=7)\n    get(load)\n    load.assert_called_once()\n"),
+        ("test_a.py", "def test_loads():\n    load = MagicMock(return_value=7)\n    get(load)\n    get(load)\n    load.assert_called_once()\n"),
+        ("test_a.py", "def test_breakpoint():\n    with patch('pdb.set_trace') as trace:\n        breakpoint()\n    trace.assert_called_once()\n"),
+        ("test_a.py", "def test_accepts():\n    backlog = 100\n    sock = Mock()\n    sock.accept.return_value = (1, 2)\n    accept(sock, backlog)\n    assert sock.accept.call_count == backlog\n"),
+        ("test_a.py", "def test_click():\n    on_click = MagicMock(return_value=1)\n    button(on_click).click()\n    on_click.assert_called_once()\n"),
+        ("test_a.py", "def test_recovers():\n    api = MagicMock(side_effect=[OSError, 7])\n    get(api)\n    assert api.call_count == 2\n"),
+        ("test_a.py", "def test_error():\n    api = MagicMock(side_effect=OSError)\n    with pytest.raises(AppError):\n        get(api)\n    api.assert_called_once()\n"),
+        ("test_a.py", "def test_log(caplog):\n    api = MagicMock()\n    notify(api)\n    assert 'sent' in caplog.text\n    api.send.assert_called_once()\n"),
+        ("test_a.py", "def test_stub_helper():\n    api = MagicMock()\n    stub_response(api, 7)\n    assert api.get() == 7\n"),
+        ("a.test.ts", "it('loads', async () => { const get = vi.fn().mockResolvedValue({ id: 1 }); const r = await loadUser(get); expect(r.id).toBe(1); expect(get).toHaveBeenCalledTimes(1); });"),
+        ("a.test.ts", "it('clicks', () => { const onClick = vi.fn(); click(render(Button, { onClick })); expect(onClick).toHaveBeenCalled(); });"),
+        ("a.test.ts", "it('sends', () => { const send = vi.fn().mockReturnValue(1); notify(send, 'hi'); expect(send).toHaveBeenCalledWith('hi'); });"),
+        ("a.test.ts", "it('stays quiet', () => { const send = vi.fn().mockReturnValue(1); notify(send, null); expect(send).not.toHaveBeenCalled(); });"),
+        ("a.test.ts", "it('loads', () => { const get = vi.fn().mockReturnValue(1); load(get); expect(get).toHaveBeenCalledTimes(3); });"),
+        ("a.test.ts", "it('wraps', () => { const f = vi.fn(add); expect(f(1, 2)).toBe(3); });"),
+        ("a.test.ts", "it('loads', async () => { api.get.mockResolvedValue(7); render(App); expect(await screen.findByText('7')).toBeTruthy(); expect(api.get).toHaveBeenCalled(); });"),
+        ("a.blood", "test \"layer\" { provide { std.sys.MemFs } { save(1)? assert load()? == 1 } }\n"),
+    ]
+    let miss = weed_mismatch("", good)
+    assert miss == ""
+}
+
+test "weeding skips lines that the contracts pack already reports" {
+    let src = "def test_a():\n    run()\n    assert True\n"
+    let r = Report {}
+    check_source(Config { packs: ["contracts", "tests"] }, "test_a.py", src, mut r)
+    assert r.findings.len() == 1 && r.findings[0].rule == "VACUOUS_PRECONDITION_ASSERT"
+}
+
+test "weeding accepts a reason on the reported line" {
+    let src = "def test_a():  # blint-ok: import smoke check only\n    run()\n"
+    let r = weed_hits("test_a.py", src)
+    assert r.findings.is_empty() && r.suppressed.len() == 1
+}
+
+// Torture #58: the CLI must report each planted test and no behavioral test.
+priv fn weeding_case() -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, NoAnswer }
+{
+    let tmp = std.r#test.TempDir.with_prefix("blint-weeding")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    bsafe.fixture.write_fixture_tree(root, [
+        ("tests/test_real.py", "def test_total():\n    assert total([1, 2]) == 3\n\ndef test_user():\n    api = MagicMock()\n    api.get.return_value = 7\n    assert UserService(api).age(1) == 7\n    api.get.assert_called_once_with(1)\n"),
+        ("web/real.test.ts", "it('adds', () => { expect(add(1, 2)).toBe(3); });\nit('loads', async () => { const get = vi.fn().mockResolvedValue(7); expect(await load(get)).toBe(7); });\n"),
+        ("src/real.blood", "test \"adds\" { assert add(1, 2) == 3 }\n"),
+    ])?
+    let args: Vec<str> = ["check", "--repo", root.clone(), "--pack", "tests", "--json"]
+    provide { std.sys.Stdio.Capture } {
+        if run(args)? != 0 { return false }
+        let .Ok(p) = try std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text() ?? "") else { return false }
+        if p.active_total != 0 || p.coverage.scanned != 3 { return false }
+        for id in rules_for("tests") { if !p.rule_coverage.contains(id) { return false } }
+    }
+    bsafe.fixture.write_fixture_tree(root, [
+        ("tests/test_weak.py", "def test_zero():\n    total([1, 2])\n\ndef test_constant():\n    total([1, 2])\n    assert True\n\ndef test_mirror():\n    api = MagicMock()\n    api.get.return_value = 7\n    assert api.get(1) == 7\n"),
+        ("web/weak.test.ts", "it('zero', () => { add(1, 2); });\nit('constant', () => { expect(true).toBe(true); });\nit('mirror', () => { const get = vi.fn().mockReturnValue(7); expect(get()).toBe(7); });\n"),
+        ("src/weak.blood", "test \"zero\" { let _ = 1 + 2 }\ntest \"constant\" { assert true }\n"),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        if run(args)? != 1 { return false }
+        let .Ok(p) = try std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text() ?? "") else { return false }
+        if p.active_total != 8 || p.findings.len() != 8 { return false }
+        let expected: Vec<(str, u64, str)> = [
+            ("src/weak.blood", 1, WEED_ZERO.clone()), ("src/weak.blood", 2, WEED_TAUTOLOGY.clone()),
+            ("tests/test_weak.py", 1, WEED_ZERO.clone()), ("tests/test_weak.py", 6, WEED_TAUTOLOGY.clone()), ("tests/test_weak.py", 8, WEED_MIRROR.clone()),
+            ("web/weak.test.ts", 1, WEED_ZERO.clone()), ("web/weak.test.ts", 2, WEED_TAUTOLOGY.clone()), ("web/weak.test.ts", 3, WEED_MIRROR.clone()),
+        ]
+        for (path, line, rule) in expected {
+            let found = false
+            for h in p.findings { if h.path == path && h.line == line && h.rule == rule { found = true } }
+            if !found { return false }
+        }
+    }
+    for id in rules_for("tests") {
+        provide { std.sys.Stdio.Capture } {
+            if run(["explain", id.clone()])? != 0 { return false }
+            if !(std.sys.Stdio.Capture.stdout_text() ?? "").contains("$id  [pack: tests") { return false }
+        }
+    }
+    // A review reports only the new weak test, not one that was already there.
+    let _ = git(root, ["init", "-q", "-b", "main"])?
+    let _ = commit_fixture(root)?
+    std.sys.Fs.write_atomic(tmp.join("src/weak.blood")?, "test \"zero\" { let _ = 1 + 2 }\ntest \"constant\" { assert true }\ntest \"more\" { assert 1 == 1 }\n")?
+    let r = review(Options { repo: root.clone(), base: "HEAD", packName: "tests" })?
+    r.findings.len() == 1 && r.findings[0].rule == WEED_TAUTOLOGY && r.findings[0].line == 3
+}
+
+test "the tests pack separates planted tests from behavioral tests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { assert weeding_case()? }
+}

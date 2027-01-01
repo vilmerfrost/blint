@@ -1,0 +1,63 @@
+namespace blint
+
+// The fixer cannot read a package from node_modules. Any such module can patch
+// the global console when it loads. Only known packages and Node built-ins pass.
+priv fn ts_spec_may_patch_console(raw: str) -> bool {
+    let spec = raw.trim()
+    if spec.is_empty() || spec.starts_with("#") { return true }
+    if ts_is_relative_spec(spec) || spec.starts_with("/") { return false }
+    let clean = ts_strip_spec_query_hash(spec)
+    for suffix in [".css", ".scss", ".sass", ".less", ".json", ".svg", ".png"] { if clean.ends_with(suffix) { return false } }
+    if clean.starts_with("node:") { return is_one(clean, ["node:console", "node:vm", "node:module", "node:inspector"]) }
+    let root = clean.split("/")[0]
+    !is_one(root, [
+        "assert", "buffer", "child_process", "crypto", "events", "fs", "http", "https", "net", "os", "path", "process",
+        "querystring", "readline", "stream", "timers", "tls", "url", "util", "worker_threads", "zlib",
+        "vue", "vue-router", "pinia", "react", "react-dom", "react-router", "react-router-dom", "preact", "svelte", "solid-js",
+    ])
+}
+
+priv fn ts_imports_may_patch_console(ts: [JsTok]) -> bool {
+    for i in 0..ts.len() {
+        if ts[i].kind != JTK_IDENT || i > 0 && tok_non_str_one(ts[i - 1], [".", "?."]) { continue }
+        let w = ts[i].text
+        if is_one(w, ["import", "require"]) && i + 2 < ts.len() && tok_punct(ts[i + 1], "(") {
+            if ts[i + 2].kind == JTK_STR && ts_spec_may_patch_console(ts[i + 2].text) { return true }
+            continue
+        }
+        if w == "import" && i + 1 < ts.len() && ts[i + 1].kind == JTK_STR {
+            if ts_spec_may_patch_console(ts[i + 1].text) { return true }
+            continue
+        }
+        if w != "import" && w != "export" || i + 1 >= ts.len() || tok_non_str_one(ts[i + 1], [".", ":", "=", ",", ")", "]", "}"]) { continue }
+        // Only `export {...} from` and `export * from` load another module.
+        if w == "export" && !tok_non_str_one(ts[i + 1], ["{", "*"]) { continue }
+        let from = ts_find_import_from(ts, i + 1)
+        if from + 1 >= ts.len() || ts[from + 1].kind != JTK_STR { continue }
+        if w == "import" && ts_is_import_type_modifier(ts, i + 1, from) { continue }
+        if ts_spec_may_patch_console(ts[from + 1].text) { return true }
+    }
+    false
+}
+
+test "autofix keeps console calls when an unresolved module can patch console" {
+    let tail = "export function run() {\n  console.log('temp')\n  console.debug('temp')\n  return 1\n}\n"
+    let cfg = Config { packs: ["ts"] }
+    for head in [
+        "import nodeConsole from 'node:console'\nnodeConsole.log = () => {}\n", "import { log } from 'console'\nlog('x')\n",
+        "const c = require('node:console')\nc.log = () => {}\n", "import { install } from '#setup'\ninstall()\n",
+        "export * from '#setup'\n", "import { patch } from 'patch-console'\npatch()\n", "import { boot } from '@/boot'\nboot()\n",
+        "const setup = await import('#setup')\nsetup.run()\n", "export { boot } from '@acme/setup'\n",
+    ] {
+        let src = "$head$tail"
+        assert fix_ts(cfg, "src/run.ts", src) == src
+    }
+    for head in [
+        "", "import { ref } from 'vue'\nref(1)\n", "import { useState } from 'react'\nuseState(1)\n",
+        "import { readFile } from 'node:fs/promises'\nreadFile('x')\n", "import type { Console } from 'node:console'\nexport type C = Console\n",
+        "const note = \"import x from '#setup'\"\nexport const n = note\n", "import { keep } from './mod'\nkeep()\n",
+    ] {
+        let fixed = fix_ts(cfg, "src/run.ts", "$head$tail")
+        assert !fixed.contains("console.log(") && !fixed.contains("console.debug(")
+    }
+}

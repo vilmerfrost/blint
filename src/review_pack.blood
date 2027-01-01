@@ -13,7 +13,7 @@ priv fn added_lines(df: DiffFile) -> Set<u64> {
 }
 
 priv fn hygiene_new_only(rule: str) -> bool {
-    rule.starts_with("VUE_") || rule.starts_with("TS_") || rule.starts_with("PY_")
+    rule.starts_with("VUE_") || rule.starts_with("TS_") || rule.starts_with("PY_") || rule.starts_with("tests/")
 }
 
 // Apply the same lexical checks to both images. Credentials on added
@@ -47,6 +47,7 @@ priv fn pack_image(root: str, cfg: Config, facts: DocFacts, path: str, src: str)
         python_pack_scan(py_cfg, path, src, mut r)
     }
     if enabled(cfg, "contracts") && contract_path(path) { contract_scan(cfg, path, src, mut r) }
+    if enabled(cfg, "tests") { weeding_scan(cfg, path, src, mut r) }
     if cfg.explicitReview || cfg.reviewAll {
         let packs: Vec<str> = []
         if python_path(path) && enabled(cfg, "subprocess") { packs.push("subprocess"); mark_rules(mut r, "subprocess") }
@@ -146,7 +147,7 @@ priv fn review_pack(opt: Options, cfg: Config, facts: DocFacts, df: DiffFile, pa
         js_path(path) && enabled(cfg, "ts") ||
         python_path(path) && enabled(cfg, "python")
     if !(markdown(path) && enabled(cfg, "docs") || path.ends_with(".blood") && enabled(cfg, "blood") ||
-         contract_path(path) && enabled(cfg, "contracts") || polyglot || (cfg.explicitReview || cfg.reviewAll) && portable) { return }
+         contract_path(path) && enabled(cfg, "contracts") || weeding_path(path) && enabled(cfg, "tests") || polyglot || (cfg.explicitReview || cfg.reviewAll) && portable) { return }
     let (src, raw_disk) = if full is .Some(text) { (text.clone(), false) } else { (pinned(opt.repo, path, MAX_SOURCE_BYTES) ?? "", true) }
     if resolve_disk_before_after(src, df, raw_disk && !opt.diff.is_empty()) is .Some((before, after, _)) {
         classify_pack(pack_image(opt.repo, cfg, facts, path, before), pack_image(opt.repo, cfg, facts, path, after),

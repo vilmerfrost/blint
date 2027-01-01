@@ -4,6 +4,7 @@ const HELP: str = r#"Use this instead of a full CI run for a quick local lint pa
   blint check --repo . --pack all --json
   blint review --base main --pack vue,ts,python --json
   blint review --base main --pack blood,docs --json
+  blint check --pack tests --json
   blint check --pack contracts --handle
   blint fix --repo . --dry-run
   blint rules --pack vue
@@ -19,14 +20,14 @@ Text and JSON summarize over 25 results. --compact always summarizes. --limit pa
 Blood packages run blood lint, including exit-0 advice. --no-compiler-lint skips this step.
 Blood counts top-level fn through closing brace, warning above 450 lines and error above 500.
 Repeat --pack or separate names with commas on check, review and fix. Use --handle for a scrubbed JSON receipt.
-Polyglot packs: vue, ts, python, blood, docs, contracts, subprocess, secrets, shell-portable, fail-open, all.
+Polyglot packs: vue, ts, python, blood, docs, contracts, tests, subprocess, secrets, shell-portable, fail-open, all.
 Run blint rules for IDs and blint explain <RULE> for examples and false-positive guardrails.
 "#
 priv fn help_for(command: str) -> str {
     let body = match command {
         "check" => r#"Use this instead of a full CI run for a local lint pass.
   blint check --repo . --pack blood --json
-  check [--repo DIR] [--pack all|vue|ts|python|blood|docs|contracts|subprocess|secrets|shell-portable|fail-open]
+  check [--repo DIR] [--pack all|vue|ts|python|blood|docs|contracts|tests|subprocess|secrets|shell-portable|fail-open]
         [--fix [--dry-run] | --check] [--cache-dir DIR] [--handle]
 Use an existing trusted cache directory outside the checkout. See blint fix --help for edits.
 "#,
@@ -47,7 +48,7 @@ Equivalent to check --fix. Safe mechanical fixes for Blood/Markdown whitespace, 
 "#,
         "rules" => "Use this instead of guessing rule IDs. blint rules [--pack NAME] [--json]\n  blint rules --pack vue\n",
         "explain" => "Show why a rule matters, bad/good examples, false-positive guardrails, and fix guidance.\n  blint explain <RULE> [--json]\n  blint explain VUE_ICON_BUTTON_A11Y\n",
-        "torture-check" => "Use this instead of individual fixtures. blint torture-check --all runs all 57 cases including compiler advice, output bounds, docs, edits, review packs, handles, contracts, and polyglot packs. Requires blood on PATH.\n",
+        "torture-check" => "Use this instead of individual fixtures. blint torture-check --all runs all 58 cases including compiler advice, output bounds, docs, edits, review packs, handles, contracts, polyglot packs and test weeding. Requires blood on PATH.\n",
         _ => HELP,
     }
     if is_one(command, ["check", "review", "fix"]) { body.push(OUTPUT_HELP) }
@@ -127,7 +128,7 @@ priv fn options(args: [str]) -> Options fails { NoAnswer } {
             "--pack" => {
                 if v.contains(",") && !is_one(args[0], ["check","review","fix"]) { fail bad_value(flag, v, "one pack") }
                 for name in v.split(",") {
-                    if !valid_pack(name) { fail bad_value(flag, name, "all, vue, ts, python, blood, docs, contracts, subprocess, secrets, shell-portable or fail-open") }
+                    if !valid_pack(name) { fail bad_value(flag, name, "all, vue, ts, python, blood, docs, contracts, tests, subprocess, secrets, shell-portable or fail-open") }
                     if !opt.packName.is_empty() { opt.packName.push(",") }
                     opt.packName.push(name)
                 }

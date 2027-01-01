@@ -203,18 +203,6 @@ priv fn py_fn_has_clock_param(d: [u8], t: Ast, def_node: Node) -> bool {
     false
 }
 
-priv fn py_is_monotonic_call(d: [u8], t: Ast, call_id: u32) -> bool {
-    if call_id == NIL { return false }
-    let call = t.nodes[call_id.to_u64()]
-    if call.kind != N_CALL || call.first == NIL { return false }
-    let func = t.nodes[call.first.to_u64()]
-    if func.kind != N_ATTR || func.first == NIL { return false }
-    let attr = lossy(text_of(d, func))
-    let owner = t.nodes[func.first.to_u64()]
-    let owner_name = if owner.kind == N_NAME || owner.kind == N_ATTR { lossy(text_of(d, owner)) } else { "" }
-    owner_name == "time" && is_one(attr, ["monotonic", "perf_counter"])
-}
-
 priv fn py_in_compare_or_test(t: Ast, parent: [u32], node_id: u32) -> bool {
     let cur = node_id
     let steps: u64 = 0
@@ -404,13 +392,15 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
             child = py.t.nodes[child.to_u64()].next
         }
     }
+    let clocks = py_clocks(d, py, scopes)
     let elapsed_vars = Set.new<str>()
     for idx in py.order {
         let n = py.t.nodes[idx.to_u64()]
         if n.kind == N_BINARY && n.key == O_MINUS && n.first != NIL {
             let lhs = n.first
             let rhs = py.t.nodes[lhs.to_u64()].next
-            if rhs != NIL && py_is_monotonic_call(d, py.t, lhs) &&
+            let (owner, attr) = py_clock_call(d, py.t, lhs, clocks, scopes[idx.to_u64()], fn_parent_scope, fn_is_def)
+            if rhs != NIL && owner == "time" && is_one(attr, ["monotonic", "perf_counter"]) &&
                py.t.nodes[rhs.to_u64()].kind == N_NAME && !py_in_compare_or_test(py.t, parent, idx) {
                 let vname = lossy(text_of(d, py.t.nodes[rhs.to_u64()]))
                 let sc = scopes[idx.to_u64()]
@@ -496,11 +486,8 @@ priv fn python_pack_scan(cfg: Config, path: str, text: str, mut out: Report) {
             }
             // Check direct system clock calls inside testable functions without injected clock
             if !fn_has_clock[scope] && n.kind == N_CALL {
-                let func = py.t.nodes[n.first.to_u64()]
-                if func.kind == N_ATTR {
-                    let attr = lossy(text_of(d, func))
-                    let owner = py.t.nodes[func.first.to_u64()]
-                    let owner_name = if owner.kind == N_NAME || owner.kind == N_ATTR { lossy(text_of(d, owner)) } else { "" }
+                let (owner_name, attr) = py_clock_call(d, py.t, idx, clocks, scope, fn_parent_scope, fn_is_def)
+                if !owner_name.is_empty() {
                     let direct = (owner_name == "time" && is_one(attr, ["monotonic", "time"])) ||
                         (owner_name == "datetime" && is_one(attr, ["now", "utcnow"])) ||
                         (owner_name == "date" && attr == "today")

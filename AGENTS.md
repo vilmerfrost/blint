@@ -1,5 +1,14 @@
 # blint v2.8.0
 
+Torture case 58 covers the tests pack: `tests/zero-assertion`,
+`tests/tautological-assert` and `tests/mock-mirror` in Python, JS/TS and Blood.
+Each rule needs positive proof. Keep a test clean when an imported test helper, a
+decorator, a hook or a mock origin is unknown. Add a clean control for every new positive case. Keep
+`VACUOUS_PRECONDITION_ASSERT` as the only finding when both packs match one line.
+Review reports only weak tests that the change adds. The scanner is in
+`src/weeding.blood` and `src/mock_mirror.blood`. Import aliases for
+PY_DIRECT_CLOCK are in `src/python_clock.blood`.
+
 Torture cases 46–57 cover Vue `<script setup>` private-helper visibility (only
 `defineExpose(...)` or exported symbols are public API), exact `symbol` + `file:line`
 reporting in text and JSON, non-empty collection/range/guard negative cases for
@@ -11,8 +20,9 @@ intelligence (`PR_API_ROUTE_DRIFT`, `PR_VUE_PROP_CONTRACT`, `PR_DANGLING_EXPORT_
 and Markdown (including `review --fix` on Git checkouts, refusing `--diff --fix`).
 For literal-only `console.log`/`console.debug` autofix, `blint fix` guards local,
 imported, re-exported, `eval`, and `globalThis` `console` mutations within resolved
-project modules; unresolved external packages, `node:console`, and package `#subpath`
-aliases remain outside static local resolution.
+project modules. It keeps every call when a module imports `node:console`, a package
+`#subpath` or an external package that could patch the global console. The list of
+packages that cannot is in `src/console_guard.blood`. Keep that list short.
 
 Torture cases 43–45 cover review pack selection, handle decoding, route
 freshness and vacuous tests. Check and review accept repeated or comma-separated
@@ -27,7 +37,7 @@ Use the contracts pack for ROUTE_FRESHNESS_CONTRACT and
 VACUOUS_PRECONDITION_ASSERT. Keep comments, examples, health checks and
 nonempty literal loops clean. Read the shared bsafe index only for batch
 sizes. Always use live sources for lint and cache keys. Report cold timing
-in case 45. Verify the Blood, docs and contracts packs on this checkout.
+in case 45. Verify the Blood, docs, contracts and tests packs on this checkout.
 
 Torture cases 38–42 require at least 99% less text and JSON, compiler advice, docs,
 ScopeCoverage and edit receipts. Run them with blood on PATH. The default
@@ -84,7 +94,7 @@ Build with Blood 0.0.28. Check `blint --version`, `blint check --help` and `blin
 
 Shell checks borrow each line and move words into the rule scanner. Quoted text, tabs and line numbering retain their original meaning.
 
-Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by severity with exact symbols and `Explore deeper:` follow-ups. Each evidence message includes a fix hint. Cache keys use v13 to invalidate earlier contract results. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
+Shell lint distinguishes pathname expansion from conditional regexes, case labels, loop lists, arithmetic, quoted scripts and parameter patterns. UNQUOTED_GLOB follows quotes and heredocs across lines. If a script ends inside one, each line is judged alone so no glob is hidden. Review reports removed tests when replacements fall short. Text groups findings by severity with exact symbols and `Explore deeper:` follow-ups. Each evidence message includes a fix hint. Cache keys use v14 to invalidate results from before the tests pack. Recheck link targets and compiler advice outside the file cache. Use `# blint-ok: GNU host required` on eligible lines. CRITICAL findings always remain visible.
 
 ## Rule 1
 
@@ -113,8 +123,9 @@ check the function sizes. Run the following in this checkout before committing.
     ./blint check --repo . --pack blood --json
     ./blint check --repo . --pack docs --json
     ./blint check --repo . --pack contracts --json
+    ./blint check --repo . --pack tests --json
     bsynth scan --repo . --json
 
-Require zero lint findings, 149 unit tests, 57/57 torture passes and zero hazards. Review must
+Require zero lint findings, 160 unit tests, 58/58 torture passes and zero hazards. Review must
 read policy from the base and always scan changed lines for credentials,
 including excluded paths.

@@ -769,6 +769,11 @@ priv fn ts_console_mutated_in_tokens_depth(src: [u8], ts: [JsTok], outer_shadowe
 }
 
 priv fn ts_console_mutated_in_tokens(src: [u8], ts: [JsTok], mut mut_log: bool, mut mut_debug: bool) {
+    if ts_imports_may_patch_console(ts) {
+        mut_log = true
+        mut_debug = true
+        return
+    }
     ts_console_mutated_in_tokens_depth(src, ts, false, 0, mut mut_log, mut mut_debug)
 }
 

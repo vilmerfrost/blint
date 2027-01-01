@@ -101,7 +101,7 @@ priv fn review(opt: Options) -> Report needs { std.sys.Fs, std.sys.Process } fai
         let path = if df.is_deleted { df.old_path.clone() } else { df.new_path.clone() }
         if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { fail refuse() }
         let full: Option<str> = .None
-        if (!cfg.explicitReview || enabled(cfg,"contracts") || enabled(cfg,"subprocess") || enabled(cfg,"fail-open") ||
+        if (!cfg.explicitReview || enabled(cfg,"contracts") || enabled(cfg,"tests") || enabled(cfg,"subprocess") || enabled(cfg,"fail-open") ||
             enabled(cfg,"vue") || enabled(cfg,"ts") || enabled(cfg,"python")) &&
            selected(cfg, path) && !df.is_binary && !fenced(path) && !df.is_deleted && (python_path(path) || js_path(path)) {
             full = try { .Some(pinned(opt.repo, path, MAX_SOURCE_BYTES)?) } catch {
@@ -186,6 +186,7 @@ priv fn walk_paths(root: str, cfg: Config) -> (Vec<str>, u64) needs { std.sys.Fs
                 }
                 if !enabled(cfg, "secrets") && !(enabled(cfg, "docs") && markdown(path)) &&
                    !(enabled(cfg, "contracts") && contract_path(path)) &&
+                   !(enabled(cfg, "tests") && weeding_path(path)) &&
                    !(enabled(cfg, "blood") && path.ends_with(".blood")) &&
                    !(enabled(cfg, "vue") && path.ends_with(".vue")) &&
                    !(enabled(cfg, "ts") && js_path(path)) &&
@@ -214,7 +215,7 @@ priv fn checked_file(cfg: Config, path: str, text: str, storage: (str, str)) -> 
         return resolved
     }
     let file = "${short_hash(path)}.json"
-    let key = "v13/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
+    let key = "v14/${short_hash(policy)}/${short_hash(path)}/${short_hash(text)}"
     if !cache.is_empty() {
         let data = pinned(cache, file, 8388608) ?? ""
         let parts = data.split("\n")
@@ -343,6 +344,7 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
     }
     if path.ends_with(".vue") && enabled(cfg, "vue") { mark_rules(mut result, "vue") }
     if py && enabled(cfg, "python") { mark_rules(mut result, "python") }
+    if enabled(cfg, "tests") && weeding_path(path) { mark_rules(mut result, "tests") }
     result
 }
 

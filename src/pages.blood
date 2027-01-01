@@ -6,6 +6,7 @@ priv fn rules_for(pack: str) -> Vec<str> {
         "ts" => ["TS_UNJUSTIFIED_ANY", "TS_DEBUG_LEFTOVER", "TS_UNUSED_IMPORT", "TS_BROKEN_LINK"],
         "python" => ["PY_MUTABLE_DEFAULT", "PY_BARE_EXCEPT", "PY_GENERIC_ERROR", "PY_DIRECT_CLOCK"],
         "blood" => ["BLOOD_FN_LINES", "BLOOD_HOST", "BLOOD_STAT", "BLOOD_SILENT_CATCH", "TRAILING_WHITESPACE", "CRLF", "FINAL_NEWLINE"],
+        "tests" => [WEED_ZERO.clone(), WEED_TAUTOLOGY.clone(), WEED_MIRROR.clone()],
         "contracts" => ["ROUTE_FRESHNESS_CONTRACT", "VACUOUS_PRECONDITION_ASSERT"],
         "docs" => ["DOC_LINK", "DOC_COUNT", "DOC_FLAG"],
         "subprocess" => ["MISSING_TIMEOUT", "SHELL_TRUE", "FORMATTED_COMMAND", "PARSE_ERROR"],
@@ -20,7 +21,7 @@ priv fn rules_for(pack: str) -> Vec<str> {
 
 priv fn list_ids(pack: str) -> Vec<str> {
     let ids: Vec<str> = []
-    for name in ["vue","ts","python","blood","docs","contracts","subprocess","secrets","shell-portable","fail-open","review"] {
+    for name in ["vue","ts","python","blood","docs","contracts","tests","subprocess","secrets","shell-portable","fail-open","review"] {
         if pack != "" && pack != "all" && pack != name { continue }
         for id in rules_for(name) { if !ids.contains(id) { ids.push(id.clone()) } }
         if name == "blood" { ids.push("BLOOD_COMPILER") }

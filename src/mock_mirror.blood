@@ -1,0 +1,443 @@
+namespace blint
+
+// A mock mirror configures a mock and then only asserts that configuration.
+// Follow values in source order. Any value of unknown origin counts as real
+// output, so one real check is enough to keep the whole test clean.
+priv struct MockState {
+    mocks: Vec<str> = [],
+    derived: Set<str> = Set.new<str>(),
+    plain: Set<str> = Set.new<str>(),
+    external: Vec<str> = [],
+    canned: bool = false, direct: bool = false, callback: bool = false,
+    loops: bool = false, opaque: bool = false, real: bool = false,
+    mirror: u64 = 0, count: u64 = 0, args: u64 = 0, negative: u64 = 0,
+}
+
+@derive(Copy)
+priv struct MockFacts { mock: bool = false, count: bool = false, arg: bool = false, plain: bool = false, unknown: bool = false }
+
+priv fn mock_owner(st: MockState, path: str) -> str {
+    for m in st.mocks { if path == m || path.starts_with("$m.") { return m.clone() } }
+    ""
+}
+
+priv fn mock_add(mut st: MockState, path: str) {
+    if !path.is_empty() && !st.mocks.contains(path) { st.mocks.push(path.clone()) }
+}
+
+priv fn mock_pure_builtin(lang: u8, path: str) -> bool {
+    if lang == WEED_PY {
+        return is_one(path, ["len", "list", "dict", "set", "tuple", "sorted", "str", "int", "float", "bool", "type", "isinstance", "print", "repr"])
+    }
+    is_one(path, ["String", "Number", "Boolean", "JSON.stringify", "JSON.parse", "Object.keys", "Object.values", "Array.isArray"])
+}
+
+// Classify the origin of every name in an expression. Calls outside the mocks
+// go to external, because they can run the code under test.
+priv fn mock_expr(lang: u8, ts: [JsTok], ends: [u64], a: u64, b: u64, mut st: MockState) -> MockFacts {
+    let f = MockFacts {}
+    let i = a
+    while i < b {
+        let t = ts[i]
+        if t.kind == JTK_STR {
+            if lang == WEED_JS && t.text.contains(r#"${"#) { f.unknown = true }
+            i += 1
+            continue
+        }
+        if token_at(ts, i, "=>") { f.unknown = true }
+        if t.kind != JTK_IDENT || i > a && is_one(ts[i - 1].text, [".", "?."]) { i += 1; continue }
+        let w = t.text
+        if is_one(w, ["and", "or", "not", "is", "in", "True", "False", "None", "await", "if", "else", "true", "false", "null", "undefined", "typeof"]) { i += 1; continue }
+        if is_one(w, ["lambda", "for", "yield", "function", "new", "async", "this"]) { f.unknown = true; i += 1; continue }
+        if lang == WEED_PY && token_at(ts, i + 1, "=") { i += 1; continue }
+        if lang == WEED_JS && token_at(ts, i + 1, ":") && i > 0 && is_one(ts[i - 1].text, ["{", ","]) { i += 1; continue }
+        let (path, next) = weed_chain(ts, i, b)
+        let root = path.split(".")[0].clone()
+        let last = weed_last(path)
+        let called = next < b && token_at(ts, next, "(")
+        if !mock_owner(st, path).is_empty() {
+            if is_one(last, ["called", "call_count", "await_count"]) || path.ends_with(".mock.calls.length") { f.count = true }
+            else if is_one(last, ["call_args", "call_args_list", "mock_calls", "method_calls", "await_args", "await_args_list"]) || path.contains(".mock.calls") { f.arg = true }
+            else if called && !last.starts_with("assert") && !last.starts_with("mock") {
+                f.mock = true
+                let _ = mock_expr(lang, ts, ends, next + 1, ends[next], mut st)
+                i = ends[next] + 1
+                continue
+            } else if last == "return_value" { f.mock = true }
+            else { f.unknown = true }
+        } else if st.derived.contains(root) { f.mock = true }
+        else if called && mock_pure_builtin(lang, path) { i = next; continue }
+        else if called { st.external.push(path.clone()); f.unknown = true }
+        else if st.plain.contains(root) { f.plain = true }
+        else { f.unknown = true }
+        i = next
+    }
+    f
+}
+
+// Any count other than one is a deliberate expectation about repetition.
+priv fn mock_numbers(ts: [JsTok], a: u64, b: u64) -> (bool, bool) {
+    let zero = false
+    let many = false
+    for i in a..b {
+        if ts[i].kind != JTK_NUM { continue }
+        if ts[i].text == "0" { zero = true } else if ts[i].text != "1" { many = true }
+    }
+    (zero, many)
+}
+
+priv fn mock_judge(f: MockFacts, zero: bool, many: bool, negated: bool, mut st: MockState) {
+    if f.unknown || !f.mock && !f.count && !f.arg { st.real = true }
+    else if f.arg { st.args += 1 }
+    else if f.count {
+        if many || f.plain { st.real = true } else if zero || negated { st.negative += 1 } else { st.count += 1 }
+    } else { st.mirror += 1 }
+}
+
+priv fn mock_callback_name(path: str) -> bool {
+    let last = weed_last(path)
+    if last.starts_with("on") && weed_boundary(last, 2) { return true }
+    let lo = last.lower()
+    for word in ["callback", "handler", "listener", "hook", "observer", "subscriber", "cb"] { if lo.contains(word) { return true } }
+    false
+}
+
+// Assign a name after its right side. Rebinding always drops the old origin.
+priv fn mock_bind(path: str, f: MockFacts, external: bool, mut st: MockState) {
+    let _ = st.derived.remove(path)
+    let _ = st.plain.remove(path)
+    if st.mocks.contains(path) { st.opaque = true }
+    if external || f.unknown || f.count || f.arg { return }
+    if f.mock { st.direct = true }
+    let _ = if f.mock { st.derived.insert(path.clone()) } else { st.plain.insert(path.clone()) }
+}
+
+// A canned value is often held in a local, such as `expected`.
+priv fn mock_canned_names(ts: [JsTok], a: u64, b: u64, mut st: MockState) {
+    for i in a..b {
+        if ts[i].kind == JTK_IDENT && !token_at(ts, i + 1, "(") && !token_at(ts, i + 1, ".") && !token_at(ts, i + 1, "=") &&
+           !(i > a && token_at(ts, i - 1, ".")) { st.plain.insert(ts[i].text.clone()) }
+    }
+}
+
+priv fn mock_has(ts: [JsTok], a: u64, b: u64, words: [str]) -> bool {
+    for i in a..b { if ts[i].kind == JTK_IDENT && is_one(ts[i].text, words) { return true } }
+    false
+}
+
+// A dotted call in the test reaches the replacement. A bare name can still
+// refer to the original function imported before the patch.
+priv fn mock_patch_target(ts: [JsTok], ends: [u64], open: u64, mut st: MockState) {
+    if open + 1 >= ts.len() || ts[open + 1].kind != JTK_STR { return }
+    let parts = ts[open + 1].text.split(".")
+    if parts.len() < 2 { return }
+    for from in 0..parts.len() - 1 { mock_add(mut st, std.text.join(parts[from..parts.len()].to_vec(), ".")) }
+    if mock_has(ts, open, ends[open], ["return_value"]) { st.canned = true }
+}
+
+priv fn mock_py_end(ts: [JsTok], ends: [u64], i: u64, end: u64) -> u64 {
+    let j = i
+    while j < end && !token_at(ts, j, ";") {
+        if ends[j] < end { j = ends[j] }
+        j += 1
+    }
+    j
+}
+
+priv fn mock_py_with(ts: [JsTok], ends: [u64], a: u64, b: u64, mut st: MockState) {
+    let i = a
+    while i < b {
+        if ts[i].kind != JTK_IDENT || token_at(ts, i - 1, ".") { i += 1; continue }
+        let (path, next) = weed_chain(ts, i, b)
+        if !token_at(ts, next, "(") { i = next; continue }
+        if weed_is_patch(path) {
+            mock_patch_target(ts, ends, next, mut st)
+            if mock_has(ts, next, ends[next], ["return_value"]) { st.canned = true }
+            mock_canned_names(ts, next, ends[next], mut st)
+            let k = ends[next] + 1
+            if token_at(ts, k, "as") && k + 1 < b && weed_patch_injects(ts, ends, path, next) { mock_add(mut st, ts[k + 1].text) }
+        } else if mock_owner(st, path).is_empty() { st.external.push(path.clone()) }
+        i = ends[next] + 1
+    }
+}
+
+priv fn mock_py_assign(ts: [JsTok], ends: [u64], target: str, a: u64, b: u64, mut st: MockState) {
+    if !mock_owner(st, target).is_empty() && !st.mocks.contains(target) {
+        if target.ends_with("return_value") { st.canned = true }
+        mock_canned_names(ts, a, b, mut st)
+        return
+    }
+    if a < b && ts[a].kind == JTK_IDENT {
+        let (path, next) = weed_chain(ts, a, b)
+        let maker = is_one(weed_last(path), ["MagicMock", "Mock", "AsyncMock", "NonCallableMock", "NonCallableMagicMock", "create_autospec", "stub"])
+        let started = weed_is_patch(path) && token_at(ts, next, "(") && (ends[next] + 1 == b || sequence(ts, ends[next] + 1, [".", "start", "(", ")"]))
+        if maker && token_at(ts, next, "(") && ends[next] + 1 == b || started {
+            if mock_has(ts, next, b, ["return_value"]) { st.canned = true }
+            mock_canned_names(ts, next, b, mut st)
+            if started { mock_patch_target(ts, ends, next, mut st) }
+            mock_add(mut st, target)
+            return
+        }
+    }
+    let before = st.external.len()
+    let f = mock_expr(WEED_PY, ts, ends, a, b, mut st)
+    mock_bind(target, f, st.external.len() > before, mut st)
+}
+
+// Handle one Python expression or assignment statement.
+priv fn mock_py_simple(f: WeedFile, a: u64, b: u64, mut st: MockState) {
+    let i = if token_at(f.ts, a, "await") { a + 1 } else { a }
+    if i >= b || f.ts[i].kind != JTK_IDENT {
+        let _ = mock_expr(WEED_PY, f.ts, f.ends, a, b, mut st)
+        return
+    }
+    let (path, next) = weed_chain(f.ts, i, b)
+    let last = weed_last(path)
+    let owner = mock_owner(st, path)
+    if !owner.is_empty() && last.starts_with("assert") && token_at(f.ts, next, "(") {
+        if is_one(last, ["assert_called", "assert_called_once", "assert_awaited", "assert_awaited_once"]) {
+            st.count += 1
+            if path.len() == owner.len() + last.len() + 1 && mock_callback_name(owner) { st.callback = true }
+        } else if is_one(last, ["assert_not_called", "assert_not_awaited"]) { st.negative += 1 }
+        else { st.args += 1 }
+        return
+    }
+    if path.starts_with("self.assert") && token_at(f.ts, next, "(") {
+        if !is_one(last, ["assertEqual", "assertEquals", "assertTrue", "assertFalse", "assertIs", "assertIn", "assertDictEqual", "assertListEqual", "assertIsNotNone", "assertIsInstance"]) {
+            st.real = true
+            return
+        }
+        let facts = mock_expr(WEED_PY, f.ts, f.ends, next + 1, f.ends[next], mut st)
+        let (zero, many) = mock_numbers(f.ts, next, f.ends[next])
+        mock_judge(facts, zero, many, last == "assertFalse", mut st)
+        return
+    }
+    if weed_range_checks(f, a, b) { st.real = true; return }
+    if weed_is_patch(path) && token_at(f.ts, next, "(") {
+        mock_patch_target(f.ts, f.ends, next, mut st)
+        return
+    }
+    let eq = next
+    if token_at(f.ts, eq, ":") { while eq < b && !token_at(f.ts, eq, "=") { eq += 1 } }
+    if token_at(f.ts, eq, "=") { mock_py_assign(f.ts, f.ends, path, eq + 1, b, mut st); return }
+    if !owner.is_empty() {
+        if last == "configure_mock" { st.canned = true }
+        else if token_at(f.ts, next, "(") && last != "reset_mock" { st.direct = true }
+        if token_at(f.ts, next, "(") { let _ = mock_expr(WEED_PY, f.ts, f.ends, next + 1, f.ends[next], mut st) }
+        return
+    }
+    let _ = mock_expr(WEED_PY, f.ts, f.ends, i, b, mut st)
+}
+
+priv fn mock_python(f: WeedFile, c: WeedCase, mut st: MockState) {
+    let i = c.start
+    while i < c.end {
+        if st.real || st.opaque { return }
+        if f.ts[i].kind == JTK_PUNCT && is_one(f.ts[i].text, [";", "{", "}"]) { i += 1; continue }
+        let stop = mock_py_end(f.ts, f.ends, i, c.end)
+        let w = f.ts[i].text
+        if f.ts[i].kind != JTK_IDENT { i = stop + 1; continue }
+        if is_one(w, ["def", "class", "async", "match", "nonlocal", "global"]) || mock_has(f.ts, i, stop, ["side_effect", "wraps", "lambda"]) { st.opaque = true; return }
+        let header = is_one(w, ["if", "elif", "else", "for", "while", "with", "try", "except", "finally"])
+        if header && !token_at(f.ts, stop - 1, ":") { st.opaque = true; return }
+        if w == "assert" {
+            let e = i + 1
+            while e < stop && !token_at(f.ts, e, ",") { if f.ends[e] < stop { e = f.ends[e] }; e += 1 }
+            let facts = mock_expr(WEED_PY, f.ts, f.ends, i + 1, e, mut st)
+            let (zero, many) = mock_numbers(f.ts, i + 1, e)
+            mock_judge(facts, zero, many, mock_has(f.ts, i + 1, e, ["not", "False"]), mut st)
+        } else if header {
+            if weed_range_checks(f, i, stop) { st.real = true; return }
+            if w == "for" || w == "while" { st.loops = true }
+            if w == "with" { mock_py_with(f.ts, f.ends, i + 1, stop, mut st) }
+            else { let _ = mock_expr(WEED_PY, f.ts, f.ends, i + 1, stop, mut st) }
+        } else if w == "return" || w == "raise" || w == "yield" {
+            if i + 1 < stop || w != "return" { st.real = true }
+        } else if !is_one(w, ["import", "from", "pass", "del"]) { mock_py_simple(f, i, stop, mut st) }
+        i = stop + 1
+    }
+}
+
+// A line break ends an expression unless either side continues it.
+priv fn mock_js_end(ts: [JsTok], ends: [u64], a: u64, end: u64) -> u64 {
+    let j = a
+    while j < end && !token_at(ts, j, ";") && !token_at(ts, j, ",") {
+        if j > a && ts[j].line > ts[j - 1].line && !is_one(ts[j].text, [".", "?.", "+", "&&", "||", "??", "?", ":", "as"]) &&
+           !is_one(ts[j - 1].text, ["+", "&&", "||", "??", "?", ":", "=>", "await"]) { break }
+        if ends[j] < end { j = ends[j] }
+        j += 1
+    }
+    j
+}
+
+// Read `vi.fn().mockReturnValue(x)`. Only an empty mock or a constant arrow is
+// known to hold no real implementation.
+priv fn mock_js_maker(ts: [JsTok], ends: [u64], a: u64, b: u64, mut st: MockState) -> bool {
+    if a >= b || ts[a].kind != JTK_IDENT { return false }
+    let (path, next) = weed_chain(ts, a, b)
+    let spy = is_one(path, ["vi.spyOn", "jest.spyOn"])
+    let alias = is_one(path, ["vi.mocked", "jest.mocked"])
+    if !spy && !alias && !is_one(path, ["vi.fn", "jest.fn"]) { return false }
+    let open = skip_ts_generics(ts, next)
+    if !token_at(ts, open, "(") { st.opaque = true; return true }
+    let close = ends[open]
+    if spy {
+        if open + 3 < close && ts[open + 1].kind == JTK_IDENT {
+            let (object, after) = weed_chain(ts, open + 1, close)
+            if token_at(ts, after, ",") && after + 1 < close && ts[after + 1].kind == JTK_STR { mock_add(mut st, "$object.${ts[after + 1].text}") }
+        }
+    } else if alias {
+        if open + 1 < close && ts[open + 1].kind == JTK_IDENT { mock_add(mut st, weed_chain(ts, open + 1, close).0) }
+    } else if close > open + 1 {
+        if !sequence(ts, open + 1, ["(", ")", "=>"]) { st.opaque = true; return true }
+        for k in open + 4..close { if token_at(ts, k, "(") && k != open + 4 || token_at(ts, k, "return") { st.opaque = true } }
+        st.canned = true
+    }
+    mock_js_config(ts, ends, close + 1, b, mut st)
+    true
+}
+
+priv fn mock_js_config(ts: [JsTok], ends: [u64], from: u64, b: u64, mut st: MockState) -> u64 {
+    let j = from
+    while j + 2 < b && token_at(ts, j, ".") && ts[j + 1].text.starts_with("mock") && token_at(ts, j + 2, "(") {
+        let name = ts[j + 1].text
+        if name.starts_with("mockReturnValue") || name.starts_with("mockResolvedValue") {
+            st.canned = true
+            mock_canned_names(ts, j + 3, ends[j + 2], mut st)
+        } else if name.starts_with("mockImplementation") || name.starts_with("mockRejected") { st.opaque = true }
+        j = ends[j + 2] + 1
+    }
+    j
+}
+
+priv fn mock_js_assign(ts: [JsTok], ends: [u64], target: str, a: u64, b: u64, mut st: MockState) {
+    if mock_js_maker(ts, ends, a, b, mut st) { mock_add(mut st, target); return }
+    if token_at(ts, a, "{") && ends[a] + 1 == b {
+        let found = false
+        for (x, y) in py_split_top_commas(ts, ends, a + 1, ends[a]) {
+            if token_at(ts, x + 1, ":") && mock_js_maker(ts, ends, x + 2, y, mut st) { mock_add(mut st, "$target.${ts[x].text}"); found = true }
+        }
+        if found { return }
+    }
+    let before = st.external.len()
+    let f = mock_expr(WEED_JS, ts, ends, a, b, mut st)
+    mock_bind(target, f, st.external.len() > before, mut st)
+}
+
+// Return the index after expect(...).matcher(...).
+priv fn mock_js_expect(ts: [JsTok], ends: [u64], i: u64, end: u64, mut st: MockState) -> u64 {
+    let close = ends[i + 1]
+    let k = close + 1
+    let negated = false
+    while k + 1 < end && token_at(ts, k, ".") && is_one(ts[k + 1].text, ["not", "resolves"]) {
+        if ts[k + 1].text == "not" { negated = true }
+        k += 2
+    }
+    if k + 2 >= ts.len() || !token_at(ts, k, ".") || !token_at(ts, k + 2, "(") { st.real = true; return end }
+    let m = ts[k + 1].text
+    let open = k + 2
+    let (zero, many) = mock_numbers(ts, open, ends[open])
+    if m.starts_with("toHaveBeen") || m.starts_with("toBeCalled") || m.starts_with("toHaveReturned") {
+        let whole = ts[i + 2].kind == JTK_IDENT
+        let (path, next) = if whole { weed_chain(ts, i + 2, close) } else { ("", close) }
+        if !whole || next != close || mock_owner(st, path).is_empty() { st.real = true }
+        else if is_one(m, ["toHaveBeenCalled", "toBeCalled", "toHaveBeenCalledOnce", "toHaveBeenCalledTimes", "toBeCalledTimes"]) {
+            if mock_callback_name(path) { st.callback = true }
+            mock_judge(MockFacts { count: true }, zero, many, negated, mut st)
+        } else { st.args += 1 }
+        return ends[open] + 1
+    }
+    let f = mock_expr(WEED_JS, ts, ends, i + 2, close, mut st)
+    let g = mock_expr(WEED_JS, ts, ends, open + 1, ends[open], mut st)
+    f.unknown = f.unknown || g.unknown
+    f.plain = f.plain || g.plain
+    mock_judge(f, zero, many, negated, mut st)
+    ends[open] + 1
+}
+
+priv fn mock_javascript(f: WeedFile, c: WeedCase, mut st: MockState) {
+    let ts: [JsTok] = f.ts
+    let ends: [u64] = f.ends
+    let i = c.start
+    while i < c.end {
+        if st.real || st.opaque { return }
+        if ts[i].kind != JTK_IDENT || i > c.start && is_one(ts[i - 1].text, [".", "?."]) { i += 1; continue }
+        let w = ts[i].text
+        if is_one(w, ["const", "let", "var"]) && i + 2 < c.end {
+            let eq = i + 2
+            if token_at(ts, i + 1, "{") || token_at(ts, i + 1, "[") { eq = ends[i + 1] + 1 }
+            if token_at(ts, eq, ":") { eq = skip_ts_return_type(ts, ends, eq, c.end) }
+            if !token_at(ts, eq, "=") { i = eq; continue }
+            let stop = mock_js_end(ts, ends, eq + 1, c.end)
+            if weed_range_checks(f, eq + 1, stop) { st.real = true; return }
+            if ts[i + 1].kind == JTK_IDENT { mock_js_assign(ts, ends, ts[i + 1].text, eq + 1, stop, mut st) }
+            else { let _ = mock_expr(WEED_JS, ts, ends, eq + 1, stop, mut st) }
+            i = std.num.max(stop, i + 1)
+            continue
+        }
+        if w == "expect" && token_at(ts, i + 1, "(") { i = mock_js_expect(ts, ends, i, c.end, mut st); continue }
+        if w == "return" {
+            if i + 1 < c.end && !is_one(ts[i + 1].text, [";", "}", "expect"]) { st.real = true }
+            i += 1
+            continue
+        }
+        if w == "function" || w == "class" { st.opaque = true; return }
+        if w == "for" || w == "while" { st.loops = true }
+        if is_one(w, ["for", "while", "if", "else", "switch", "case", "try", "catch", "finally", "await", "async", "new", "typeof", "do", "of", "in"]) { i += 1; continue }
+        let (path, next) = weed_chain(ts, i, c.end)
+        if is_one(w, ["vi", "jest"]) {
+            // Fake timers and module registries make call counts meaningful.
+            let stop = mock_js_end(ts, ends, i, c.end)
+            if !mock_js_maker(ts, ends, i, stop, mut st) && !is_one(weed_last(path), ["clearAllMocks", "resetAllMocks", "restoreAllMocks"]) { st.opaque = true }
+            i = std.num.max(stop, i + 1)
+            continue
+        }
+        let last = weed_last(path)
+        if last.starts_with("mock") && path.contains(".") && token_at(ts, next, "(") {
+            mock_add(mut st, path[0..path.len() - last.len() - 1].clone())
+            i = std.num.max(mock_js_config(ts, ends, next - 2, c.end, mut st), next)
+            continue
+        }
+        if !mock_owner(st, path).is_empty() && token_at(ts, next, "(") {
+            st.direct = true
+            let _ = mock_expr(WEED_JS, ts, ends, next + 1, ends[next], mut st)
+            i = ends[next] + 1
+            continue
+        }
+        if f.checkers.contains(w) || weed_checks(WEED_JS, ts, i) { st.real = true; return }
+        if token_at(ts, next, "=") {
+            let stop = mock_js_end(ts, ends, next + 1, c.end)
+            mock_js_assign(ts, ends, path, next + 1, stop, mut st)
+            i = std.num.max(stop, next + 1)
+            continue
+        }
+        if token_at(ts, next, "(") { st.external.push(path.clone()) }
+        i = next
+    }
+}
+
+// These titles state that the number of calls is the behavior under test.
+priv fn mock_count_title(title: str) -> bool {
+    let words = weed_words(title)
+    for word in ["cache", "memo", "debounce", "throttle", "retry", "retries", "dedup", "idempoten", "lazy", "lazily", "once", "twice", "only", "times", "unsubscribe", "batch", "coalesce", "reuse"] {
+        if words.contains(" $word") { return true }
+    }
+    false
+}
+
+priv fn mock_mirror(f: WeedFile, c: WeedCase) -> bool {
+    let st = MockState { mocks: c.mocks.clone() }
+    if f.lang == WEED_PY { mock_python(f, c, mut st) } else { mock_javascript(f, c, mut st) }
+    if st.real || st.opaque || st.mocks.is_empty() { return false }
+    let reached = !st.external.is_empty()
+    if st.mirror > 0 { return !reached || st.canned && st.args == 0 && st.negative == 0 }
+    // Without other calls, the test only observes its own use of the mock.
+    if !reached { return st.direct && st.count + st.args + st.negative > 0 }
+    if st.count == 0 || st.args > 0 || st.negative > 0 || st.loops || st.callback || mock_count_title(c.title) { return false }
+    // A call is the whole effect of a collaborator that returns nothing.
+    if !st.canned { return false }
+    // A repeated call with one expected mock call is a cache or retry check.
+    let seen = Set.new<str>()
+    for path in st.external { if !seen.insert(path.clone()) { return false } }
+    true
+}
