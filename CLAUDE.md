@@ -9,6 +9,10 @@ intelligence (`PR_API_ROUTE_DRIFT`, `PR_VUE_PROP_CONTRACT`, `PR_DANGLING_EXPORT_
 `PR_DOC_FLAG_DRIFT`), `blint explain <RULE>`, severity-grouped output with
 `Explore deeper:` / `follow_ups[]`, and safe mechanical `--fix` across Blood, TS/JS/Vue,
 and Markdown (including `review --fix` on Git checkouts, refusing `--diff --fix`).
+For literal-only `console.log`/`console.debug` autofix, `blint fix` guards local,
+imported, re-exported, `eval`, and `globalThis` `console` mutations within resolved
+project modules; unresolved external packages, `node:console`, and package `#subpath`
+aliases remain outside static local resolution.
 
 Torture cases 43–45 cover review pack selection, handle decoding, route
 freshness and vacuous tests. Check and review accept repeated or comma-separated

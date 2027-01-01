@@ -10,6 +10,10 @@ and bgit 2.8.0.
 - The contracts pack checks GET freshness and vacuous tests.
 - The shared index supplies file sizes for scheduling. Live inputs decide
   findings, including dirty and untracked files during check.
+- Mechanical `--fix` / `fix` guards local, imported, re-exported, `eval`, and
+  `globalThis` `console` mutations within resolved project modules when removing
+  literal-only `console.log`/`console.debug` calls; unresolved external packages,
+  `node:console`, and package `#subpath` aliases remain outside static local resolution.
 
 Run the [verification commands](README.md#verify) on macOS arm64 and
 Linux x86_64. Expect 149 unit tests, 57 torture cases, no compiler lint
