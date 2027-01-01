@@ -281,8 +281,9 @@ priv fn check_path(opt: Options, cfg: Config, path: str, policy: str, facts: Doc
         return out
     }
     let file_cfg = if js_path(path) && enabled(cfg, "ts") { apply_tsconfig_jsx(opt.repo, path, cfg) } else { cfg.clone() }
-    let file_policy = if !file_cfg.jsxFactory.is_empty() || !file_cfg.jsxFragmentFactory.is_empty() {
-        "$policy\njsx=${file_cfg.jsxFactory}:${file_cfg.jsxFragmentFactory}"
+    let file_policy = if !file_cfg.jsxMode.is_empty() || !file_cfg.jsxFactory.is_empty() ||
+        !file_cfg.jsxFragmentFactory.is_empty() || file_cfg.jsxExtendsUnresolved || !file_cfg.jsxConfigTrace.is_empty() {
+        "$policy\njsx=${file_cfg.jsxMode}:${file_cfg.jsxFactory}:${file_cfg.jsxFragmentFactory}:${file_cfg.jsxExtendsUnresolved}:${file_cfg.jsxConfigTrace}"
     } else {
         policy.clone()
     }

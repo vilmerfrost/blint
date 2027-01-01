@@ -1360,8 +1360,16 @@ priv fn rewrite_import_line(raw_line: str, unused: Set<str>, is_ts: bool, preser
     .None
 }
 
+priv fn ts_strip_spec_query_hash(spec: str) -> str {
+    let q = std.bytes.find_byte(spec, 0, spec.len(), '?')
+    let h = std.bytes.find_byte(spec, 0, spec.len(), '#')
+    let cut = std.num.min(q, h)
+    if cut == spec.len() { spec.clone() } else { spec[0..cut].clone() }
+}
+
 priv fn ts_is_relative_spec(spec: str) -> bool {
-    spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
+    let s = ts_strip_spec_query_hash(spec)
+    s == "." || s == ".." || s.starts_with("./") || s.starts_with("../")
 }
 
 priv fn ts_collect_relative_imports_tokens(ts: [JsTok], mut specs: Vec<str>) {
@@ -1456,8 +1464,10 @@ priv fn ts_collect_relative_imports(path: str, text: str) -> Vec<str> {
 }
 
 priv fn ts_resolve_relative_import(root: str, from_path: str, spec: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let clean = ts_strip_spec_query_hash(spec)
+    if !ts_is_relative_spec(clean) { return .None }
     let dir = std.path.parent(from_path) ?? ""
-    let joined = if dir.is_empty() { spec.clone() } else { "$dir/$spec" }
+    let joined = if dir.is_empty() { clean.clone() } else { "$dir/$clean" }
     let .Some(norm) = normalize_rel_path(joined) else { return .None }
     let cands: Vec<str> = []
     let has_ext = js_path(norm)
@@ -1480,8 +1490,9 @@ priv fn ts_resolve_relative_import(root: str, from_path: str, spec: str) -> Opti
         }
     }
     for cand in cands {
-        if (try pinned(root, cand, MAX_SOURCE_BYTES)) is .Ok(src) {
-            return .Some((cand.clone(), move src))
+        if (try bsafe.pinned.read_file_safe(bsafe.fence.FencePolicy {}, root, cand, MAX_SOURCE_BYTES)) is .Ok(f) {
+            let canonical = if !f.rel.is_empty() { f.rel.clone() } else { cand.clone() }
+            return .Some((move canonical, std.text.from_utf8_lossy(f.bytes)))
         }
     }
     .None
@@ -1495,7 +1506,12 @@ priv fn ts_console_mutated_for_file(path: str, text: str, mut mut_log: bool, mut
         return
     }
     let (ts, _, _, ok) = lex_js(text, 1, MAX_TOKENS)
-    if ok { ts_console_mutated_in_tokens(text, ts, mut mut_log, mut mut_debug) }
+    if ok {
+        ts_console_mutated_in_tokens(text, ts, mut mut_log, mut mut_debug)
+    } else {
+        mut_log = true
+        mut_debug = true
+    }
 }
 
 priv fn ts_imported_console_mutated(root: str, path: str, text: str, mut mut_log: bool, mut mut_debug: bool) needs { std.sys.Fs } {
@@ -1512,13 +1528,17 @@ priv fn ts_imported_console_mutated(root: str, path: str, text: str, mut mut_log
         let (cur_path, spec, hop) = queue[qi]
         qi += 1
         let .Some((target_path, target_src)) = ts_resolve_relative_import(root, cur_path, spec) else { continue }
-        if !visited.insert(target_path.clone()) { continue }
+        if visited.contains(target_path) { continue }
+        if hop > 16 || visited.len() >= 256 {
+            mut_log = true
+            mut_debug = true
+            return
+        }
+        visited.insert(target_path.clone())
         ts_console_mutated_for_file(target_path, target_src, mut mut_log, mut mut_debug)
         if mut_log && mut_debug { return }
-        if hop < 2 && visited.len() < 32 {
-            for next_sp in ts_collect_relative_imports(target_path, target_src) {
-                queue.push((target_path.clone(), next_sp.clone(), hop + 1))
-            }
+        for next_sp in ts_collect_relative_imports(target_path, target_src) {
+            queue.push((target_path.clone(), next_sp.clone(), hop + 1))
         }
     }
 }
@@ -1584,6 +1604,7 @@ priv fn fix_ts_once_ext(cfg: Config, path: str, text: str, only_lines: Option<Se
             }
         }
     }
+    let skip_uncertain_jsx_imports = !unused_by_line.is_empty() && ts_jsx_factory_uncertain(cfg, path, text)
     let out = std.bytes.Bytes.with_capacity(text.len())
     let has_scope = only_lines.is_some()
     let next_allowed = Set.new<u64>()
@@ -1600,7 +1621,7 @@ priv fn fix_ts_once_ext(cfg: Config, path: str, text: str, only_lines: Option<Se
         if can_edit {
             let cur = raw_line.clone()
             let deleted = false
-            if !has_removable_debug && unused_by_line.get_view(line) is .Some(unused) {
+            if !has_removable_debug && !skip_uncertain_jsx_imports && unused_by_line.get_view(line) is .Some(unused) {
                 let line_is_ts = if is_vue { line_in_ranges(line, vue_ts_ranges) } else { is_ts_file }
                 for _ in 0..8 {
                     let .Some(rewritten) = rewrite_import_line(cur, unused, line_is_ts, is_ts_file, mut module_markers) else { break }

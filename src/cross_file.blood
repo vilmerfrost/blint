@@ -595,7 +595,8 @@ priv fn strip_code_ext(path: str) -> str {
     path.clone()
 }
 
-priv fn js_import_matches_file(importer_path: str, specifier: str, target_source_file: str) -> bool {
+priv fn js_import_matches_file(importer_path: str, raw_specifier: str, target_source_file: str) -> bool {
+    let specifier = ts_strip_spec_query_hash(raw_specifier)
     let target_norm = normalize_rel_path(target_source_file) ?? target_source_file.clone()
     let target_no_ext = strip_code_ext(target_norm)
     if specifier == "." || specifier == ".." || specifier.starts_with("./") || specifier.starts_with("../") {
@@ -961,6 +962,124 @@ priv fn resolve_cross_file_pair(opt: Options, path: str, df: DiffFile) -> Option
     .None
 }
 
+// Extract module specifiers from `export * from "..."` and `export type * from "..."`
+// wildcard re-exports (excluding namespace re-exports `export * as ns from "..."`).
+priv fn extract_wildcard_reexports(path: str, src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !js_path(path) || path.ends_with(".vue") || !src.contains("export") || !src.contains("*") || !src.contains("from") {
+        return out
+    }
+    let (ts, _, _, ok) = lex_js(src, 1, MAX_TOKENS)
+    if !ok { return out }
+    let i: u64 = 0
+    while i < ts.len() {
+        if i > 0 && tok_non_str_one(ts[i - 1], [".", "?."]) { i += 1; continue }
+        if tok_kw(ts[i], "export") {
+            let j = i + 1
+            if j < ts.len() && tok_kw(ts[j], "type") { j += 1 }
+            if j + 2 < ts.len() && tok_op(ts[j], "*") && tok_kw(ts[j + 1], "from") && ts[j + 2].kind == JTK_STR {
+                out.push(ts[j + 2].text.clone())
+                i = j + 3
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn js_module_still_exports(path: str, sym: str, js_srcs: Map<str, str>, wildcard_edges: Map<str, Vec<str>>, mut visited: Set<str>) -> bool {
+    if !visited.insert(path.clone()) { return false }
+    if js_srcs.get_view(path) is .Some(src) {
+        if extract_exports(path, src).contains(sym) { return true }
+    }
+    if (try wildcard_edges.get(path)) is .Ok(targets) {
+        for t in targets {
+            if js_module_still_exports(t, sym, js_srcs, wildcard_edges, mut visited) { return true }
+        }
+    }
+    false
+}
+
+// Propagate removed JS/TS exports transitively (cycle-safe) through wildcard barrels
+// (`export [type] * from "./..."`), skipping any barrel that still defines or re-exports
+// the symbol from another live module. Returns cached JS/TS source texts to avoid re-reading.
+priv fn propagate_wildcard_removed_exports(opt: Options, repo_paths: [str], patched_after: Map<str, str>, deleted_in_patch: Set<str>, mut removed_exports: Vec<RemovedExport>) -> Map<str, str> needs { std.sys.Fs } {
+    let js_srcs = Map.new<str, str>()
+    let has_js_rem = for rem in removed_exports {
+        if !rem.is_python && rem.symbol != "default" { break true }
+    } else { false }
+    if !has_js_rem { return js_srcs }
+    let target_set = Set.new<str>()
+    let all_targets: Vec<str> = []
+    for rpath in repo_paths {
+        if deleted_in_patch.contains(rpath) || !js_path(rpath) { continue }
+        let src = if patched_after.get_view(rpath) is .Some(psrc) {
+            psrc.to_owned()
+        } else {
+            let .Ok(disk_src) = try pinned(opt.repo, rpath, MAX_SOURCE_BYTES) else { continue }
+            move disk_src
+        }
+        js_srcs.insert(rpath.clone(), move src)
+        if target_set.insert(rpath.clone()) { all_targets.push(rpath.clone()) }
+    }
+    for rem in removed_exports {
+        if !rem.is_python && target_set.insert(rem.source_file.clone()) {
+            all_targets.push(rem.source_file.clone())
+        }
+    }
+    let wildcard_edges = Map.new<str, Vec<str>>()
+    let reverse_wildcards = Map.new<str, Vec<str>>()
+    for (bpath, bsrc) in js_srcs.entries() {
+        let specs = extract_wildcard_reexports(bpath, bsrc)
+        if specs.is_empty() { continue }
+        let targets: Vec<str> = []
+        let added_t = Set.new<str>()
+        for spec in specs {
+            for cand in all_targets {
+                if cand == bpath { continue }
+                if js_import_matches_file(bpath, spec, cand) && added_t.insert(cand.clone()) {
+                    targets.push(cand.clone())
+                    let rev = reverse_wildcards.get(cand) ?? []
+                    rev.push(bpath.clone())
+                    reverse_wildcards.insert(cand.clone(), move rev)
+                }
+            }
+        }
+        if !targets.is_empty() { wildcard_edges.insert(bpath.clone(), move targets) }
+    }
+    if reverse_wildcards.is_empty() { return js_srcs }
+    let seen = Set.new<str>()
+    let queue: Vec<(str, str)> = []
+    for rem in removed_exports {
+        if rem.is_python || rem.symbol == "default" { continue }
+        if seen.insert("${rem.symbol}\u{0}${rem.source_file}") {
+            queue.push((rem.symbol.clone(), rem.source_file.clone()))
+        }
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let sym = queue[qi].0.clone()
+        let cur_src = queue[qi].1.clone()
+        qi += 1
+        let .Ok(barrels) = try reverse_wildcards.get(cur_src) else { continue }
+        for bpath in barrels {
+            if seen.contains("$sym\u{0}$bpath") { continue }
+            let check_vis = Set.new<str>()
+            if js_module_still_exports(bpath, sym, js_srcs, wildcard_edges, mut check_vis) { continue }
+            seen.insert("$sym\u{0}$bpath")
+            removed_exports.push(RemovedExport {
+                symbol: sym.clone(),
+                module_stem: file_stem(bpath),
+                source_file: bpath.clone(),
+                is_python: false,
+            })
+            queue.push((sym.clone(), bpath.clone()))
+        }
+    }
+    js_srcs
+}
+
 // Run cross-file PR contract checks across the repository checkout (Git and detached patches).
 priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out: Report) needs { std.sys.Fs } {
     if cfg.explicitReview || files.is_empty() { return }
@@ -1137,6 +1256,7 @@ priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out:
         }
         if added_any { repo_paths.sort() }
     }
+    let cached_js_srcs = propagate_wildcard_removed_exports(opt, repo_paths, patched_after, deleted_in_patch, mut removed_exports)
     for rpath in repo_paths {
         if deleted_in_patch.contains(rpath) { continue }
         let want_route = !active_routes.is_empty() && (js_path(rpath) || python_path(rpath))
@@ -1144,7 +1264,9 @@ priv fn cross_file_review(opt: Options, cfg: Config, files: [DiffFile], mut out:
         let want_exp = !removed_exports.is_empty() && (js_path(rpath) || python_path(rpath))
         let want_doc = !active_flags.is_empty() && markdown(rpath)
         if !want_route && !want_vue && !want_exp && !want_doc { continue }
-        let src = if patched_after.get_view(rpath) is .Some(psrc) {
+        let src = if cached_js_srcs.get_view(rpath) is .Some(csrc) {
+            csrc.to_owned()
+        } else if patched_after.get_view(rpath) is .Some(psrc) {
             psrc.to_owned()
         } else {
             let .Ok(disk_src) = try pinned(opt.repo, rpath, MAX_SOURCE_BYTES) else { continue }
